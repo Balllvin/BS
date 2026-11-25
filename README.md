@@ -124,6 +124,17 @@ BS includes the `bs-local` skill (`skills/bs-local/SKILL.md`), which guides
 agents through sizing `max_agents` from RAM/VRAM, configuring prefix/KV caching,
 `kv_cache_ttl`, and `compact_threshold` for local inference servers.
 
+### Recommended Local Models & BS Adapters
+
+Use these in-house harness-adapted LoRA adapters tuned for `bscode`
+([`Balllvin/BS`](https://github.com/Balllvin/BS)) and DeepSeek Harness
+(`@deepseek-ai/dsh`) **PTC mode** (works with agent teamwork **on** or **off**):
+
+| Family | BS Adapter | Apple Silicon / MLX | NVIDIA / Non-MLX (or Custom Runtime) |
+| --- | --- | --- | --- |
+| **Mini** | [`balllvin/BS-0.5-Mini`](https://huggingface.co/balllvin/BS-0.5-Mini) | [`balllvin/Inkling-2-Mini-MLX`](https://huggingface.co/balllvin/Inkling-2-Mini-MLX) (`--adapter balllvin/BS-0.5-Mini`) | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) |
+| **Tiny** | [`balllvin/BS-0.5-Tiny`](https://huggingface.co/balllvin/BS-0.5-Tiny) | [`balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4-MLX`](https://huggingface.co/balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4-MLX) (`--adapter bs-0.5-tiny=balllvin/BS-0.5-Tiny`) | [`balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4`](https://huggingface.co/balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4) |
+
 ## Modes & Sandboxing
 
 | Mode (`--permission-mode`) | Sandbox | Approvals |

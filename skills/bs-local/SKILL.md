@@ -61,6 +61,11 @@ that list, not memory. The result lands in `~/.bs/config.json` under
 shape in `src/config.ts` `ProviderConfig`. Verify with `bscode providers list`
 and `bscode doctor`.
 
+For tuned local coding with `bscode` (`Balllvin/BS`) and DeepSeek Harness PTC
+mode (agent teamwork on or off):
+- **Mini (`balllvin/BS-0.5-Mini`):** use [`balllvin/Inkling-2-Mini-MLX`](https://huggingface.co/balllvin/Inkling-2-Mini-MLX) (`--adapter balllvin/BS-0.5-Mini`) on Apple Silicon / MLX, or [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) on non-MLX / NVIDIA hosts.
+- **Tiny (`balllvin/BS-0.5-Tiny`):** use [`balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4-MLX`](https://huggingface.co/balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4-MLX) (`--adapter bs-0.5-tiny=balllvin/BS-0.5-Tiny`) on Apple Silicon / MLX, or [`balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4`](https://huggingface.co/balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4) on NVIDIA Blackwell / non-MLX hosts.
+
 ### 2. Size the parallel agents
 
 Ask the user if they gave a number; set it and move on. If they did not,
