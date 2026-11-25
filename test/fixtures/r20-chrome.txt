@@ -1,0 +1,5 @@
+ BS  Run ls src  ⎇ main ~/p                                  ctx 140K / 256K │ [Dashboard]
+↳ ⠋ Implement slice 2m11s                                                2h3m ↓140k [stop]
+▾ Subagents 1
+  :: ⠋ Subagent Write the tests · Working                       deepseek/deepseek-v4 13m8s
+Shift+Tab:mode │ Ctrl+E:expand │ Esc:stop         poolside/laguna-s-2.1:free · high · auto
