@@ -135,6 +135,20 @@ Use these in-house harness-adapted LoRA adapters tuned for `bscode`
 | **Mini** | [`balllvin/BS-0.5-Mini`](https://huggingface.co/balllvin/BS-0.5-Mini) | [`balllvin/Inkling-2-Mini-MLX`](https://huggingface.co/balllvin/Inkling-2-Mini-MLX) (`--adapter balllvin/BS-0.5-Mini`) | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) |
 | **Tiny** | [`balllvin/BS-0.5-Tiny`](https://huggingface.co/balllvin/BS-0.5-Tiny) | [`balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4-MLX`](https://huggingface.co/balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4-MLX) (`--adapter bs-0.5-tiny=balllvin/BS-0.5-Tiny`) | [`balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4`](https://huggingface.co/balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4) |
 
+### Colab GPU Portal (`colab-portal`)
+
+Run GPU inference on Google Colab while `bscode` edits files and runs tests
+on your local CPU via an encrypted bidirectional OpenSSH portal —
+[`Balllvin/colab-portal`](https://github.com/Balllvin/colab-portal):
+
+```sh
+# Serve a Colab GPU OpenAI endpoint + reverse sandboxed local CPU bridge and register BS Code:
+colab-portal serve balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4 --adapter balllvin/BS-0.5-Tiny --gpu T4 --bscode
+
+# Or stream a local model directory directly over SSH (no HF upload needed):
+colab-portal serve ./my-local-model --backend transformers --gpu L4 --local-exec --workspace . --bscode
+```
+
 ## Modes & Sandboxing
 
 | Mode (`--permission-mode`) | Sandbox | Approvals |
