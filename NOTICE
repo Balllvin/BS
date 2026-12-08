@@ -7,7 +7,7 @@ This product includes or is derived from the following third-party work.
    Copyright 2023-2026 SpaceXAI. Licensed under the Apache License, Version 2.0.
    Full text: licenses/third-party/tui-upstream-LICENSE.txt
    BS does not ship any Grok Build source code. The BS terminal UI
-   (src/tui/) is a from-scratch TypeScript/Ink re-implementation whose
+   (src-rs/tui/) is a from-scratch Rust ratatui implementation whose
    color palette ("bsnight", ported from the upstream night theme), welcome
    screen layout, prompt box, status bar and transcript glyphs were modelled
    on Grok Build's TUI at commit 2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8.
@@ -16,6 +16,5 @@ This product includes or is derived from the following third-party work.
 2. DeepSeek Harness (https://github.com/deepseek-ai/deepseek-harness)
    Copyright (c) 2026 DeepSeek. Licensed under the MIT License.
    Full text: licenses/third-party/deepseek-harness-LICENSE.txt
-   Used unmodified as the npm dependency @deepseek-ai/dsh (agent loop, tools,
-   sandbox and the ACP server). BS is built on DeepSeek Harness; it is not an
-   official DeepSeek product.
+   Compatibility with DeepSeek Harness v4 session format and tool conventions.
+   BS is not an official DeepSeek product.

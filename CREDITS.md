@@ -9,23 +9,22 @@ BS stands on other people's work. Thank you.
 - What BS inspired: the look and layout of the Grok Build TUI — the night
   color palette ("bsnight"), the welcome card, the prompt box, the top and
   status bars, mode badge colors, and transcript glyphs.
-- Implementation: BS does not ship any upstream Rust source code; `src/tui/` is
-  a TypeScript/Ink implementation built from scratch.
+- Implementation: BS does not ship any upstream Grok Build source code;
+  `src-rs/tui/` is a from-scratch Rust `ratatui` implementation.
 
-## Agent backend: DeepSeek Harness
+## Session format & agent harness design: DeepSeek Harness
 
 - Source: https://github.com/deepseek-ai/deepseek-harness
-- Package: `@deepseek-ai/dsh` (used as an unmodified npm dependency)
 - License: MIT, Copyright (c) 2026 DeepSeek
-- What BS uses: the agent loop, tools (shell, read, edit, write, grep, glob,
-  web search and fetch, todos, subagents, skills), the sandbox and approval
-  policy, session storage, and the Agent Client Protocol (ACP) server. BS is
-  built on DeepSeek Harness and is not affiliated with or endorsed by DeepSeek.
+- What BS uses: compatibility with the DeepSeek Harness v4 multi-frame zstd
+  session log format and tool/subagent conventions. BS is not affiliated with or
+  endorsed by DeepSeek.
 
 ## Libraries
 
-Ink and React (MIT), the Agent Client Protocol TypeScript SDK (Apache-2.0),
-js-yaml (MIT), string-width (MIT), TypeScript (Apache-2.0).
+Rust crates including `ratatui` (MIT), `tokio` (MIT), `hyper` (MIT),
+`rustls` (Apache-2.0/ISC/MIT), `zstd` (MIT), `serde` / `serde_json` (MIT/Apache-2.0),
+`crossterm` (MIT), `rcgen` (MIT/Apache-2.0), `ignore` (Unlicense/MIT), `similar` (Apache-2.0).
 
 ## License texts
 

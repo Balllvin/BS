@@ -13,22 +13,20 @@ the wiring can be checked, not guessed.
 
 ## Where things live
 
-In a repo checkout these are `src/*.ts`; in an installed package they are the
-same files under `dist/*.js` (this skill ships inside the package, so the
-files are on disk next to `skills/`).
+In a repo checkout these live in `src-rs/*.rs` (compiled into the native
+`bscode` binary; this skill is embedded via `src-rs/brand.rs`).
 
 | Concern | Code |
 | --- | --- |
-| Every `bscode config set` key, its kind and aliases | `src/config.ts` — `SETTINGS`; values land in `~/.bs/config.json` |
-| Which keys a project file may carry | `src/config.ts` — `PROJECT_FIELDS`, `validProjectValue` (`<repo>/.bs/config.json`) |
-| Env overrides (`BS_MAX_AGENTS`, `BS_KV_CACHE_TTL`, `BS_COMPACT_THRESHOLD`, ...) | `src/config.ts` — `effectiveConfig` |
-| Provider presets and their base URLs | `src/providers.ts` — `PRESETS` (ollama 11434, lmstudio 1234) |
-| The harness patch (`~/.bs/harness/bs.patch.yml`) | `src/harness.ts` — `buildPatch` / `writePatch` |
-| Agent caps → `subagent.maxActiveSubagents` | `src/harness.ts` — `childAgentCap`, `soloAgent`, `DELEGATION_PLUGINS` |
-| `/max-agents`, `/compact`, `/settings` in the TUI | `src/tui/App.tsx` — `COMMANDS` and its switch |
-| KV-cache file expiry | `src/kvcache.ts` — `sweepKvCache` (hourly + at boot) |
-| Compaction backend | harness plugin `compaction-basic` (`thresholdRatio` default 0.8, `headroomTokens` 65536, `auto`); BS maps `compact_threshold` onto `thresholdRatio` |
-| The session log everything reads | `~/.bs/logs/`, harness patch at `~/.bs/harness/bs.patch.yml` |
+| Every `bscode config set` key, its kind and aliases | `src-rs/config.rs` — `SETTINGS`; values land in `~/.bs/config.json` |
+| Env overrides (`BS_MAX_AGENTS`, `BS_KV_CACHE_TTL`, `BS_COMPACT_THRESHOLD`, ...) | `src-rs/config.rs` — `effective_config` |
+| Provider presets and their base URLs | `src-rs/providers.rs` — `PRESETS` (ollama 11434, lmstudio 1234) |
+| Agent caps (`max_agents` / `max_subagents`) | `src-rs/subagents.rs`, `src-rs/agent.rs` |
+| `/max-agents`, `/compact`, `/settings` in the TUI | `src-rs/tui/mod.rs` — slash command dispatch |
+| KV-cache file expiry | `src-rs/kvcache.rs` — `sweep_kv_cache` (over `~/.bs/kv-cache` and `~/.bs/kv-cache-splash`) |
+| Local loopback & private-peer optimizer (live TTFT/TPS/cache stats, repetition-loop breaker) | `src-rs/local_opt.rs`, `src-rs/llm.rs` |
+| Smart auto-continuation, compaction & local transient-error recovery | `src-rs/agent.rs` — `AgentSession` (`auto_continue`, `compact_threshold`) |
+| The session log everything reads | `~/.dsh/sessions/` (DSH v4 multi-frame zstd logs) and `~/.bs/logs/` |
 
 ## Why hits matter
 
@@ -58,13 +56,15 @@ bscode config set provider <name> && bscode config set default_model <id>
 `providers add` lists the endpoint's `/models` when it can; pick real ids from
 that list, not memory. The result lands in `~/.bs/config.json` under
 `providers.<name>` (`baseURL`, `models`, `vision`, `reasoning`, `noKey`) —
-shape in `src/config.ts` `ProviderConfig`. Verify with `bscode providers list`
+shape in `src-rs/config.rs` `ProviderConfig`. Verify with `bscode providers list`
 and `bscode doctor`.
 
-For tuned local coding with `bscode` (`Balllvin/BS`) and DeepSeek Harness PTC
-mode (agent teamwork on or off):
-- **Mini (`balllvin/BS-0.5-Mini`):** use [`balllvin/Inkling-2-Mini-MLX`](https://huggingface.co/balllvin/Inkling-2-Mini-MLX) (`--adapter balllvin/BS-0.5-Mini`) on Apple Silicon / MLX, or [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) on non-MLX / NVIDIA hosts.
-- **Tiny (`balllvin/BS-0.5-Tiny`):** use [`balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4-MLX`](https://huggingface.co/balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4-MLX) (`--adapter bs-0.5-tiny=balllvin/BS-0.5-Tiny`) on Apple Silicon / MLX, or [`balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4`](https://huggingface.co/balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4) on NVIDIA Blackwell / non-MLX hosts.
+For tuned local coding with `bscode` (`Balllvin/BS`) PTC mode (agent teamwork on
+or off):
+- **BS-1.0-Tiny (`balllvin/BS-1.0-Tiny-NVFP4`):** pure `W4A16_NVFP4` (`1.83 GB`, `256K` ctx) + bundled `bscode_lora/` subfolder for NVIDIA / `vLLM` (`--enable-lora --max-lora-rank 32 --lora-modules bscode=./BS-1.0-Tiny-NVFP4/bscode_lora --reasoning-parser qwen3`).
+- **BS-0.5-Mini (`balllvin/BS-0.5-Mini`):** use [`Balllvin/inkling-mac`](https://github.com/Balllvin/inkling-mac) (`inkling-mlx serve --model thinkingmachines/Inkling-2-Mini --adapter balllvin/BS-0.5-Mini`) or [`balllvin/Inkling-2-Mini-MLX`](https://huggingface.co/balllvin/Inkling-2-Mini-MLX) on Apple Silicon, or [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) on non-MLX / NVIDIA hosts.
+- **BS-0.5-Tiny (`balllvin/BS-0.5-Tiny`):** use [`balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4-MLX`](https://huggingface.co/balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4-MLX) (`--adapter bs-0.5-tiny=balllvin/BS-0.5-Tiny`) on Apple Silicon / MLX, or [`balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4`](https://huggingface.co/balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4) on NVIDIA Blackwell / non-MLX hosts.
+- **Additional local models:** **Flint** ([`Flint-abliterated-Arete-NVFP4-MLX`](https://huggingface.co/balllvin/Flint-abliterated-Arete-NVFP4-MLX) / [`GGUF`](https://huggingface.co/balllvin/Flint-abliterated-Arete-NVFP4-GGUF) / [`NVFP4`](https://huggingface.co/balllvin/Flint-abliterated-Arete-NVFP4)), **Dory 1.0 4B** ([`Dory1.0-4B-abliterated-Arete-NVFP4-MLX`](https://huggingface.co/balllvin/Dory1.0-4B-abliterated-Arete-NVFP4-MLX) via [`Balllvin/brainspa-mlx`](https://github.com/Balllvin/brainspa-mlx) or [`NVFP4`](https://huggingface.co/balllvin/Dory1.0-4B-abliterated-Arete-NVFP4)), **SenseNova-Loop-9B** ([`SenseNova-Loop-9B-abliterated-arete-NVFP4-MLX`](https://huggingface.co/balllvin/SenseNova-Loop-9B-abliterated-arete-NVFP4-MLX) / [`NVFP4`](https://huggingface.co/balllvin/SenseNova-Loop-9B-abliterated-arete-NVFP4)), and **Qwen3.8-27B** ([`Qwen3.8-27B-NVFP4-MLX`](https://huggingface.co/balllvin/Qwen3.8-27B-NVFP4-MLX)).
 
 ### 2. Size the parallel agents
 
@@ -89,10 +89,8 @@ compute a safe `max_agents` instead of guessing:
   delegation tools entirely. `max_subagents` still caps children on its own;
   the lower of the two wins.
 
-Code: `max_agents`/`max_subagents` defs in `src/config.ts` `SETTINGS`; the cap
-math in `src/harness.ts` `childAgentCap` and `soloAgent`; plugin disabling in
-`buildPatch` (`DELEGATION_PLUGINS`); the TUI command at `src/tui/App.tsx`
-`case '/max-agents'`.
+Code: `max_agents`/`max_subagents` defs in `src-rs/config.rs` `SETTINGS`; the cap
+math in `src-rs/subagents.rs`; the TUI command in `src-rs/tui/mod.rs`.
 
 ### 3. Turn the server's prefix cache on
 
@@ -101,10 +99,14 @@ docs for current names and defaults before quoting them.
 
 | Server | Knobs |
 | --- | --- |
+| **Splash (`Balllvin/splash` / `incoai/splash`, recommended on Apple Silicon)** | `--kv-format bf16 --state-format fp32 --cached-states exact --activations bf16 --ple-memory auto --persistent-cache --cache-dir ~/.bs/kv-cache-splash --max-cache-disk 32G --max-concurrent-requests 8` — native Metal 4 NAX + DFlash2 + automatic SSD hybrid KV/recurrent prefix persistence across sessions and restarts |
+| **`inkling-mac` (`Balllvin/inkling-mac`, Inkling-2-Mini on Apple Silicon)** | `inkling-mlx serve --model thinkingmachines/Inkling-2-Mini --adapter balllvin/BS-0.5-Mini --port 8095` — native Metal 4 + ANE + MTP drafter (pass `--skip-build` on M1–M4 or `--no-mtp --cache-limit-gb 2.0` on 32 GB Macs) |
+| **`brainspa-mlx` (`Balllvin/brainspa-mlx`, Dory 1.0 4B on Apple Silicon)** | `uv run brainspa-mlx serve --model balllvin/Dory1.0-4B-abliterated-Arete-NVFP4-MLX --port 8080` — keeps `--prompt-cache-bytes` (4 GB default) warm; set `max_tokens` high so looped reasoning completes |
+| **`colab-portal` (`Balllvin/colab-portal`, remote Colab GPU)** | `colab-portal serve <model> [--adapter <lora>] --gpu L4 --bscode` — tunnels a Colab `vLLM` / `Transformers` server to `127.0.0.1:8000` over encrypted OpenSSH |
 | Ollama | `OLLAMA_NUM_PARALLEL` (slots — match `max_agents` to it), `OLLAMA_KEEP_ALIVE` / `keep_alive` (keep the model loaded between turns), `OLLAMA_CONTEXT_LENGTH` / Modelfile `num_ctx` (sizes KV per slot), `OLLAMA_KV_CACHE_TYPE` (`q8_0` halves KV memory) |
 | LM Studio | prompt caching (on by default), JIT/auto-evict off for the model you use, context length per model |
-| llama.cpp `llama-server` | `--parallel N --ctx-size <ctx> --cont-batching --cache-reuse 256` (slots, TOTAL context split across all slots, prefix reuse); `--flash-attn` where supported |
-| llama.cpp, persisted | `--slot-save-path ~/.bs/kv-cache` enables `POST /slots/{id}?action=save|restore` — writes KV state to SSD so a warmed prefix loads back instead of re-prefilling |
+| llama.cpp `llama-server` | `--parallel N --ctx-size <ctx> --cont-batching --cache-reuse 256` (slots, TOTAL context split across all slots, prefix reuse); `--flash-attn` where supported; set `--cache-ram` >= 8192 for 100k+ contexts |
+| llama.cpp, persisted | `--slot-save-path ~/.bs/kv-cache` — BS automatically calls `POST /slots/{id}?action=save` on park/stop and `action=restore` on resume so a warmed prefix loads back from SSD instead of re-prefilling |
 | vLLM | `--enable-prefix-caching` (default on in v1), `--max-num-seqs` |
 
 A launch line that gives both reuse and SSD offload:
@@ -125,25 +127,30 @@ share the prefix — skips that prefill, which is most of the time-to-first-toke
 on a local model. Resuming a session replays the same prefix and hits the same
 state.
 
-### 5. Offload to SSD, expire on a TTL
+### 5. Persistent SSD prefix cache & 24h TTL expiry
 
-When a session will sit idle, park its KV state on disk instead of holding a
-server slot — and let BS garbage-collect the files.
+When you pause or switch away from a task and later tell BS to continue, the
+prefix cache (KV pages + recurrent DeltaNet states) stays on SSD so continuation
+reloads in milliseconds instead of re-prefilling the entire conversation — and
+BS garbage-collects expired cache files automatically.
 
-- Where: `~/.bs/kv-cache/` (`src/config.ts` `paths.kvCache`; created by
-  `ensureHome`).
-- Save (llama.cpp): `curl -X POST 'http://127.0.0.1:8080/slots/0?action=save' -H 'Content-Type: application/json' -d '{"filename": "bs-main.bin"}'`
-  (one line — splitting it makes curl POST an empty body) when the session
-  goes inactive — leaving for the day, switching models, before a restart.
-- Restore: same call with `action=restore` before the next turn; the slot's
-  prefix is back without a re-prefill.
-- Expiry: `kv_cache_ttl` hours (default 12, `0` = keep forever) —
-  `bscode config set kv_cache_ttl 24`. `src/kvcache.ts` `sweepKvCache` runs at
-  boot and hourly and deletes files past the TTL, so stale context never
-  lingers. Set `BS_KV_CACHE_TTL` for a one-off env override.
-- Ollama/LM Studio have no save/restore API — there the offload story is just
-  `keep_alive` keeping the model resident; the files never appear and nothing
-  needs sweeping.
+- **Splash (automatic):** pass `--persistent-cache --cache-dir ~/.bs/kv-cache-splash --max-cache-disk 32G`.
+  Splash automatically checkpoints prefix KV pages and exact FP32 recurrent states
+  to SSD and restores them on any matching continuation prompt, even after a full
+  server restart (sub-second TTFT on 64k–128k+ contexts).
+- **llama.cpp (automatic):** pass `--slot-save-path ~/.bs/kv-cache`. BS saves the
+  active slot to `~/.bs/kv-cache/<sessionId>.bin` on idle/stop (`saveLocalSlotCache`)
+  and restores it automatically on `/resume` (`restoreLocalSlotCache`), touching
+  mtime so active sessions stay warm.
+- **24-hour TTL expiry:** `kv_cache_ttl` defaults to **24 hours** (`0` = keep
+  forever) — configure via `bscode config set kv_cache_ttl 24` or `BS_KV_CACHE_TTL`.
+  `src-rs/kvcache.rs` `sweep_kv_cache` removes files in both `~/.bs/kv-cache` and
+  `~/.bs/kv-cache-splash` untouched for longer than the TTL.
+- **Automatic recovery & uncapped local output:** BS uncapped local/private-peer
+  output limits (`src-rs/local_opt.rs`, `src-rs/agent.rs`), breaks genuine
+  streaming repetition loops cleanly, and automatically continues
+  (`auto_continue`, default `5`) on output cutoffs or transient local server drops
+  without requiring a manual `"continue"`.
 
 ### 6. Fork or fresh child?
 
@@ -155,30 +162,20 @@ the child needs the conversation's context. A **spawned** child starts from
 its own instructions on top of that same leading block — it pays to evaluate
 only its own prompt, use it for standalone work. A child routed to a
 *different model or server* is always cold: keep `subagent_model inherit`
-locally. Routing lives in `src/subagents.ts` (`subagentPlan`); the harness
-side is `buildPatch`'s `tool-subagent`/`tool-subagent-fork` entries.
+locally. Routing lives in `src-rs/subagents.rs` (`subagent_plan`).
 
 ### 7. Compaction, fast and reliable
 
-`/compact` (and the automatic pass at ~80% of the window) goes through
-`Harness.command` (`src/harness.ts`) to the harness `compaction-basic` plugin
-(`src/harness.ts` `buildPatch`; config keys `thresholdRatio`,
-`headroomTokens`, `auto`). On a local model:
+`/compact` (and the automatic pass at `compact_threshold`, default ~80% of the
+window) runs in `AgentSession::compact` (`src-rs/agent.rs`). On a local model:
 
-- Set `compact_threshold` to 60–65 (`bscode config set compact_threshold 60`,
-  `BS_COMPACT_THRESHOLD`): compaction is a fresh request over the whole
-  transcript, so run it early — the shared prefix is still in the server's KV
-  and the summary re-prefills only the tail. At 80%+ on a long session it
-  re-evaluates nearly everything, cold. The percentage applies after the
-  backend reserves its headroom (~65K tokens), so on a window under ~70K
-  automatic compaction cannot trigger — register the model with a larger
-  `context_window` or compact by hand with `/compact`.
-- Keep tool output small before it hits the transcript: the
-  `tool-result-pruner` plugin already folds results over ~8 KB; targeted
-  greps keep more of the window verbatim so compaction fires less often.
-- `headroomTokens`/`auto` are not exposed by BS yet — set them by hand-editing
-  `~/.bs/harness/bs.patch.yml` only to test (BS regenerates it on boot), or
-  leave the defaults.
+- With Splash + 262k context + SSD prefix cache, set `compact_threshold` to
+  **80–85** (`bscode config set compact_threshold 85`) rather than 60, so long
+  tasks stay on their warm SSD prefix without premature history rewrites. BS
+  tracks exact server-reported prompt and cached token usage directly from SSE
+  responses (`src-rs/local_opt.rs`).
+- Keep tool output small before it hits the transcript: targeted greps keep more
+  of the window verbatim so compaction fires less often.
 
 ## Rules while running
 

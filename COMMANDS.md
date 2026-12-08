@@ -44,13 +44,15 @@ rejected.
 | `bscode login [provider] [--import-env] [--status]` | Save an API key (OpenRouter by default) or check key status |
 | `bscode logout [provider \| --all]` | Remove stored API key(s) |
 | `bscode config show\|get\|set\|unset\|path [--project]` | Inspect or edit `~/.bs/config.json` (or `<repo>/.bs/config.json` with `--project`) |
-| `bscode providers list\|add\|detect\|use\|vision\|reasoning\|remove` | Manage OpenAI-compatible and local providers |
+| `bscode providers list\|add\|detect\|use\|vision\|reasoning\|remove` | Manage OpenAI-compatible, local, and SSH-tunneled (`--ssh-tunnel <host:port>`) providers |
+| `bscode peers list\|add\|remove\|status\|import\|sync` | Manage remote SSH peers for tunneled inference, provider/key import, and session sync |
+| `bscode sync [peer] [--pull\|--push] [--cwd] [--all] [--dry-run]` | Sync DSH/BS sessions with configured peers (alias for `peers sync`) |
 | `bscode models [--live] [--vision] [--check]` | List curated models, live OpenRouter free models, or verify built-in IDs |
 | `bscode sessions list\|search\|delete\|rename\|show` | Manage saved sessions (`list` supports `-n`, `--all`, `--json`) |
 | `bscode export <session> [file] [-o file] [-c] [--json]` | Export a session as Markdown or JSON |
 | `bscode usage [session] [turn] [--json]` | Show token usage per turn |
 | `bscode inspect [--json]` | Show effective mode, sandbox, hidden paths, MCP servers, and skills for cwd |
-| `bscode doctor [--json]` | Verify Node.js, harness binary, keys, sandbox, network block, and install integrity |
+| `bscode doctor [--json]` | Verify native runtime, keys, peers, sandbox, and hidden paths |
 | `bscode mcp list\|add\|remove\|enable\|disable\|doctor` | Manage MCP servers (`-t`, `-s`, `-e`, `-H` options) |
 | `bscode worktree create\|list\|show\|rm\|gc` | Manage git worktrees (`gc` aliases `prune`, `--dry-run`, `--max-age`, `-f`) |
 | `bscode update [--check] [--json] [--version X] [--force] [--alpha\|--stable] [--verify]` | Check, install, or verify updates from GitHub releases |
@@ -60,6 +62,18 @@ rejected.
 
 Hidden compatibility aliases (still accepted, omitted from `--help` and
 completions): `keys`, `credits`, `about`, `skills`, `provider`.
+
+### Peers, SSH Tunnels & Session Sync
+
+- `bscode peers list [--json]` — list configured remote peers
+- `bscode peers add <name> [--ssh <host>] [--fallback <host>] [--auto-sync] [--import] [--api] [--with-key]` — save an SSH peer (optionally probing and importing its local/API providers and keys)
+- `bscode peers remove <name>` (alias `rm`) — remove a configured peer
+- `bscode peers status [name] [--json]` — probe peer reachability, SSH target, latency, and live model servers
+- `bscode peers import <name> [--local] [--api] [--with-key] [--force]` — import tunneled local servers, API providers, and keys from a peer
+- `bscode peers sync [peer] [--pull|--push] [--cwd] [--all] [--since <days>] [--include-tmp] [--dry-run] [--json]` (or `bscode sync ...`) — sync DSH/BS session logs and titles with peers, rewriting cross-OS `cwd` headers automatically
+- `bscode peers daemon install|pair|status [peer] [--port 7473]` — install `peerd` (`systemd --user` on Linux / `launchd` on macOS) and pair pinned-TLS credentials for millisecond LAN inference and sync (with automatic multiplexed SSH fallback)
+- `bscode peerd [--bind 0.0.0.0:7473]` — run the resident pinned-TLS 1.3 peer daemon directly
+- `bscode providers add <name> --ssh-tunnel <host:port> [--models a,b]` (also accepts `host:remoteHost:port`) — forward a remote peer's local model server (via `peerd` pinned-TLS proxy when paired, or SSH tunnel fallback)
 
 ## Top-Level Flags
 
@@ -133,6 +147,8 @@ Headless JSON errors carry structured `code` values (`PAYMENT_REQUIRED`,
 - `/settings` (aliases `/config`, `/preferences`, `/prefs`) — open settings modal
 - `/login` / `/logout` — set or clear stored API key
 - `/mcps` (alias `/mcp`) — inspect configured MCP servers
+- `/peers [name]` — list and probe configured remote peers (reachability, latency, target, and live model servers)
+- `/sync [peer] [--pull|--push] [--cwd] [--dry-run]` — sync DSH/BS sessions with configured peers
 - `/doctor` — check sandbox, network, and key status
 - `/release-notes` (alias `/changelog`) — view release notes
 - `/image <path|paste|clear>` (alias `/img`) — attach or clear images
@@ -181,7 +197,7 @@ or `--project` to write project-scoped overrides to `.bs/config.json`.
 | `max_steps` | Max tool calls per turn (default `200`, `0` = unlimited) |
 | `max_repeat_tool_calls` | Loop guard on identical tool calls (default `5`, `0` = off) |
 | `compact_threshold` | Context fill percent triggering compaction (`0` = backend default `80`) |
-| `kv_cache_ttl` | Hours before expiring saved KV-cache slot files in `~/.bs/kv-cache` (default `12`, `0` = keep) |
+| `kv_cache_ttl` | Hours before expiring saved KV-cache slot files in `~/.bs/kv-cache` (default `24`, `0` = keep) |
 | `agents_skills` | Load `~/.agents/skills` and `.agents/skills` (default `false`) |
 | `rules` | Extra system-prompt instructions |
 | `show_thinking_blocks` | Show thinking blocks in the TUI (default `true`) |

@@ -9,9 +9,9 @@
 ╚═════╝ ╚══════╝
 ```
 
-BS (`bscode`) is a bring-your-own-key terminal coding agent. It provides a
-fullscreen TypeScript/Ink TUI and headless CLI built on
-[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).
+BS (`bscode`) is a native Rust bring-your-own-key terminal coding agent. It provides a
+fullscreen `ratatui` TUI, headless CLI, pinned-TLS peer mesh (`peerd`), and
+bidirectional cross-OS session sync with zero runtime dependencies.
 
 One [OpenRouter API key](https://openrouter.ai/keys) is all you need to start —
 free models work out of the box, with no vendor account or telemetry. Any
@@ -20,27 +20,25 @@ vLLM, or a custom URL) is also supported.
 
 ## Install
 
-Requires **Node.js 22.19 or newer**.
+Single statically linked native binary (`~6 MB`, zero runtime dependencies).
 
-From the latest release (SHA-256 verified, reproducible shrinkwrap install):
+From the latest release (SHA-256 verified):
 
 ```sh
 curl -fsSL https://github.com/Balllvin/BS/releases/latest/download/install.sh | sh
 ```
 
 Optional environment flags:
-- `BSCODE_VERSION=1.0.0` — install a specific version (default: `latest`)
+- `BSCODE_VERSION=2.0.0` — install a specific version (default: `latest`)
 - `BSCODE_PREFIX=~/.local` — install prefix (default: `~/.local`)
-- `BSCODE_INSTALL_NODE=1` — fetch a private Node.js 22 runtime for `bscode` if your system Node is older than 22.19
 
-From source:
+From source (requires Rust toolchain):
 
 ```sh
 git clone https://github.com/Balllvin/BS.git
 cd BS
-npm ci
-npm run build
-npm link
+cargo build --release
+sh install.sh --local
 bscode doctor
 ```
 
@@ -53,7 +51,7 @@ bscode doctor
 cd your-project
 bscode                              # fullscreen TUI
 bscode "fix the failing test"       # TUI with an initial prompt
-bscode -p "explain src/cli.ts"      # headless: print the answer and exit
+bscode -p "explain src-rs/cli.rs"   # headless: print the answer and exit
 bscode -p "what is this?" -i shot.png
 bscode -r <session-id>              # resume a saved session
 ```
@@ -126,14 +124,78 @@ agents through sizing `max_agents` from RAM/VRAM, configuring prefix/KV caching,
 
 ### Recommended Local Models & BS Adapters
 
-Use these in-house harness-adapted LoRA adapters tuned for `bscode`
-([`Balllvin/BS`](https://github.com/Balllvin/BS)) and DeepSeek Harness
-(`@deepseek-ai/dsh`) **PTC mode** (works with agent teamwork **on** or **off**):
+Use these fine-tuned models and harness-adapted LoRA adapters built for `bscode`
+([`Balllvin/BS`](https://github.com/Balllvin/BS)) **PTC mode** (works with agent
+teamwork **on** or **off**):
 
-| Family | BS Adapter | Apple Silicon / MLX | NVIDIA / Non-MLX (or Custom Runtime) |
+| Model / Adapter | Role | Apple Silicon / MLX | NVIDIA / Non-MLX (or Custom Runtime) |
 | --- | --- | --- | --- |
-| **Mini** | [`balllvin/BS-0.5-Mini`](https://huggingface.co/balllvin/BS-0.5-Mini) | [`balllvin/Inkling-2-Mini-MLX`](https://huggingface.co/balllvin/Inkling-2-Mini-MLX) (`--adapter balllvin/BS-0.5-Mini`) | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) |
-| **Tiny** | [`balllvin/BS-0.5-Tiny`](https://huggingface.co/balllvin/BS-0.5-Tiny) | [`balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4-MLX`](https://huggingface.co/balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4-MLX) (`--adapter bs-0.5-tiny=balllvin/BS-0.5-Tiny`) | [`balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4`](https://huggingface.co/balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4) |
+| **BS-1.0-Tiny** | `1.7B` pure `W4A16_NVFP4` (`1.83 GB`, `256K` ctx) + bundled `bscode_lora/` | — | [`balllvin/BS-1.0-Tiny-NVFP4`](https://huggingface.co/balllvin/BS-1.0-Tiny-NVFP4) (`--lora-modules bscode=.../bscode_lora`) |
+| **BS-0.5-Mini** | Rank-32 LoRA+ (`~68 MB`, Apache-2.0) on `Inkling-2-Mini` | [`balllvin/Inkling-2-Mini-MLX`](https://huggingface.co/balllvin/Inkling-2-Mini-MLX) via [`Balllvin/inkling-mac`](https://github.com/Balllvin/inkling-mac) (`--adapter balllvin/BS-0.5-Mini`) | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) + [`balllvin/BS-0.5-Mini`](https://huggingface.co/balllvin/BS-0.5-Mini) |
+| **BS-0.5-Tiny** | Rank-48 LoRA (`193 MB`) on `LFM3-1.7B` | [`balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4-MLX`](https://huggingface.co/balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4-MLX) (`--adapter bs-0.5-tiny=balllvin/BS-0.5-Tiny`) | [`balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4`](https://huggingface.co/balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4) |
+| **Flint** | Abliterated MoE (`NVFP4` / `GGUF`) | [`balllvin/Flint-abliterated-Arete-NVFP4-MLX`](https://huggingface.co/balllvin/Flint-abliterated-Arete-NVFP4-MLX) · [`GGUF`](https://huggingface.co/balllvin/Flint-abliterated-Arete-NVFP4-GGUF) | [`balllvin/Flint-abliterated-Arete-NVFP4`](https://huggingface.co/balllvin/Flint-abliterated-Arete-NVFP4) |
+| **Dory 1.0 4B** | Looped `4B` (`262K` ctx, `NVFP4`) | [`balllvin/Dory1.0-4B-abliterated-Arete-NVFP4-MLX`](https://huggingface.co/balllvin/Dory1.0-4B-abliterated-Arete-NVFP4-MLX) via [`Balllvin/brainspa-mlx`](https://github.com/Balllvin/brainspa-mlx) | [`balllvin/Dory1.0-4B-abliterated-Arete-NVFP4`](https://huggingface.co/balllvin/Dory1.0-4B-abliterated-Arete-NVFP4) |
+| **SenseNova-Loop-9B** | Looped `9B` (`NVFP4`) | [`balllvin/SenseNova-Loop-9B-abliterated-arete-NVFP4-MLX`](https://huggingface.co/balllvin/SenseNova-Loop-9B-abliterated-arete-NVFP4-MLX) | [`balllvin/SenseNova-Loop-9B-abliterated-arete-NVFP4`](https://huggingface.co/balllvin/SenseNova-Loop-9B-abliterated-arete-NVFP4) |
+| **Qwen3.8-27B** | `27B` `NVFP4` (MLX / Splash) | [`balllvin/Qwen3.8-27B-NVFP4-MLX`](https://huggingface.co/balllvin/Qwen3.8-27B-NVFP4-MLX) | — |
+| **BS-D-1.0-Flash** | Trajectory verifier & multimodal UI/3D judge (Apache-2.0) | [`balllvin/BS-D-1.0-Flash`](https://huggingface.co/balllvin/BS-D-1.0-Flash) | [`balllvin/BS-D-1.0-Flash`](https://huggingface.co/balllvin/BS-D-1.0-Flash) |
+
+### Local Inference Engines & Quickstarts
+
+#### 1. `BS-1.0-Tiny` on NVIDIA GPU (`vLLM`)
+
+Download the `1.83 GB` pure `W4A16_NVFP4` checkpoint + `bscode_lora/` subfolder and
+serve both base and harness-adapted modes on one endpoint:
+
+```sh
+hf download balllvin/BS-1.0-Tiny-NVFP4 --local-dir ./BS-1.0-Tiny-NVFP4
+
+vllm serve ./BS-1.0-Tiny-NVFP4 \
+  --served-model-name bs-1.0-tiny \
+  --enable-lora --max-lora-rank 32 \
+  --lora-modules bscode=./BS-1.0-Tiny-NVFP4/bscode_lora \
+  --reasoning-parser qwen3 --max-model-len 131072 --generation-config vllm \
+  --host 127.0.0.1 --port 8080
+
+bscode providers add local --base-url http://127.0.0.1:8080/v1 --models bscode,bs-1.0-tiny --no-key
+bscode --provider local --model bscode --harness-mode ptc --team on
+```
+
+#### 2. `Inkling-2-Mini` + `BS-0.5-Mini` on Apple Silicon ([`Balllvin/inkling-mac`](https://github.com/Balllvin/inkling-mac))
+
+Native MLX + Metal 4 + ANE server (up to `120 tok/s` single-agent MTP and `117 tok/s`
+across 4 concurrent agents; pass `--skip-build` on M1–M4 Macs or
+`--no-mtp --cache-limit-gb 2.0` on 32 GB Macs):
+
+```sh
+git clone https://github.com/Balllvin/inkling-mac.git && cd inkling-mac
+python3 -m venv .venv && source .venv/bin/activate && pip install -e .
+inkling-mlx build
+inkling-mlx serve --model thinkingmachines/Inkling-2-Mini --adapter balllvin/BS-0.5-Mini --host 127.0.0.1 --port 8095
+
+bscode providers add inkling --base-url http://127.0.0.1:8095/v1 --models inkling-2-mini --no-key
+```
+
+#### 3. `Splash` on Apple Silicon ([`Balllvin/splash`](https://github.com/Balllvin/splash) / [`incoai/splash`](https://github.com/incoai/splash))
+
+Metal 4 + DFlash2 speculative decoding + persistent SSD prefix caching
+(`~/.bs/kv-cache-splash`) for `Inkling-2-Mini`, `Flint`, and `Qwen3.8-27B`:
+
+```sh
+brew install incoai/tap/splash
+splash serve --model balllvin/Flint-abliterated-Arete-NVFP4-MLX \
+  --persistent-cache --cache-dir ~/.bs/kv-cache-splash --max-cache-disk 32G --port 8000
+
+bscode providers add splash --base-url http://127.0.0.1:8000/v1 --models balllvin/Flint-abliterated-Arete-NVFP4-MLX --no-key
+```
+
+#### 4. `Dory 1.0 4B` on Apple Silicon ([`Balllvin/brainspa-mlx`](https://github.com/Balllvin/brainspa-mlx))
+
+```sh
+git clone https://github.com/Balllvin/brainspa-mlx.git && cd brainspa-mlx && uv sync
+uv run brainspa-mlx serve --model balllvin/Dory1.0-4B-abliterated-Arete-NVFP4-MLX --port 8080
+
+bscode providers add dory --base-url http://127.0.0.1:8080/v1 --models default_model --no-key
+```
 
 ### Colab GPU Portal (`colab-portal`)
 
@@ -142,11 +204,30 @@ on your local CPU via an encrypted bidirectional OpenSSH portal —
 [`Balllvin/colab-portal`](https://github.com/Balllvin/colab-portal):
 
 ```sh
-# Serve a Colab GPU OpenAI endpoint + reverse sandboxed local CPU bridge and register BS Code:
+# Serve BS-1.0-Tiny or LFM3 + BS-0.5-Tiny on a Colab GPU and register BS Code:
+colab-portal serve balllvin/BS-1.0-Tiny-NVFP4 --gpu L4 --bscode
 colab-portal serve balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4 --adapter balllvin/BS-0.5-Tiny --gpu T4 --bscode
+
+# Or serve Inkling-2-Mini + BS-0.5-Mini via Transformers:
+colab-portal serve thinkingmachines/Inkling-2-Mini --backend transformers --adapter balllvin/BS-0.5-Mini --gpu L4 --bscode
 
 # Or stream a local model directory directly over SSH (no HF upload needed):
 colab-portal serve ./my-local-model --backend transformers --gpu L4 --local-exec --workspace . --bscode
+```
+
+## Remote Peers & Session Sync
+
+Connect remote workstations, GPU servers, and saved sessions across macOS and Linux
+over pinned TLS 1.3 (`bscode peerd`) with automatic multiplexed SSH fallback:
+
+```sh
+bscode peers add workstation --ssh user@host --auto-sync --import
+bscode peers daemon install                       # install systemd/launchd peerd service on remote host
+bscode peers daemon pair workstation              # pair SHA-256 cert pin + bearer token over SSH
+bscode peers status                               # probe reachability, latency, and live model servers
+bscode peers import workstation --local --api --with-key
+bscode sync                                       # bidirectional cross-OS DSH v4 session sync
+bscode providers add remote-llm --ssh-tunnel user@host:8080 --models my-model
 ```
 
 ## Modes & Sandboxing
@@ -202,21 +283,18 @@ curl -fsSL https://github.com/Balllvin/BS/releases/latest/download/install.sh | 
 
 ## Development & Contributing
 
-Requirements: Node.js >= 22.19, `npm`.
+Requirements: Rust toolchain (`cargo`), `node` (for `brand-check` and release scripts).
 
 ```sh
-npm ci                 # install exact dependencies from npm-shrinkwrap.json
-npm run build          # compile TypeScript -> dist/
-npm test               # run the test suite
-npm run brand-check    # verify branding and license boundaries
+cargo build --release        # build optimized native binary -> target/release/bscode
+cargo test                   # run the Rust unit and integration test suite
+node scripts/brand-check.mjs # verify branding and license boundaries
 ```
 
 Repository layout:
-- `src/` — TypeScript CLI, config, harness bridge, update/integrity, and Ink TUI (`src/tui/`)
-- `harness-plugin/` — ACP plugins loaded into DeepSeek Harness (bridge, shell guard, OpenRouter web, session watch)
+- `src-rs/` — native Rust CLI, config, agent loop, tools, sandbox, shell guard, `peerd`/peers sync, and `ratatui` TUI (`src-rs/tui/`)
 - `skills/bs-local/` — bundled local-model bring-up skill
-- `test/` — unit and integration test suite
-- `scripts/` — build, test runner, brand check, and release packager
+- `scripts/` — brand check and release packager
 
 ## Credits & License
 
