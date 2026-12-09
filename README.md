@@ -9,9 +9,9 @@
 ╚═════╝ ╚══════╝
 ```
 
-BS (`bscode`) is a native Rust bring-your-own-key terminal coding agent. It provides a
-fullscreen `ratatui` TUI, headless CLI, pinned-TLS peer mesh (`peerd`), and
-bidirectional cross-OS session sync with zero runtime dependencies.
+BS (`bscode`) is a bring-your-own-key terminal coding agent written in pure C11. It provides a
+zero-dependency native binary (`~392 KB` Linux / `~443 KB` macOS), a direct ANSI/VT100 TUI,
+headless CLI, pinned-TLS peer mesh (`bscode peerd`), and bidirectional cross-OS session sync.
 
 One [OpenRouter API key](https://openrouter.ai/keys) is all you need to start —
 free models work out of the box, with no vendor account or telemetry. Any
@@ -20,24 +20,24 @@ vLLM, or a custom URL) is also supported.
 
 ## Install
 
-Single statically linked native binary (`~6 MB`, zero runtime dependencies).
+Requires no runtime dependencies (lazily loads system `libssl` / `libzstd` when needed).
 
-From the latest release (SHA-256 verified):
+From the latest release (SHA-256 verified native binary):
 
 ```sh
 curl -fsSL https://github.com/Balllvin/BS/releases/latest/download/install.sh | sh
 ```
 
 Optional environment flags:
-- `BSCODE_VERSION=2.0.0` — install a specific version (default: `latest`)
+- `BSCODE_VERSION=2.1.1` — install a specific version (default: `latest`)
 - `BSCODE_PREFIX=~/.local` — install prefix (default: `~/.local`)
 
-From source (requires Rust toolchain):
+From source:
 
 ```sh
 git clone https://github.com/Balllvin/BS.git
 cd BS
-cargo build --release
+make
 sh install.sh --local
 bscode doctor
 ```
@@ -51,15 +51,14 @@ bscode doctor
 cd your-project
 bscode                              # fullscreen TUI
 bscode "fix the failing test"       # TUI with an initial prompt
-bscode -p "explain src-rs/cli.rs"   # headless: print the answer and exit
+bscode -p "explain src/cli.c"       # headless: print the answer and exit
 bscode -p "what is this?" -i shot.png
 bscode -r <session-id>              # resume a saved session
 ```
 
-On first run without a key, `bscode` prompts for your OpenRouter key (masked),
-validates it against OpenRouter's `/api/v1/key`, and stores it in
-`~/.bs/keys.json` (`0600`). Setting `OPENROUTER_API_KEY` or `BS_OPENROUTER_API_KEY`
-in your environment skips the prompt.
+Configure your OpenRouter key with `bscode login` (or `/login` in the TUI),
+which stores it in `~/.bs/keys.json` (`0600`), or set `OPENROUTER_API_KEY` or
+`BS_OPENROUTER_API_KEY` in your environment.
 
 ## TUI & Keybindings
 
@@ -79,7 +78,7 @@ in your environment skips the prompt.
 | `↑` / `↓`, `k` / `j` (chat) | Select previous / next block (`Shift+←/→` jumps by turn, `g`/`G` first/last) |
 | `←` / `→`, `h` / `l` (chat) | Collapse / expand selected block (`Enter` folds/unfolds; `o` opens fullscreen; `Space` returns to prompt) |
 | `Ctrl+S` | Stash draft, or restore stash on an empty prompt |
-| `Ctrl+O` | Toggle `always-approve` (with confirmation) |
+| `Ctrl+O` | Expand / collapse all tool and thinking blocks |
 | `Ctrl+N` / `Ctrl+R` | New session / resume session |
 | `Ctrl+P` or `/` | Open command menu |
 | `F2` | Open settings |
@@ -267,9 +266,9 @@ slash-command, and settings reference.
 ## Updating
 
 ```sh
-bscode update              # download, verify SHA-256 + manifest, and stage update
+bscode update              # download, verify SHA-256 checksum, and stage update
 bscode update --check      # check for newer releases without installing
-bscode update --verify     # audit every installed file against the release manifest
+bscode update --verify     # print active binary path and SHA-256 checksum
 ```
 
 ### Clean reinstall
@@ -283,17 +282,20 @@ curl -fsSL https://github.com/Balllvin/BS/releases/latest/download/install.sh | 
 
 ## Development & Contributing
 
-Requirements: Rust toolchain (`cargo`), `node` (for `brand-check` and release scripts).
+Requirements: C11 compiler (`gcc` or `clang`), `make`, `python3` (for E2E), `node` (for brand/release scripts).
 
 ```sh
-cargo build --release        # build optimized native binary -> target/release/bscode
-cargo test                   # run the Rust unit and integration test suite
-node scripts/brand-check.mjs # verify branding and license boundaries
+make                   # build stripped release binary -> build/bscode
+make test              # run C unit test suite
+make asan              # run C unit tests under ASan/UBSan/LSan
+python3 tests/e2e.py   # run end-to-end CLI/agent/peerd/TUI tests
+node scripts/brand-check.mjs
 ```
 
 Repository layout:
-- `src-rs/` — native Rust CLI, config, agent loop, tools, sandbox, shell guard, `peerd`/peers sync, and `ratatui` TUI (`src-rs/tui/`)
+- `src/` — C11 CLI, agent, tools, guard, sandbox, sessions, TLS/HTTP, peer mesh, and TUI
 - `skills/bs-local/` — bundled local-model bring-up skill
+- `tests/` — C unit test suite (`test_bscode.c`) and Python E2E/benchmark suite (`e2e.py`)
 - `scripts/` — brand check and release packager
 
 ## Credits & License

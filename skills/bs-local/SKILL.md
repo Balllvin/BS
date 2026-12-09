@@ -13,19 +13,19 @@ the wiring can be checked, not guessed.
 
 ## Where things live
 
-In a repo checkout these live in `src-rs/*.rs` (compiled into the native
-`bscode` binary; this skill is embedded via `src-rs/brand.rs`).
+In a repo checkout these live in `src/*.c` and `src/bs.h` (built into the native
+`bscode` binary via `Makefile`).
 
 | Concern | Code |
 | --- | --- |
-| Every `bscode config set` key, its kind and aliases | `src-rs/config.rs` — `SETTINGS`; values land in `~/.bs/config.json` |
-| Env overrides (`BS_MAX_AGENTS`, `BS_KV_CACHE_TTL`, `BS_COMPACT_THRESHOLD`, ...) | `src-rs/config.rs` — `effective_config` |
-| Provider presets and their base URLs | `src-rs/providers.rs` — `PRESETS` (ollama 11434, lmstudio 1234) |
-| Agent caps (`max_agents` / `max_subagents`) | `src-rs/subagents.rs`, `src-rs/agent.rs` |
-| `/max-agents`, `/compact`, `/settings` in the TUI | `src-rs/tui/mod.rs` — slash command dispatch |
-| KV-cache file expiry | `src-rs/kvcache.rs` — `sweep_kv_cache` (over `~/.bs/kv-cache` and `~/.bs/kv-cache-splash`) |
-| Local loopback & private-peer optimizer (live TTFT/TPS/cache stats, repetition-loop breaker) | `src-rs/local_opt.rs`, `src-rs/llm.rs` |
-| Smart auto-continuation, compaction & local transient-error recovery | `src-rs/agent.rs` — `AgentSession` (`auto_continue`, `compact_threshold`) |
+| Every `bscode config set` key, its kind and aliases | `src/config.c` — `CFG_FIELDS`; values land in `~/.bs/config.json` |
+| Env overrides (`BS_MAX_AGENTS`, `BS_KV_CACHE_TTL`, `BS_COMPACT_THRESHOLD`, ...) | `src/config.c` — `config_apply_env` |
+| Provider presets and their base URLs | `src/config.c` — `PRESETS` (ollama 11434, lmstudio 1234) |
+| Agent caps (`max_agents` / `max_subagents`) | `src/agent.c` (`run_subagent_tool`) |
+| `/max-agents`, `/compact`, `/settings` in the TUI | `src/tui.c` — slash command dispatch |
+| KV-cache file expiry | `src/config.c` — `sweep_kv_cache` (over `~/.bs/kv-cache` and `~/.bs/kv-cache-splash`) |
+| Local loopback & private-peer optimizer (live TTFT/TPS/cache stats, repetition-loop breaker) | `src/llm.c` (`is_loopback_url`, `is_private_peer_url`, `has_repetition_loop`) |
+| Smart auto-continuation, compaction & local transient-error recovery | `src/agent.c` — `AgentSession` (`auto_continue`, `compact_threshold`, `agent_compact`) |
 | The session log everything reads | `~/.dsh/sessions/` (DSH v4 multi-frame zstd logs) and `~/.bs/logs/` |
 
 ## Why hits matter
@@ -56,7 +56,7 @@ bscode config set provider <name> && bscode config set default_model <id>
 `providers add` lists the endpoint's `/models` when it can; pick real ids from
 that list, not memory. The result lands in `~/.bs/config.json` under
 `providers.<name>` (`baseURL`, `models`, `vision`, `reasoning`, `noKey`) —
-shape in `src-rs/config.rs` `ProviderConfig`. Verify with `bscode providers list`
+shape in `src/bs.h` `ProviderConfig`. Verify with `bscode providers list`
 and `bscode doctor`.
 
 For tuned local coding with `bscode` (`Balllvin/BS`) PTC mode (agent teamwork on
@@ -89,8 +89,8 @@ compute a safe `max_agents` instead of guessing:
   delegation tools entirely. `max_subagents` still caps children on its own;
   the lower of the two wins.
 
-Code: `max_agents`/`max_subagents` defs in `src-rs/config.rs` `SETTINGS`; the cap
-math in `src-rs/subagents.rs`; the TUI command in `src-rs/tui/mod.rs`.
+Code: `max_agents`/`max_subagents` defs in `src/config.c` `CFG_FIELDS`; the cap
+check in `src/agent.c` (`run_subagent_tool`); the TUI command in `src/tui.c`.
 
 ### 3. Turn the server's prefix cache on
 
@@ -106,7 +106,7 @@ docs for current names and defaults before quoting them.
 | Ollama | `OLLAMA_NUM_PARALLEL` (slots — match `max_agents` to it), `OLLAMA_KEEP_ALIVE` / `keep_alive` (keep the model loaded between turns), `OLLAMA_CONTEXT_LENGTH` / Modelfile `num_ctx` (sizes KV per slot), `OLLAMA_KV_CACHE_TYPE` (`q8_0` halves KV memory) |
 | LM Studio | prompt caching (on by default), JIT/auto-evict off for the model you use, context length per model |
 | llama.cpp `llama-server` | `--parallel N --ctx-size <ctx> --cont-batching --cache-reuse 256` (slots, TOTAL context split across all slots, prefix reuse); `--flash-attn` where supported; set `--cache-ram` >= 8192 for 100k+ contexts |
-| llama.cpp, persisted | `--slot-save-path ~/.bs/kv-cache` — BS automatically calls `POST /slots/{id}?action=save` on park/stop and `action=restore` on resume so a warmed prefix loads back from SSD instead of re-prefilling |
+| llama.cpp, persisted | `--slot-save-path ~/.bs/kv-cache` — keeps warmed slots on SSD across restarts |
 | vLLM | `--enable-prefix-caching` (default on in v1), `--max-num-seqs` |
 
 A launch line that gives both reuse and SSD offload:
@@ -138,19 +138,15 @@ BS garbage-collects expired cache files automatically.
   Splash automatically checkpoints prefix KV pages and exact FP32 recurrent states
   to SSD and restores them on any matching continuation prompt, even after a full
   server restart (sub-second TTFT on 64k–128k+ contexts).
-- **llama.cpp (automatic):** pass `--slot-save-path ~/.bs/kv-cache`. BS saves the
-  active slot to `~/.bs/kv-cache/<sessionId>.bin` on idle/stop (`saveLocalSlotCache`)
-  and restores it automatically on `/resume` (`restoreLocalSlotCache`), touching
-  mtime so active sessions stay warm.
 - **24-hour TTL expiry:** `kv_cache_ttl` defaults to **24 hours** (`0` = keep
   forever) — configure via `bscode config set kv_cache_ttl 24` or `BS_KV_CACHE_TTL`.
-  `src-rs/kvcache.rs` `sweep_kv_cache` removes files in both `~/.bs/kv-cache` and
+  `src/config.c` `sweep_kv_cache` removes files in both `~/.bs/kv-cache` and
   `~/.bs/kv-cache-splash` untouched for longer than the TTL.
-- **Automatic recovery & uncapped local output:** BS uncapped local/private-peer
-  output limits (`src-rs/local_opt.rs`, `src-rs/agent.rs`), breaks genuine
-  streaming repetition loops cleanly, and automatically continues
-  (`auto_continue`, default `5`) on output cutoffs or transient local server drops
-  without requiring a manual `"continue"`.
+- **Automatic recovery & uncapped local output:** BS leaves local/private-peer
+  output limits uncapped (`src/llm.c`, `src/agent.c`), breaks genuine
+  streaming repetition loops cleanly (`has_repetition_loop`), and automatically
+  continues (`auto_continue`, default `5`) on output cutoffs or transient local
+  server drops without requiring a manual `"continue"`.
 
 ### 6. Fork or fresh child?
 
@@ -162,18 +158,18 @@ the child needs the conversation's context. A **spawned** child starts from
 its own instructions on top of that same leading block — it pays to evaluate
 only its own prompt, use it for standalone work. A child routed to a
 *different model or server* is always cold: keep `subagent_model inherit`
-locally. Routing lives in `src-rs/subagents.rs` (`subagent_plan`).
+locally. Routing lives in `src/agent.c` (`run_subagent_tool`).
 
 ### 7. Compaction, fast and reliable
 
 `/compact` (and the automatic pass at `compact_threshold`, default ~80% of the
-window) runs in `AgentSession::compact` (`src-rs/agent.rs`). On a local model:
+window) runs in `agent_compact` (`src/agent.c`). On a local model:
 
 - With Splash + 262k context + SSD prefix cache, set `compact_threshold` to
   **80–85** (`bscode config set compact_threshold 85`) rather than 60, so long
   tasks stay on their warm SSD prefix without premature history rewrites. BS
   tracks exact server-reported prompt and cached token usage directly from SSE
-  responses (`src-rs/local_opt.rs`).
+  responses (`src/llm.c`).
 - Keep tool output small before it hits the transcript: targeted greps keep more
   of the window verbatim so compaction fires less often.
 
@@ -193,8 +189,7 @@ window) runs in `AgentSession::compact` (`src-rs/agent.rs`). On a local model:
    answers short — generated tokens are never cached, they only grow the next
    prefix.
 5. **Resume, don't restart.** A resumed session replays the same prefix and
-   hits if the model stayed loaded; a saved slot (`~/.bs/kv-cache`) restores it
-   if not.
+   hits if the model stayed loaded; a saved cache restores it if not.
 
 ## Check
 

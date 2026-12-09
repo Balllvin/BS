@@ -1,3 +1,4 @@
+build/
 target/
 node_modules/
 dist/
@@ -6,3 +7,6 @@ dist/
 .env.*
 keys.json
 .bs/
+*.pem
+__pycache__/
+*.pyc

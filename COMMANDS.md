@@ -16,8 +16,8 @@ keybindings, configuration keys, and environment variables.
 `Shift+Tab` cycles `ask` → `plan` → `auto` → `always-approve`. `dont-ask` is
 outside the ring and can be selected with `/dont-ask`, `/mode dont-ask`,
 `--permission-mode dont-ask`, or `bscode config set permission_mode dont-ask`.
-Leaving `plan` mode or entering `always-approve` in the TUI always asks for
-confirmation first with No preselected.
+`/always-approve` asks for confirmation with No preselected; `Shift+Tab` cycles
+directly across the four modes.
 
 In an approval dialog, typing goes into the prompt box and `Enter` queues it.
 Only a single `y`/`a`/`n` with no follow-up key within `approval_key_window_ms`
@@ -52,7 +52,7 @@ rejected.
 | `bscode export <session> [file] [-o file] [-c] [--json]` | Export a session as Markdown or JSON |
 | `bscode usage [session] [turn] [--json]` | Show token usage per turn |
 | `bscode inspect [--json]` | Show effective mode, sandbox, hidden paths, MCP servers, and skills for cwd |
-| `bscode doctor [--json]` | Verify native runtime, keys, peers, sandbox, and hidden paths |
+| `bscode doctor [--json]` | Verify native binary, lazy TLS/zstd libraries, keys, sandbox, and MCP servers |
 | `bscode mcp list\|add\|remove\|enable\|disable\|doctor` | Manage MCP servers (`-t`, `-s`, `-e`, `-H` options) |
 | `bscode worktree create\|list\|show\|rm\|gc` | Manage git worktrees (`gc` aliases `prune`, `--dry-run`, `--max-age`, `-f`) |
 | `bscode update [--check] [--json] [--version X] [--force] [--alpha\|--stable] [--verify]` | Check, install, or verify updates from GitHub releases |
@@ -196,7 +196,7 @@ or `--project` to write project-scoped overrides to `.bs/config.json`.
 | `max_agents` | Cap total live agents including main (`0` = off, `1` = no delegation, `--project`) |
 | `max_steps` | Max tool calls per turn (default `200`, `0` = unlimited) |
 | `max_repeat_tool_calls` | Loop guard on identical tool calls (default `5`, `0` = off) |
-| `compact_threshold` | Context fill percent triggering compaction (`0` = backend default `80`) |
+| `compact_threshold` | Context fill percent triggering compaction (`0` = disabled) |
 | `kv_cache_ttl` | Hours before expiring saved KV-cache slot files in `~/.bs/kv-cache` (default `24`, `0` = keep) |
 | `agents_skills` | Load `~/.agents/skills` and `.agents/skills` (default `false`) |
 | `rules` | Extra system-prompt instructions |

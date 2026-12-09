@@ -23,13 +23,13 @@ function files() {
     const walk = (d) => {
       for (const e of readdirSync(join(root, d))) {
         const p = d ? `${d}/${e}` : e;
-        if (['node_modules', '.git', 'target'].includes(e)) continue;
+        if (['node_modules', '.git', 'target', 'build'].includes(e)) continue;
         statSync(join(root, p)).isDirectory() ? walk(p) : list.push(p);
       }
     };
     walk('');
   }
-  return [...new Set(list)].filter((p) => !p.startsWith('target/') && existsSync(join(root, p)));
+  return [...new Set(list)].filter((p) => !p.startsWith('target/') && !p.startsWith('build/') && existsSync(join(root, p)));
 }
 
 const hits = [];

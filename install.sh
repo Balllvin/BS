@@ -2,7 +2,7 @@
 # Install native bscode binary (BS v2.0.0+, zero runtime dependencies).
 #   curl -fsSL https://github.com/Balllvin/BS/releases/latest/download/install.sh | sh
 #   BSCODE_ASSETS=/path/to/assets sh install.sh
-#   sh install.sh --local    (from repo checkout after `cargo build --release`)
+#   sh install.sh --local    (from repo checkout after `make`)
 set -eu
 
 LOCAL_INSTALL=0
@@ -44,8 +44,8 @@ cleanup_legacy_node() {
 
 if [ "$LOCAL_INSTALL" = 1 ]; then
   here="$(cd "$(dirname "$0")" && pwd)"
-  bin="$here/target/release/bscode"
-  [ -x "$bin" ] || die "$bin missing; run cargo build --release first"
+  bin="$here/build/bscode"
+  [ -x "$bin" ] || die "$bin missing; run make first"
   tmp_bin="$BIN_DIR/.bscode-new-$$"
   cp "$bin" "$tmp_bin"
   chmod 755 "$tmp_bin"

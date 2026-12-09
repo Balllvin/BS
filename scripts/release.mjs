@@ -14,9 +14,9 @@ const dry = args.includes('--dry-run');
 const pre = args.includes('--prerelease');
 const repo = args.includes('--repo') ? args[args.indexOf('--repo') + 1] : 'Balllvin/BS';
 
-const cargoToml = readFileSync(join(root, 'Cargo.toml'), 'utf8');
-const vm = /^version\s*=\s*"([^"]+)"/m.exec(cargoToml);
-if (!vm) throw new Error('version not found in Cargo.toml');
+const bsHeader = readFileSync(join(root, 'src', 'bs.h'), 'utf8');
+const vm = /^#define\s+BS_VERSION\s+"([^"]+)"/m.exec(bsHeader);
+if (!vm) throw new Error('BS_VERSION not found in src/bs.h');
 const v = vm[1];
 const tag = `v${v}`;
 
@@ -30,8 +30,9 @@ const arch = process.arch === 'arm64' ? 'arm64' : 'x86_64';
 const platform = `${os}-${arch}`;
 const archive = `bscode-${v}-${platform}.tar.gz`;
 
-execFileSync('cargo', ['build', '--release'], { cwd: root, stdio: 'inherit' });
-const bin = join(root, 'target', 'release', 'bscode');
+execFileSync('make', ['clean'], { cwd: root, stdio: 'inherit' });
+execFileSync('make', [], { cwd: root, stdio: 'inherit' });
+const bin = join(root, 'build', 'bscode');
 if (!existsSync(bin)) throw new Error(`missing binary ${bin}`);
 
 const out = mkdtempSync(join(tmpdir(), 'bscode-release-'));

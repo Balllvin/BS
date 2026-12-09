@@ -7,7 +7,7 @@ This product includes or is derived from the following third-party work.
    Copyright 2023-2026 SpaceXAI. Licensed under the Apache License, Version 2.0.
    Full text: licenses/third-party/tui-upstream-LICENSE.txt
    BS does not ship any Grok Build source code. The BS terminal UI
-   (src-rs/tui/) is a from-scratch Rust ratatui implementation whose
+   (src/tui.c) is a from-scratch C11 ANSI/VT100 implementation whose
    color palette ("bsnight", ported from the upstream night theme), welcome
    screen layout, prompt box, status bar and transcript glyphs were modelled
    on Grok Build's TUI at commit 2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8.

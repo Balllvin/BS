@@ -1,5 +1,24 @@
 # Changelog
 
+## v2.1.1
+
+TUI model search, unified option dropdowns, direct mode cycling, localhost `balllvin/` naming, and visual polish:
+
+- **Live model search & unified option dropdowns**: `/model`, `/subagents`, `/fallback`, `/effort`, `/subagent-effort`, `/mode`, `/provider`, `/variant`, `/max-agents`, `/docs`, `/mouse`, `/sync`, and `/image` (plus aliases) now open live filterable dropdowns across curated models, cached OpenRouter catalog, `openrouterModels`, and custom providers. Pressing `Tab` or partial `Enter` fills the command and opens its options, and picker modals support live type-to-filter search.
+- **Direct `Shift+Tab` mode cycling**: Cycles directly through `ask -> plan -> auto -> always-approve -> ask` without confirmation popups.
+- **Model-aware effort validation**: `/subagent-effort` and `/effort` inspect the active target model's supported reasoning levels (including `"off"`/`"none"` on custom providers), list only valid levels, and reject unsupported choices with the supported list.
+- **Localhost `balllvin/<MODEL_NAME>` display & routing**: Localhost provider models display and filter as `balllvin/<MODEL_NAME>` across the status bar, welcome card, prompt badge, pickers, and notices while preserving the underlying provider/wire model ID and refreshing routes on provider switches.
+- **Explicit setting feedback & visual polish**: Setting commands report the resulting effective value and scope (e.g. `max_agents -> 4`, `max_agents -> off (0)`), `agents <N>` shows in the status bar when set, `max_agents` is editable in `/settings`, boxes inherit terminal-default backgrounds cleanly, selection highlights span the full inner width, small picker modals auto-size to their items, and prompt wrapping matches cursor coordinates 1:1.
+
+## v2.1.0
+
+Pure C11 rewrite of `bscode` & `bscode peerd`: cuts codebase by >52%, shrinks the compiled binary by >15x, eliminates multi-GB build/runtime artifacts, and slashes resident/idle RAM and `peerd` memory by ~10x while maintaining 100% DSH v4 session, config, CLI, TUI, and pinned-TLS peer mesh parity.
+
+- **Pure C11 codebase (`12,112` lines, down 52.1% from `25,272` Rust lines)**: Single-dependency native build linking only `libc`/`libm`/`libpthread`/`libdl`, with zero Cargo/crate tree (`< 5 MB` repo vs `2.8 GB` Linux / `2.0 GB` Mac).
+- **16x smaller binary (`392 KB` Linux x86_64 vs `6.14 MB` v2.0.0)**: Compiled with `-Os -flto` and dead-section stripping.
+- **Lazy `dlopen` TLS & Zstd + 0 Hz idle TUI**: OpenSSL 3 (`libssl`/`libcrypto`) and `libzstd` load only when HTTPS/TLS or compressed sessions are accessed; direct ANSI/VT100 `poll(2)` TUI uses **1 thread** and **~748 KB PSS / ~368 KB RssAnon** at idle (down from 15 threads / 5,742 KB PSS / 1,616 KB RssAnon).
+- **O(K) stat-first session listing & single-threaded `peerd`**: `bscode sessions` inspects file mtimes via a bounded min-heap and decompresses only Frame 0 of top candidates (cutting 40k-session listing from 482.6 MB to single-digit MB on macOS); `peerd` runs in **1 thread** with non-blocking TLS handshakes and **1,488 KB `VmData`** (17.8x lower than v2.0.0's `26,548 KB`).
+
 ## v2.0.0
 
 Native Rust rewrite (`bscode`) + resident pinned-TLS 1.3 cross-computer daemon (`bscode peerd`): eliminates Node.js, TypeScript runtime, and external agent harness overhead for >10x lower RAM, >50x smaller disk footprint, and single-digit-millisecond CLI & LAN mesh latency.

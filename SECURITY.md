@@ -17,8 +17,8 @@ remote listeners are disabled. Outbound connections occur only to:
    `bscode` releases (`bscode update`, or the optional daily notice). Disable the
    daily check with `auto_update = false` or `BSCODE_NO_UPDATE_CHECK=1`.
 4. **User-configured peers (`bscode peers` / `peerd`)** when explicitly paired or
-   invoked: `peerd` serves HTTP/2 + TLS 1.3 with SHA-256 certificate pinning,
-   256-bit constant-time bearer authentication, and a strict allowlist of local
+   invoked: `peerd` serves HTTPS (TLS) with SHA-256 certificate pinning,
+   constant-time bearer authentication, and a strict allowlist of local
    loopback model server ports (falling back to user-configured SSH targets).
 
 Run `/privacy` in the TUI at any time to inspect active endpoints and storage
@@ -31,9 +31,10 @@ paths.
   to import explicitly).
 - API keys are read in-process from `~/.bs/keys.json` and stripped from child
   tool, shell, Python `run_code` (PTC), and MCP server environments via
-  `sanitized_env()`, so tool subprocesses cannot inspect them via `env`.
-- Logs, stderr, and session transcripts redact bearer tokens and known key
-  prefixes.
+  `build_sanitized_env()`, so tool subprocesses cannot inspect them via `env`.
+- Provider custom headers are masked (`••••`) in `bscode config show` and peer
+  config exports; API keys live in `~/.bs/keys.json` (`0600`) and are excluded
+  from config output and child environments.
 - Sensitive paths (`~/.bs/keys.json`, `~/.bs/config.json`, `~/.bs/logs`,
   `~/.bs/peerd-key.pem`, `~/.bs/peer-tokens.json`, `~/.bs/peer-sync-state.json`,
   `~/.ssh`, `~/.aws`, browser profiles, `.env` files, and similar credential
@@ -53,9 +54,10 @@ paths.
   `eval`, `env`, `xargs`, `sudo`/`doas`, `nohup`, `timeout`, `nice`,
   `command`/`exec`/`builtin`, `find -exec`, `$(...)`, backticks, subshells,
   pipelines, and shell heredocs). Unparseable lines prompt for approval.
-- Every TUI transition into `always-approve` prompts for confirmation with No
-  preselected. Headless runs refuse a saved `always-approve` setting unless
-  explicitly passed via `--yolo` / `--always-approve` / `--dangerously-skip-permissions`.
+- `/always-approve` prompts for confirmation with No preselected; `Shift+Tab`
+  cycles directly through `ask → plan → auto → always-approve`. Headless runs
+  refuse a saved `always-approve` setting unless explicitly passed via `--yolo` /
+  `--always-approve` / `--dangerously-skip-permissions`.
 
 ## Reproducible installs & updates
 

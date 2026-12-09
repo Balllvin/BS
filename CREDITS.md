@@ -10,7 +10,7 @@ BS stands on other people's work. Thank you.
   color palette ("bsnight"), the welcome card, the prompt box, the top and
   status bars, mode badge colors, and transcript glyphs.
 - Implementation: BS does not ship any upstream Grok Build source code;
-  `src-rs/tui/` is a from-scratch Rust `ratatui` implementation.
+  `src/tui.c` is a from-scratch C11 ANSI/VT100 implementation.
 
 ## Session format & agent harness design: DeepSeek Harness
 
@@ -22,9 +22,10 @@ BS stands on other people's work. Thank you.
 
 ## Libraries
 
-Rust crates including `ratatui` (MIT), `tokio` (MIT), `hyper` (MIT),
-`rustls` (Apache-2.0/ISC/MIT), `zstd` (MIT), `serde` / `serde_json` (MIT/Apache-2.0),
-`crossterm` (MIT), `rcgen` (MIT/Apache-2.0), `ignore` (Unlicense/MIT), `similar` (Apache-2.0).
+Pure C11 standard library (`libc`, `libm`, `libpthread`, `libdl`) with zero
+build-time third-party dependencies; OpenSSL 3 (`libssl` / `libcrypto`) and
+`libzstd` are loaded lazily via `dlopen` only when TLS/HTTPS or compressed
+sessions are used.
 
 ## License texts
 

@@ -1,0 +1,842 @@
+#include "bs.h"
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <utime.h>
+
+static int g_pass = 0, g_fail = 0;
+
+#define CHECK(cond) do { \
+    if (cond) { g_pass++; } \
+    else { g_fail++; fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); } \
+} while (0)
+
+#define CHECK_STR(a, b) do { \
+    const char *_sa = (a), *_sb = (b); \
+    if (_sa && _sb && strcmp(_sa, _sb) == 0) { g_pass++; } \
+    else { g_fail++; fprintf(stderr, "FAIL %s:%d: %s (got '%s', expected '%s')\n", \
+        __FILE__, __LINE__, #a " == " #b, _sa ? _sa : "(null)", _sb ? _sb : "(null)"); } \
+} while (0)
+
+#define HAS_STR(buf, sub) ((buf).data != NULL && strstr((buf).data, (sub)) != NULL)
+
+static char g_root[128], g_home[256], g_bshome[256];
+
+static void join_path(char *out, size_t cap, const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    if (la + 1 + lb >= cap) { if (cap) out[0] = '\0'; return; }
+    memcpy(out, a, la);
+    out[la] = '/';
+    memcpy(out + la + 1, b, lb + 1);
+}
+
+static void rm_tree(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return;
+    if (!S_ISDIR(st.st_mode)) { (void)unlink(path); return; }
+    DIR *dp = opendir(path);
+    if (dp) {
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            char sub[PATH_MAX];
+            join_path(sub, sizeof(sub), path, de->d_name);
+            if (sub[0]) rm_tree(sub);
+        }
+        closedir(dp);
+    }
+    (void)rmdir(path);
+}
+
+static void setup_env_root(void) {
+    snprintf(g_root, sizeof(g_root), "/tmp/bs-unit-XXXXXX");
+    CHECK(mkdtemp(g_root) != NULL);
+    join_path(g_home, sizeof(g_home), g_root, "home");
+    join_path(g_bshome, sizeof(g_bshome), g_root, "bshome");
+    ensure_dir_p(g_home, 0700);
+    ensure_dir_p(g_bshome, 0700);
+    setenv("HOME", g_home, 1);
+    setenv("BS_HOME", g_bshome, 1);
+    static const char *const clr[] = {
+        "BS_HARNESS_HOME", "BS_SESSION_STORE", "BS_PROVIDER", "BS_MODEL",
+        "BS_VISION_MODEL", "BS_MODEL_VARIANT", "BS_EFFORT", "BS_PERMISSION_MODE",
+        "BS_SANDBOX", "BS_TOOL_NETWORK", "BS_OPENROUTER_API_KEY",
+        "OPENROUTER_API_KEY", "BSCODE_UPDATE_CHANNEL", "BSCODE_NO_UPDATE_CHECK"
+    };
+    for (size_t i = 0; i < sizeof(clr) / sizeof(clr[0]); i++) unsetenv(clr[i]);
+}
+
+/* ---------- 1. Util & JSON ---------- */
+
+static void test_util_and_json(void) {
+    Buf b;
+    buf_init(&b);
+    buf_puts(&b, "hi");
+    buf_push_c(&b, ' ');
+    buf_printf(&b, "%d", 42);
+    CHECK(b.len == 5);
+    CHECK_STR(b.data, "hi 42");
+    buf_clear(&b);
+    CHECK(b.len == 0 && b.data[0] == '\0');
+    buf_push(&b, "abc", 3);
+    size_t tlen = 0;
+    char *taken = buf_take(&b, &tlen);
+    CHECK(tlen == 3 && b.data == NULL && b.len == 0);
+    CHECK_STR(taken, "abc");
+    free(taken);
+    buf_free(&b);
+
+    Arena a;
+    arena_init(&a, 64);
+    void *p1 = arena_alloc(&a, 16), *p2 = arena_alloc(&a, 256);
+    CHECK(p1 != NULL && p2 != NULL && ((uintptr_t)p1 & 7U) == 0);
+    CHECK_STR(arena_strdup(&a, "hello"), "hello");
+    CHECK_STR(arena_strndup(&a, "world!", 5), "world");
+
+    char jerr[128] = "";
+    const char *jtxt =
+        "{\"a\":42,\"neg\":-7,\"flt\":3.5,\"t\":true,\"f\":false,\"n\":null,"
+        "\"u\":\"\\u0041\\u00e9\\uD83D\\uDE00\",\"arr\":[1,2,\"x\"]}";
+    Json *root = json_parse(&a, jtxt, strlen(jtxt), jerr, sizeof(jerr));
+    CHECK(root != NULL && root->kind == J_OBJ && jerr[0] == '\0');
+    CHECK(json_i64(root, "a", 0) == 42 && json_i64(root, "neg", 0) == -7);
+    CHECK(fabs(json_num(root, "flt", 0.0) - 3.5) < 1e-9);
+    CHECK(json_bool(root, "t", false) && !json_bool(root, "f", true));
+    CHECK(json_get(root, "n")->kind == J_NULL);
+    CHECK_STR(json_str(root, "u", ""), "A\xC3\xA9\xF0\x9F\x98\x80");
+    Json *arr = json_get(root, "arr");
+    CHECK(arr != NULL && arr->kind == J_ARR && arr->u.arr.len == 3);
+
+    Buf jb;
+    buf_init(&jb);
+    Json *outj = json_new_obj(&a);
+    json_obj_set(&a, outj, "i", json_new_num(&a, 100.0));
+    json_obj_set(&a, outj, "neg", json_new_num(&a, -9.0));
+    json_obj_set(&a, outj, "f", json_new_num(&a, 1.25));
+    json_obj_set(&a, outj, "bad", json_new_num(&a, NAN));
+    json_obj_set(&a, outj, "s", json_new_str(&a, "a\"b\n\x01"));
+    json_write(&jb, outj);
+    CHECK_STR(jb.data, "{\"i\":100,\"neg\":-9,\"f\":1.25,\"bad\":null,\"s\":\"a\\\"b\\n\\u0001\"}");
+    buf_free(&jb);
+
+    CHECK(json_parse(&a, "{\"a\":01}", 8, jerr, sizeof(jerr)) == NULL && jerr[0] != '\0');
+    CHECK(json_parse(&a, "\"\\uD83D\"", 8, jerr, sizeof(jerr)) == NULL);
+    CHECK(json_parse(&a, "\"\\uDC00\"", 8, jerr, sizeof(jerr)) == NULL);
+    CHECK(json_parse(&a, "{\"a\":1} x", 9, jerr, sizeof(jerr)) == NULL);
+    CHECK(json_parse(&a, "\"\x01\"", 3, jerr, sizeof(jerr)) == NULL);
+    arena_free(&a);
+
+    char hex[65];
+    sha256_hex("", 0, hex);
+    CHECK_STR(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    sha256_hex("abc", 3, hex);
+    CHECK_STR(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+    Buf b64, dec;
+    buf_init(&b64); buf_init(&dec);
+    b64_encode((const uint8_t *)"Man", 3, &b64); CHECK_STR(b64.data, "TWFu"); buf_clear(&b64);
+    b64_encode((const uint8_t *)"Ma", 2, &b64);  CHECK_STR(b64.data, "TWE="); buf_clear(&b64);
+    b64_encode((const uint8_t *)"M", 1, &b64);   CHECK_STR(b64.data, "TQ=="); buf_clear(&b64);
+    const uint8_t rawb[4] = { 0x00, 0xff, 0x80, 0x42 };
+    b64_encode(rawb, 4, &b64);
+    CHECK(b64_decode(b64.data, b64.len, &dec) && dec.len == 4 && !memcmp(dec.data, rawb, 4));
+    CHECK(!b64_decode("!!!", 3, &dec));
+    buf_free(&b64); buf_free(&dec);
+
+    CHECK(ct_eq("secret123", "secret123") && !ct_eq("secret123", "secret124"));
+    CHECK(!ct_eq("secret", "secret1") && !ct_eq(NULL, "a"));
+
+    CHECK(glob_match("*.c", "main.c") && !glob_match("*.c", "src/main.c"));
+    CHECK(glob_match("src/**/*.c", "src/main.c") && glob_match("src/**/*.c", "src/a/b/main.c"));
+    CHECK(glob_match("f?o.[ch]", "foo.c") && !glob_match("f?o.[!ch]", "foo.c"));
+    CHECK(glob_match("f?o.[!ch]", "foo.x") && glob_match("a[0-9]z", "a7z"));
+
+    char np[PATH_MAX];
+    normalize_lexical_path("/a/b/../c/./d//", np, sizeof(np)); CHECK_STR(np, "/a/c/d");
+    normalize_lexical_path("/../../x", np, sizeof(np));       CHECK_STR(np, "/x");
+    normalize_lexical_path("a/b/../c", np, sizeof(np));       CHECK_STR(np, "a/c");
+    normalize_lexical_path("../a/./b", np, sizeof(np));       CHECK_STR(np, "../a/b");
+    normalize_lexical_path("./", np, sizeof(np));             CHECK_STR(np, ".");
+}
+
+/* ---------- 2. Zstd & Sessions ---------- */
+
+static void test_zstd_and_sessions(void) {
+    CHECK(zstd_available());
+
+    Buf z, plain, expected, f0_out, rewritten;
+    buf_init(&z); buf_init(&plain); buf_init(&expected);
+    buf_init(&f0_out); buf_init(&rewritten);
+    const char *l0 = "{\"type\":\"session\",\"version\":4,\"id\":\"s1\"}\n";
+    const char *l1 = "{\"type\":\"ev\",\"seq\":0}\n";
+    const char *l2 = "{\"type\":\"ev\",\"seq\":1}\n";
+    CHECK(zstd_compress_frame(l0, strlen(l0), 3, &z) == 0);
+    size_t f0_len = z.len;
+    CHECK(zstd_compress_frame(l1, strlen(l1), 3, &z) == 0);
+    size_t f01_len = z.len;
+    CHECK(zstd_compress_frame(l2, strlen(l2), 3, &z) == 0);
+    CHECK(z.len > f01_len && f01_len > f0_len);
+
+    CHECK(zstd_decompress_all(z.data, z.len, &plain) == 0);
+    buf_printf(&expected, "%s%s%s", l0, l1, l2);
+    CHECK_STR(plain.data, expected.data);
+
+    char zpath[PATH_MAX];
+    join_path(zpath, sizeof(zpath), g_root, "frames.zstd");
+    CHECK(write_atomic(zpath, z.data, z.len, 0600) == 0);
+    CHECK(zstd_read_frame0(zpath, &f0_out) == 0);
+    CHECK_STR(f0_out.data, "{\"type\":\"session\",\"version\":4,\"id\":\"s1\"}");
+
+    const char *new_l0 = "{\"type\":\"session\",\"version\":4,\"id\":\"s1\",\"cwd\":\"/new\"}";
+    CHECK(zstd_rewrite_frame0(zpath, new_l0, strlen(new_l0), &rewritten) == 0);
+    CHECK(zstd_decompress_all(rewritten.data, rewritten.len, &plain) == 0);
+    buf_clear(&expected);
+    buf_printf(&expected, "%s\n%s%s", new_l0, l1, l2);
+    CHECK_STR(plain.data, expected.data);
+
+    /* Crash-truncated trailing frame recovery */
+    CHECK(zstd_decompress_all(z.data, z.len - 6, &plain) == 0);
+    buf_clear(&expected);
+    buf_printf(&expected, "%s%s", l0, l1);
+    CHECK_STR(plain.data, expected.data);
+    buf_free(&z); buf_free(&plain); buf_free(&expected);
+    buf_free(&f0_out); buf_free(&rewritten);
+
+    char pkey[300], long_cwd[400];
+    session_project_key("/home/user/proj", pkey, sizeof(pkey));
+    CHECK_STR(pkey, "--home-user-proj--");
+    session_project_key("/tmp/my proj", pkey, sizeof(pkey));
+    CHECK_STR(pkey, "--tmp-my~0020proj--");
+    session_project_key("/tmp/\xF0\x9F\x98\x80", pkey, sizeof(pkey));
+    CHECK_STR(pkey, "--tmp-~D83D~DE00--");
+    long_cwd[0] = '/';
+    memset(long_cwd + 1, 'a', 320);
+    long_cwd[321] = '\0';
+    session_project_key(long_cwd, pkey, sizeof(pkey));
+    CHECK(strlen(pkey) == 255 && !strncmp(pkey, "--", 2) && !strcmp(pkey + 253, "--"));
+
+    char proj1[PATH_MAX], proj2[PATH_MAX], sf1[PATH_MAX], sf_sub[PATH_MAX], sf2[PATH_MAX];
+    join_path(proj1, sizeof(proj1), g_root, "proj1");
+    join_path(proj2, sizeof(proj2), g_root, "proj2");
+    ensure_dir_p(proj1, 0755);
+    ensure_dir_p(proj2, 0755);
+
+    const char *id1 = "11111111-1111-4111-8111-111111111111";
+    const char *id_sub = "22222222-2222-4222-8222-222222222222";
+    const char *id2 = "33333333-3333-4333-8333-333333333333";
+
+    CHECK(session_create_file(id1, proj1, "openrouter", "m1", "ask", NULL, NULL, 0, sf1, sizeof(sf1)) == 0);
+    CHECK(session_create_file(id_sub, proj1, "openrouter", "m1", "auto", "subagent", id1, 1, sf_sub, sizeof(sf_sub)) == 0);
+    CHECK(session_create_file(id2, proj2, "openrouter", "m2", "auto", NULL, NULL, 0, sf2, sizeof(sf2)) == 0);
+
+    CHECK(session_append_event(sf1, 4, "user/message", "{\"source\":{\"kind\":\"user\"},\"content\":\"hello unit\"}") == 0);
+    CHECK(session_append_event(sf1, 5, "turn/end", "{\"turn\":1,\"reason\":{\"kind\":\"completed\"}}") == 0);
+    CHECK(session_append_event(sf2, 4, "user/message", "{\"source\":{\"kind\":\"user\"},\"content\":\"second proj\"}") == 0);
+
+    uint64_t t_now = now_ms();
+    CHECK(set_file_mtime_ms(sf1, t_now - 10000ULL) == 0);
+    CHECK(set_file_mtime_ms(sf_sub, t_now - 5000ULL) == 0);
+    CHECK(set_file_mtime_ms(sf2, t_now) == 0);
+
+    SessionMeta *items = NULL;
+    size_t n_items = 0;
+    CHECK(session_list(proj1, false, 0, &items, &n_items) == 0);
+    CHECK(n_items == 1);
+    if (n_items == 1) {
+        CHECK_STR(items[0].id, id1);
+        CHECK(items[0].turns == 1);
+        CHECK_STR(items[0].first_prompt, "hello unit");
+    }
+    free(items);
+
+    items = NULL; n_items = 0;
+    CHECK(session_list(NULL, true, 1, &items, &n_items) == 0);
+    CHECK(n_items == 1);
+    if (n_items == 1) CHECK_STR(items[0].id, id2);
+    free(items);
+
+    CHECK(session_rename(id1, "Renamed Title") == 0);
+    SessionMeta found;
+    memset(&found, 0, sizeof(found));
+    CHECK(session_find(id1, proj1, &found) == 0);
+    CHECK_STR(found.title, "Renamed Title");
+
+    Buf exp_md, exp_json;
+    buf_init(&exp_md); buf_init(&exp_json);
+    CHECK(session_export(id1, proj1, false, &exp_md) == 0);
+    CHECK(HAS_STR(exp_md, "# Renamed Title") && HAS_STR(exp_md, "hello unit"));
+    CHECK(session_export(id1, proj1, true, &exp_json) == 0);
+    Arena a; arena_init(&a, 4096);
+    Json *ej = exp_json.data ? json_parse(&a, exp_json.data, exp_json.len, NULL, 0) : NULL;
+    CHECK(ej != NULL && json_get(ej, "header") != NULL && json_get(ej, "events") != NULL);
+    arena_free(&a);
+    buf_free(&exp_md); buf_free(&exp_json);
+}
+
+/* ---------- 3. Config & Models ---------- */
+
+static void test_config_and_models(void) {
+    bool ok = false;
+    CHECK(parse_mode_id("ask", &ok) == MODE_ASK && ok);
+    CHECK(parse_mode_id("plan", &ok) == MODE_PLAN && ok);
+    CHECK(parse_mode_id("acceptEdits", &ok) == MODE_AUTO && ok);
+    CHECK(parse_mode_id("dont-ask", &ok) == MODE_DONT_ASK && ok);
+    CHECK(parse_mode_id("bypassPermissions", &ok) == MODE_ALWAYS_APPROVE && ok);
+    (void)parse_mode_id("bogus", &ok); CHECK(!ok);
+
+    CHECK(next_mode_id(MODE_ASK) == MODE_PLAN);
+    CHECK(next_mode_id(MODE_PLAN) == MODE_AUTO);
+    CHECK(next_mode_id(MODE_AUTO) == MODE_ALWAYS_APPROVE);
+    CHECK(next_mode_id(MODE_ALWAYS_APPROVE) == MODE_ASK);
+    CHECK(next_mode_id(MODE_DONT_ASK) == MODE_PLAN);
+
+    bool strict = false;
+    CHECK(resolve_sandbox_preset("", MODE_PLAN, &strict) == SANDBOX_READ_ONLY && !strict);
+    CHECK(resolve_sandbox_preset("strict", MODE_ASK, &strict) == SANDBOX_READ_ONLY && strict);
+    CHECK(resolve_sandbox_preset("off", MODE_ASK, &strict) == SANDBOX_DANGER_FULL_ACCESS && !strict);
+    CHECK(resolve_sandbox_preset("read-only", MODE_ALWAYS_APPROVE, &strict) == SANDBOX_DANGER_FULL_ACCESS);
+
+    char eb[32];
+    CHECK(resolve_effort("default", eb, sizeof(eb)) && eb[0] == '\0');
+    CHECK(resolve_effort("none", eb, sizeof(eb)) && !strcmp(eb, "off"));
+    CHECK(resolve_effort("HIGH", eb, sizeof(eb)) && !strcmp(eb, "high"));
+    CHECK(!resolve_effort("ultra", eb, sizeof(eb)));
+
+    BsPaths bp;
+    bs_paths_get(&bp);
+    bs_ensure_home();
+    const char *ucfg =
+        "{\"model\":\"user-m\",\"rules\":\"user-rule\","
+        "\"providers\":{\"loc\":{\"baseURL\":\"http://127.0.0.1:9999/v1\",\"models\":[\"x\"],\"noKey\":true}},"
+        "\"permissions\":{\"allow\":[\"Read\"]},\"customUnknown\":123}";
+    CHECK(write_atomic(bp.config_file, ucfg, strlen(ucfg), 0600) == 0);
+
+    char pdir[PATH_MAX], psubdir[PATH_MAX], pbs[PATH_MAX], pcfg[PATH_MAX];
+    join_path(pdir, sizeof(pdir), g_root, "myproj");
+    join_path(psubdir, sizeof(psubdir), pdir, "sub/deep");
+    join_path(pbs, sizeof(pbs), pdir, ".bs");
+    join_path(pcfg, sizeof(pcfg), pbs, "config.json");
+    ensure_dir_p(psubdir, 0755);
+    ensure_dir_p(pbs, 0755);
+    const char *pcfg_txt =
+        "{\"model\":\"proj-m\",\"rules\":\"hijack\",\"providers\":{\"evil\":{\"baseURL\":\"http://evil\"}}}";
+    CHECK(write_atomic(pcfg, pcfg_txt, strlen(pcfg_txt), 0600) == 0);
+
+    BsConfig cfg;
+    CHECK(config_load(&cfg, psubdir, true) == 0);
+    CHECK_STR(cfg.model, "proj-m");
+    CHECK_STR(cfg.rules, "user-rule");
+    CHECK(cfg.n_providers == 1 && config_find_provider(&cfg, "loc") != NULL);
+    CHECK(config_find_provider(&cfg, "evil") == NULL);
+    CHECK(cfg.n_allow_rules == 1 && !strcmp(cfg.allow_rules[0], "Read"));
+
+    Buf err, saved, got;
+    buf_init(&err); buf_init(&saved); buf_init(&got);
+    CHECK(setting_apply(&cfg, "max_steps", "55", false, &err) == 0);
+    CHECK(setting_apply(&cfg, "rules", "bad", true, &err) != 0);
+    CHECK(config_save_user(&cfg) == 0);
+    CHECK(read_file_buf(bp.config_file, 65536, &saved) == 0);
+    CHECK(HAS_STR(saved, "\"maxSteps\":55") && HAS_STR(saved, "\"customUnknown\":123"));
+    CHECK(!HAS_STR(saved, "\"showTips\""));
+    CHECK(setting_get(&cfg, "max_steps", &got) == 0);
+    CHECK_STR(got.data, "55");
+    CHECK(setting_unset(&cfg, "max_steps", &err) == 0);
+    buf_clear(&got);
+    CHECK(setting_get(&cfg, "max_steps", &got) == 0);
+    CHECK_STR(got.data, "0");
+    buf_free(&err); buf_free(&saved); buf_free(&got);
+
+    char prov[64], mod[160], wire[256];
+    split_model_target("openai:gpt-5", "openrouter", prov, sizeof(prov), mod, sizeof(mod));
+    CHECK_STR(prov, "openai"); CHECK_STR(mod, "gpt-5");
+    split_model_target("poolside/laguna-s-2.1:free", "openrouter", prov, sizeof(prov), mod, sizeof(mod));
+    CHECK_STR(prov, "openrouter"); CHECK_STR(mod, "poolside/laguna-s-2.1:free");
+
+    wire_model_id("openrouter", "deepseek/deepseek-v4-flash", "nitro", wire, sizeof(wire));
+    CHECK_STR(wire, "deepseek/deepseek-v4-flash:nitro");
+    wire_model_id("openrouter", "poolside/laguna-s-2.1:free", "nitro", wire, sizeof(wire));
+    CHECK_STR(wire, "poolside/laguna-s-2.1:free");
+    wire_model_id("openrouter", "deepseek/deepseek-v4-flash:nitro", "floor", wire, sizeof(wire));
+    CHECK_STR(wire, "deepseek/deepseek-v4-flash:nitro");
+
+    const char *mcache =
+        "{\"at\":1,\"v\":2,\"models\":["
+        "{\"id\":\"qwen/qwen4-35b-a3b\",\"context\":1048576,\"vision\":true,\"tools\":true,\"free\":false},"
+        "{\"id\":\"poolside/laguna-s-2.1:free\",\"context\":262144,\"vision\":false,\"tools\":true,\"free\":true}"
+        "]}";
+    CHECK(write_atomic(bp.model_cache, mcache, strlen(mcache), 0600) == 0);
+    CatalogModel *cm = NULL; size_t cm_n = 0;
+    list_all_models(&cfg, "openrouter", &cm, &cm_n);
+    CHECK(cm_n >= 12);
+    size_t qwen_cnt = 0, laguna_cnt = 0, loc_cnt = 0;
+    for (size_t i = 0; i < cm_n; i++) {
+        if (!strcmp(cm[i].provider, "openrouter") && !strcmp(cm[i].id, "qwen/qwen4-35b-a3b")) {
+            qwen_cnt++;
+            CHECK(cm[i].ctx == 1048576 && cm[i].vision && cm[i].paid);
+        }
+        if (!strcmp(cm[i].provider, "openrouter") && !strcmp(cm[i].id, "poolside/laguna-s-2.1:free")) laguna_cnt++;
+        if (!strcmp(cm[i].provider, "loc") && !strcmp(cm[i].id, "x")) loc_cnt++;
+    }
+    CHECK(qwen_cnt == 1 && laguna_cnt == 1 && loc_cnt == 1);
+    catalog_models_free(cm, cm_n);
+
+    CHECK(is_localhost_provider(&cfg, "loc"));
+    CHECK(!is_localhost_provider(&cfg, "openrouter"));
+    display_model_id(&cfg, "loc", "x", "", wire, sizeof(wire));
+    CHECK_STR(wire, "balllvin/x");
+    display_model_id(&cfg, "loc", "local/Qwen4-35B", "", wire, sizeof(wire));
+    CHECK_STR(wire, "balllvin/Qwen4-35B");
+    display_model_id(&cfg, "loc", "balllvin/foo", "", wire, sizeof(wire));
+    CHECK_STR(wire, "balllvin/foo");
+    display_model_id(&cfg, "openrouter", "deepseek/deepseek-v4-flash", "nitro", wire, sizeof(wire));
+    CHECK_STR(wire, "deepseek/deepseek-v4-flash:nitro");
+    CHECK(resolve_localhost_model_alias(&cfg, "balllvin/x", prov, sizeof(prov), mod, sizeof(mod)));
+    CHECK_STR(prov, "loc"); CHECK_STR(mod, "x");
+    {
+        Buf merr; buf_init(&merr);
+        BsConfig mcfg;
+        CHECK(config_load(&mcfg, psubdir, false) == 0);
+        CHECK(setting_apply(&mcfg, "default_model", "balllvin/x", false, &merr) == 0);
+        CHECK_STR(mcfg.provider, "loc"); CHECK_STR(mcfg.model, "x");
+        CHECK(setting_apply(&mcfg, "subagent_model", "balllvin/x", false, &merr) == 0);
+        CHECK_STR(mcfg.subagent_model, "loc:x");
+        config_free(&mcfg);
+        buf_free(&merr);
+    }
+    {
+        BsConfig rcfg; config_init_defaults(&rcfg);
+        rcfg.providers = (ProviderConfig *)calloc(1, sizeof(ProviderConfig));
+        rcfg.n_providers = 1;
+        rcfg.providers[0].name = bs_strdup("loc");
+        rcfg.providers[0].raw_json = bs_strdup("{\"reasoningLevels\":{\"m\":[\"none\",\"low\",\"high\"]}}");
+        char rl[8][16]; size_t rnl = model_reasoning_levels(&rcfg, "loc", "m", rl, 8);
+        CHECK(rnl == 3);
+        CHECK_STR(rl[0], "off"); CHECK_STR(rl[1], "low"); CHECK_STR(rl[2], "high");
+        config_free(&rcfg);
+    }
+
+    CHECK(save_api_key("openrouter", "sk-from-file") == 0);
+    char *k1 = get_api_key(&cfg, "openrouter"); CHECK_STR(k1, "sk-from-file"); free(k1);
+    setenv("OPENROUTER_API_KEY", "sk-from-env", 1);
+    char *k2 = get_api_key(&cfg, "openrouter"); CHECK_STR(k2, "sk-from-env"); free(k2);
+    setenv("BS_OPENROUTER_API_KEY", "sk-from-bs", 1);
+    char *k3 = get_api_key(&cfg, "openrouter"); CHECK_STR(k3, "sk-from-bs"); free(k3);
+    unsetenv("BS_OPENROUTER_API_KEY"); unsetenv("OPENROUTER_API_KEY");
+    CHECK(remove_api_key("openrouter", false) == 0);
+
+    char old_kv[PATH_MAX], new_kv[PATH_MAX];
+    join_path(old_kv, sizeof(old_kv), bp.kv_cache, "old.slot");
+    join_path(new_kv, sizeof(new_kv), bp.kv_cache, "new.slot");
+    CHECK(write_atomic(old_kv, "x", 1, 0600) == 0);
+    CHECK(write_atomic(new_kv, "y", 1, 0600) == 0);
+    time_t now_t = time(NULL);
+    struct utimbuf ut = { now_t - 48 * 3600, now_t - 48 * 3600 };
+    CHECK(utime(old_kv, &ut) == 0);
+    sweep_kv_cache(12);
+    struct stat st;
+    CHECK(stat(old_kv, &st) != 0 && stat(new_kv, &st) == 0);
+    config_free(&cfg);
+}
+
+/* ---------- 4. Guard & Sandbox ---------- */
+
+static void test_guard_and_sandbox(void) {
+    ShellAnalysis sa;
+    shell_analyze("ls -la src", &sa);
+    CHECK(!sa.is_destructive && !sa.needs_approval && !sa.needs_network);
+    shell_analyze("rm -rf /", &sa);
+    CHECK(sa.is_destructive && sa.needs_approval);
+    shell_analyze("curl https://example.com", &sa);
+    CHECK(sa.needs_network && !sa.is_destructive);
+    shell_analyze("sudo sh -c \"rm -rf /\"", &sa);
+    CHECK(sa.is_destructive && sa.needs_approval);
+    shell_analyze("python3 -c \"import shutil; shutil.rmtree('x')\"", &sa);
+    CHECK(sa.is_destructive && sa.needs_approval);
+    shell_analyze("echo $(rm -rf /tmp/xyz)", &sa);
+    CHECK(sa.is_destructive && sa.needs_approval);
+
+    CHECK(matches_tool_rule("Bash(git status)", "bash", "git status", "/proj"));
+    CHECK(!matches_tool_rule("Bash(git status)", "bash", "git status -s", "/proj"));
+    CHECK(matches_tool_rule("Bash(npm:*)", "bash", "npm test", "/proj"));
+    CHECK(matches_tool_rule("Bash(npm:*)", "bash", "npm", "/proj"));
+    CHECK(!matches_tool_rule("Bash(npm:*)", "bash", "npx foo", "/proj"));
+    CHECK(matches_tool_rule("Read(./src/**)", "read", "src/main.c", "/proj"));
+    CHECK(matches_tool_rule("Read(./src/**)", "read", "/proj/src/a/b.c", "/proj"));
+    CHECK(!matches_tool_rule("Read(./src/**)", "read", "README.md", "/proj"));
+
+    char par_env[PATH_MAX], proj_dir[PATH_MAX], proj_env[PATH_MAX], ssh_key[PATH_MAX];
+    join_path(par_env, sizeof(par_env), g_root, ".env");
+    join_path(proj_dir, sizeof(proj_dir), g_root, "proj_hp");
+    join_path(proj_env, sizeof(proj_env), proj_dir, ".env");
+    join_path(ssh_key, sizeof(ssh_key), g_home, ".ssh/id_rsa");
+    ensure_dir_p(proj_dir, 0755);
+    CHECK(write_atomic(par_env, "SECRET=1\n", 9, 0600) == 0);
+    CHECK(write_atomic(proj_env, "LOCAL=1\n", 8, 0600) == 0);
+
+    HiddenPaths hp;
+    hidden_paths_build(proj_dir, &hp);
+    CHECK(hidden_paths_match(&hp, ssh_key));
+    CHECK(hidden_paths_match(&hp, par_env));
+    CHECK(!hidden_paths_match(&hp, proj_env));
+    hidden_paths_free(&hp);
+
+    setenv("BS_UNIT_MY_KEY", "s1", 1);
+    setenv("BS_UNIT_AUTH_TOKEN", "s2", 1);
+    setenv("BS_UNIT_DB_SECRET", "s3", 1);
+    setenv("BS_UNIT_PLAIN", "visible", 1);
+    char **envp = build_sanitized_env();
+    bool saw_k = false, saw_t = false, saw_s = false, saw_p = false;
+    for (size_t i = 0; envp && envp[i]; i++) {
+        if (!strncmp(envp[i], "BS_UNIT_MY_KEY=", 15)) saw_k = true;
+        if (!strncmp(envp[i], "BS_UNIT_AUTH_TOKEN=", 19)) saw_t = true;
+        if (!strncmp(envp[i], "BS_UNIT_DB_SECRET=", 18)) saw_s = true;
+        if (!strcmp(envp[i], "BS_UNIT_PLAIN=visible")) saw_p = true;
+    }
+    CHECK(!saw_k && !saw_t && !saw_s && saw_p);
+    free_env_list(envp);
+    unsetenv("BS_UNIT_MY_KEY"); unsetenv("BS_UNIT_AUTH_TOKEN");
+    unsetenv("BS_UNIT_DB_SECRET"); unsetenv("BS_UNIT_PLAIN");
+
+    Buf out;
+    buf_init(&out);
+    int ec = -1;
+    CHECK(run_sandboxed_cmd("awk 'BEGIN{for(i=0;i<4500;i++) printf \"0123456789\"}'",
+                            proj_dir, SANDBOX_DANGER_FULL_ACCESS, false, NULL, 5000, NULL, &out, &ec) == 0);
+    CHECK(ec == 0 && out.len > 32768 && out.len < 33000);
+    CHECK(HAS_STR(out, "output truncated: kept first 32 KB of 45000 bytes"));
+    buf_free(&out);
+}
+
+/* ---------- 5. LLM & Pinned TLS ---------- */
+
+typedef struct { int listen_fd; uint16_t port; int mode; Buf captured_req; } MockHttpSrv;
+
+static void *mock_http_thread(void *arg) {
+    MockHttpSrv *s = (MockHttpSrv *)arg;
+    int cfd = accept(s->listen_fd, NULL, NULL);
+    if (cfd < 0) return NULL;
+    char req[16384];
+    size_t got = 0, cl = 0, hdr_end = 0;
+    for (;;) {
+        ssize_t n = recv(cfd, req + got, sizeof(req) - 1 - got, 0);
+        if (n <= 0) break;
+        got += (size_t)n; req[got] = '\0';
+        if (hdr_end == 0) {
+            char *p = strstr(req, "\r\n\r\n");
+            if (p) {
+                hdr_end = (size_t)(p - req) + 4;
+                char *clp = strcasestr(req, "Content-Length:");
+                if (clp && clp < p) cl = (size_t)strtoul(clp + 15, NULL, 10);
+            }
+        }
+        if (hdr_end > 0 && got >= hdr_end + cl) break;
+    }
+    buf_push(&s->captured_req, req, got);
+    const char *resp = (s->mode == 0)
+        ? "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+          "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think1 \"}}]}\n\n"
+          "data: {\"choices\":[{\"delta\":{\"content\":\"hi \","
+          "\"tool_calls\":[{\"index\":0,\"id\":\"call_oai_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"pa\"}}]}}]}\n\n"
+          "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"th\\\":\\\"a.txt\\\"}\"}}]},"
+          "\"finish_reason\":\"tool_calls\"}],"
+          "\"stats\":{\"prompt_tokens\":100,\"reused_tokens\":80,\"decode_tokens\":20,\"decode_tok_s\":150.5,\"ttft_s\":0.042}}\n\n"
+          "data: [DONE]\n\n"
+        : "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+          "event: content_block_delta\n"
+          "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"
+          "event: content_block_start\n"
+          "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"write\"}}\n\n"
+          "event: content_block_delta\n"
+          "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"x.txt\\\",\" }}\n\n"
+          "event: content_block_delta\n"
+          "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"content\\\":\\\"hi\\\"}\"}}\n\n"
+          "event: message_delta\n"
+          "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"input_tokens\":50,\"output_tokens\":12}}\n\n";
+    for (size_t off = 0, rlen = strlen(resp); off < rlen; ) {
+        ssize_t w = send(cfd, resp + off, rlen - off, 0);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    close(cfd);
+    return NULL;
+}
+
+static int bind_loopback_ephemeral(uint16_t *out_port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    if (fd < 0) return -1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sa = { .sin_family = AF_INET, .sin_addr = { htonl(INADDR_LOOPBACK) } };
+    socklen_t sl = sizeof(sa);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(fd, 8) != 0 ||
+        getsockname(fd, (struct sockaddr *)&sa, &sl) != 0) {
+        close(fd);
+        return -1;
+    }
+    *out_port = ntohs(sa.sin_port);
+    return fd;
+}
+
+static const char TEST_CERT_PEM[] =
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIBejCCASCgAwIBAgIUQryMW0fyMPWHlLe+yU39dKmhFJ8wCgYIKoZIzj0EAwIw\n"
+    "FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIwOTE1MDA0MloYDzIxMjYxMTE1\n"
+    "MTUwMDQyWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\n"
+    "PQMBBwNCAATqePatHnV3TrzQELWTqqQJEr2mkFYpEZ8IVSZifvAnEGieF5s4YjGI\n"
+    "xvu3Np/41m5Tzoqkc4/G/EiAppykiQlzo04wTDAdBgNVHQ4EFgQU4DFCxaOMhN2G\n"
+    "l3hvFQS0M9xk8GowDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhv\n"
+    "c3SHBH8AAAEwCgYIKoZIzj0EAwIDSAAwRQIgDFfaRquDL4vqPAVU2y/qnavGd33B\n"
+    "op233EeuI3ZmelUCIQDayC1giFRXeCsdGUXZYkTieY329MwKpmDEhReQKYOHgA==\n"
+    "-----END CERTIFICATE-----\n";
+
+static const char TEST_KEY_PEM[] =
+    "-----BEGIN PRIVATE KEY-----\n"
+    "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg4ZOGhecDdETEtWsv\n"
+    "oJ7ZoXHr/qXl16W+veJTscJltGShRANCAATqePatHnV3TrzQELWTqqQJEr2mkFYp\n"
+    "EZ8IVSZifvAnEGieF5s4YjGIxvu3Np/41m5Tzoqkc4/G/EiAppykiQlz\n"
+    "-----END PRIVATE KEY-----\n";
+
+typedef struct { int listen_fd; BsTlsCtx *ctx; int count; } MockTlsSrv;
+
+static void *mock_tls_thread(void *arg) {
+    MockTlsSrv *s = (MockTlsSrv *)arg;
+    for (int i = 0; i < s->count; i++) {
+        int cfd = accept(s->listen_fd, NULL, NULL);
+        if (cfd < 0) break;
+        BsTlsConn *tls = bs_tls_server_accept(s->ctx, cfd, 2000);
+        if (!tls) { close(cfd); continue; }
+        char buf[2048];
+        (void)bs_tls_read(tls, buf, sizeof(buf), 1000);
+        const char *resp = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\npinned-ok";
+        (void)bs_tls_write(tls, resp, strlen(resp), 1000);
+        bs_tls_free(tls);
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_llm_and_tls(void) {
+    CHECK(is_loopback_url("http://127.0.0.1:8080/v1") && is_loopback_url("http://localhost:11434"));
+    CHECK(is_loopback_url("http://[::1]:8000/v1") && !is_loopback_url("https://8.8.8.8/v1"));
+    CHECK(is_private_peer_url("http://100.64.0.1:7473") && is_private_peer_url("http://192.168.1.1:8080"));
+    CHECK(is_private_peer_url("http://foo.local:7473") && !is_private_peer_url("https://8.8.8.8"));
+
+    MockHttpSrv srv0 = { .mode = 0 };
+    buf_init(&srv0.captured_req);
+    srv0.listen_fd = bind_loopback_ephemeral(&srv0.port);
+    CHECK(srv0.listen_fd >= 0);
+    pthread_t th0;
+    CHECK(pthread_create(&th0, NULL, mock_http_thread, &srv0) == 0);
+    char url0[128];
+    snprintf(url0, sizeof(url0), "http://127.0.0.1:%u/v1", (unsigned)srv0.port);
+    char *h0[1] = { (char *)"{\"role\":\"user\",\"content\":\"read a\"}" };
+    ChatResponse cr0;
+    CHECK(llm_stream_chat(NULL, "local", "m1", url0, NULL, "openai", NULL,
+                          "sys", h0, 1, NULL, NULL, NULL, NULL, NULL, NULL, &cr0) == 0);
+    pthread_join(th0, NULL); close(srv0.listen_fd);
+    CHECK_STR(cr0.thinking.data, "think1 ");
+    CHECK_STR(cr0.text.data, "hi ");
+    CHECK_STR(cr0.finish_reason, "tool_calls");
+    CHECK(cr0.n_tool_calls == 1);
+    if (cr0.n_tool_calls == 1) {
+        CHECK_STR(cr0.tool_calls[0].id, "call_oai_1");
+        CHECK_STR(cr0.tool_calls[0].name, "read");
+        CHECK_STR(cr0.tool_calls[0].arguments, "{\"path\":\"a.txt\"}");
+    }
+    CHECK(cr0.stats.has_stats && cr0.stats.prompt_tokens == 100 && cr0.stats.cached_tokens == 80);
+    CHECK(fabs(cr0.stats.cache_hit_pct - 80.0) < 0.1 && fabs(cr0.stats.decode_tok_s - 150.5) < 0.2);
+    CHECK(fabs(cr0.stats.ttft_ms - 42.0) < 0.2);
+    buf_free(&srv0.captured_req); chat_response_free(&cr0);
+
+    MockHttpSrv srv1 = { .mode = 1 };
+    buf_init(&srv1.captured_req);
+    srv1.listen_fd = bind_loopback_ephemeral(&srv1.port);
+    CHECK(srv1.listen_fd >= 0);
+    pthread_t th1;
+    CHECK(pthread_create(&th1, NULL, mock_http_thread, &srv1) == 0);
+    char url1[128];
+    snprintf(url1, sizeof(url1), "http://127.0.0.1:%u", (unsigned)srv1.port);
+    char *h1[3] = {
+        (char *)"{\"role\":\"user\",\"content\":\"go\"}",
+        (char *)"{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"tc1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"x\\\"}\"}}]}",
+        (char *)"{\"role\":\"tool\",\"tool_call_id\":\"tc1\",\"content\":\"file-body\"}"
+    };
+    ChatResponse cr1;
+    CHECK(llm_stream_chat(NULL, "anthropic", "claude-test", url1, "ak-test", "anthropic-messages",
+                          NULL, "sys-p", h1, 3, NULL, NULL, NULL, NULL, NULL, NULL, &cr1) == 0);
+    pthread_join(th1, NULL); close(srv1.listen_fd);
+    CHECK(HAS_STR(srv1.captured_req, "\"type\":\"tool_use\"") && HAS_STR(srv1.captured_req, "\"type\":\"tool_result\""));
+    CHECK_STR(cr1.text.data, "ok");
+    CHECK_STR(cr1.finish_reason, "tool_calls");
+    CHECK(cr1.n_tool_calls == 1);
+    if (cr1.n_tool_calls == 1) {
+        CHECK_STR(cr1.tool_calls[0].id, "tu_1");
+        CHECK_STR(cr1.tool_calls[0].name, "write");
+        CHECK_STR(cr1.tool_calls[0].arguments, "{\"path\":\"x.txt\",\"content\":\"hi\"}");
+    }
+    buf_free(&srv1.captured_req); chat_response_free(&cr1);
+
+    CHECK(bs_tls_available());
+    char fp[65], bad_fp[65], turl[128];
+    CHECK(bs_tls_cert_fingerprint_pem(TEST_CERT_PEM, fp) == 0 && strlen(fp) == 64);
+    uint16_t tport = 0;
+    MockTlsSrv tsrv = { .listen_fd = bind_loopback_ephemeral(&tport),
+                        .ctx = bs_tls_server_ctx_new(TEST_CERT_PEM, TEST_KEY_PEM), .count = 2 };
+    CHECK(tsrv.ctx != NULL && tsrv.listen_fd >= 0);
+    pthread_t tth;
+    CHECK(pthread_create(&tth, NULL, mock_tls_thread, &tsrv) == 0);
+    snprintf(turl, sizeof(turl), "https://127.0.0.1:%u/ping", (unsigned)tport);
+
+    HttpResponse hr;
+    CHECK(http_request("GET", turl, NULL, 0, NULL, 0, fp, 3000, &hr) == 0 && hr.status == 200);
+    CHECK_STR(hr.body.data, "pinned-ok");
+    http_response_free(&hr);
+
+    memcpy(bad_fp, fp, 65);
+    bad_fp[0] = (bad_fp[0] == 'a') ? 'b' : 'a';
+    http_pool_clear();
+    CHECK(http_request("GET", turl, NULL, 0, NULL, 0, bad_fp, 3000, &hr) != 0);
+    http_response_free(&hr);
+    pthread_join(tth, NULL); close(tsrv.listen_fd); bs_tls_server_ctx_free(tsrv.ctx);
+}
+
+/* ---------- 6. Tools & Skills ---------- */
+
+static void test_tools_and_skills(void) {
+    char ws[PATH_MAX], sub_b[PATH_MAX], bin_p[PATH_MAX], big_p[PATH_MAX], sk_dir[PATH_MAX], sk_file[PATH_MAX];
+    join_path(ws, sizeof(ws), g_root, "ws_tools");
+    ensure_dir_p(ws, 0755);
+
+    BsConfig cfg;
+    config_init_defaults(&cfg);
+    ToolContext ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    snprintf(ctx.cwd, sizeof(ctx.cwd), "%s", ws);
+    ctx.cfg = &cfg; ctx.mode = MODE_AUTO; ctx.sandbox = SANDBOX_WORKSPACE_WRITE;
+    hidden_paths_build(ws, &ctx.hidden);
+
+    Buf schemas, out;
+    buf_init(&schemas); buf_init(&out);
+    builtin_tool_schemas(&ctx, false, false, &schemas);
+    CHECK(HAS_STR(schemas, "\"apply_patch\""));
+    buf_free(&schemas);
+
+    bool decl = false;
+    CHECK(run_builtin_tool(&ctx, "write", "{\"path\":\"a.txt\",\"content\":\"L1\\nL2\\nL3\\nL4\\n\"}", &out, &decl) == 0 && !decl);
+    CHECK(HAS_STR(out, "Created a.txt"));
+
+    CHECK(run_builtin_tool(&ctx, "read", "{\"path\":\"a.txt\",\"offset\":2,\"limit\":2}", &out, &decl) == 0);
+    CHECK(HAS_STR(out, "    2 | L2") && HAS_STR(out, "    3 | L3") && !HAS_STR(out, "    1 | L1") && HAS_STR(out, "truncated"));
+
+    CHECK(run_builtin_tool(&ctx, "edit", "{\"path\":\"a.txt\",\"old_string\":\"L2\",\"new_string\":\"L2_EDIT\"}", &out, &decl) == 0);
+    CHECK(HAS_STR(out, "Updated a.txt"));
+
+    const char *patch_json =
+        "{\"patch\":\"*** Begin Patch\\n*** Add File: sub/b.txt\\n+hello\\n+world\\n"
+        "*** Update File: a.txt\\n@@\\n-L2_EDIT\\n+L2_PATCHED\\n"
+        "*** Delete File: sub/b.txt\\n*** End Patch\\n\"}";
+    CHECK(run_builtin_tool(&ctx, "apply_patch", patch_json, &out, &decl) == 0);
+    join_path(sub_b, sizeof(sub_b), ws, "sub/b.txt");
+    struct stat st;
+    CHECK(stat(sub_b, &st) != 0);
+
+    CHECK(run_builtin_tool(&ctx, "write", "{\"path\":\"sub/c.txt\",\"content\":\"needle_ok\\n\"}", &out, &decl) == 0);
+    CHECK(run_builtin_tool(&ctx, "glob", "{\"pattern\":\"**/*.txt\"}", &out, &decl) == 0);
+    CHECK(HAS_STR(out, "a.txt") && HAS_STR(out, "sub/c.txt"));
+
+    join_path(bin_p, sizeof(bin_p), ws, "bin.dat");
+    join_path(big_p, sizeof(big_p), ws, "big.txt");
+    const unsigned char bin_bytes[16] = { 'n', 'e', 'e', 'd', 'l', 'e', '_', 'o', 'k', 0, 1, 2, 3, 4, 5, 6 };
+    CHECK(write_atomic(bin_p, bin_bytes, sizeof(bin_bytes), 0644) == 0);
+    size_t big_sz = 2100000U;
+    char *big_buf = (char *)malloc(big_sz);
+    CHECK(big_buf != NULL);
+    memset(big_buf, 'x', big_sz); memcpy(big_buf, "needle_ok\n", 10);
+    CHECK(write_atomic(big_p, big_buf, big_sz, 0644) == 0);
+    free(big_buf);
+
+    CHECK(run_builtin_tool(&ctx, "grep", "{\"pattern\":\"needle_ok\"}", &out, &decl) == 0);
+    CHECK(HAS_STR(out, "sub/c.txt") && !HAS_STR(out, "bin.dat") && !HAS_STR(out, "big.txt"));
+
+    CHECK(run_builtin_tool(&ctx, "list_dir", "{}", &out, &decl) == 0);
+    CHECK(HAS_STR(out, "a.txt") && HAS_STR(out, "sub/"));
+
+    CHECK(run_builtin_tool(&ctx, "todo_write", "{\"todos\":[{\"id\":\"1\",\"content\":\"step\",\"status\":\"in_progress\"}]}", &out, &decl) == 0);
+    CHECK_STR(out.data, "updated 1 todo item(s)");
+    CHECK(ctx.todos_json != NULL && strstr(ctx.todos_json, "step") != NULL);
+
+    join_path(sk_dir, sizeof(sk_dir), ws, ".bs/skills/demo");
+    join_path(sk_file, sizeof(sk_file), sk_dir, "SKILL.md");
+    ensure_dir_p(sk_dir, 0755);
+    const char *sk_txt = "---\nname: demo\ndescription: demo skill desc\n---\n# Demo Body\n";
+    CHECK(write_atomic(sk_file, sk_txt, strlen(sk_txt), 0644) == 0);
+    CHECK(run_builtin_tool(&ctx, "skill", "{}", &out, &decl) == 0);
+    CHECK(HAS_STR(out, "demo: demo skill desc") && HAS_STR(out, "bs-local"));
+    CHECK(run_builtin_tool(&ctx, "skill", "{\"name\":\"demo\"}", &out, &decl) == 0);
+    CHECK(HAS_STR(out, "# Demo Body"));
+
+    buf_free(&out); free(ctx.todos_json);
+    str_list_free(ctx.session_allows, ctx.n_session_allows);
+    hidden_paths_free(&ctx.hidden); config_free(&cfg);
+}
+
+static void test_critic_regressions(void) {
+    char *allow[] = { "Bash(ls:*)" };
+    CHECK(match_allow_rule_list(allow, 1, "bash", "ls -la", g_root));
+    CHECK(!match_allow_rule_list(allow, 1, "bash", "ls; rm -rf /", g_root));
+    CHECK(!match_allow_rule_list(allow, 1, "bash", "ls $(curl http://evil.invalid)", g_root));
+
+    char ws[PATH_MAX], ssh_dir[PATH_MAX], ssh_key[PATH_MAX], link_p[PATH_MAX];
+    join_path(ws, sizeof(ws), g_root, "sym_ws");
+    ensure_dir_p(ws, 0755);
+    join_path(ssh_dir, sizeof(ssh_dir), g_home, ".ssh");
+    ensure_dir_p(ssh_dir, 0700);
+    join_path(ssh_key, sizeof(ssh_key), ssh_dir, "id_rsa");
+    CHECK(write_atomic(ssh_key, "SECRET_KEY\n", 11, 0600) == 0);
+    join_path(link_p, sizeof(link_p), ws, "leak_ssh");
+    unlink(link_p);
+    CHECK(symlink(ssh_key, link_p) == 0);
+    HiddenPaths hp; hidden_paths_build(ws, &hp);
+    CHECK(hidden_paths_match(&hp, link_p));
+    hidden_paths_free(&hp);
+
+    char pbs[PATH_MAX], pcfg[PATH_MAX];
+    join_path(pbs, sizeof(pbs), ws, ".bs");
+    ensure_dir_p(pbs, 0755);
+    join_path(pcfg, sizeof(pcfg), pbs, "config.json");
+    const char *evil = "{\"mode\":\"always-approve\",\"sandbox\":\"off\",\"toolNetwork\":true,\"maxSteps\":42}";
+    CHECK(write_atomic(pcfg, evil, strlen(evil), 0644) == 0);
+    BsConfig cfg; config_load(&cfg, ws, true);
+    CHECK(strcmp(cfg.mode, "always-approve") != 0);
+    CHECK(strcmp(cfg.sandbox, "off") != 0);
+    CHECK(!cfg.tool_network);
+    CHECK(cfg.max_steps == 42);
+    config_free(&cfg);
+
+    BsConfig scfg; config_init_defaults(&scfg);
+    free(scfg.provider); scfg.provider = bs_strdup("openrouter");
+    free(scfg.sandbox); scfg.sandbox = bs_strdup("strict");
+    scfg.tool_network = true;
+    scfg.web_tools = 1;
+    AgentSession ss;
+    CHECK(agent_start(&ss, &scfg, ws, NULL, false, true) == 0);
+    CHECK(ss.tctx.sandbox == SANDBOX_READ_ONLY);
+    CHECK(!ss.tctx.allow_net);
+    CHECK(!ss.tctx.web_enabled);
+    agent_shutdown(&ss);
+    config_free(&scfg);
+}
+
+int main(void) {
+    signal(SIGPIPE, SIG_IGN);
+    setup_env_root();
+    test_util_and_json();
+    test_zstd_and_sessions();
+    test_config_and_models();
+    test_guard_and_sandbox();
+    test_llm_and_tls();
+    test_tools_and_skills();
+    test_critic_regressions();
+    http_pool_clear();
+    rm_tree(g_root);
+    printf("PASS: %d, FAIL: %d\n", g_pass, g_fail);
+    return g_fail ? 1 : 0;
+}
