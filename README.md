@@ -129,6 +129,7 @@ teamwork **on** or **off**):
 
 | Model / Adapter | Role | Apple Silicon / MLX | NVIDIA / Non-MLX (or Custom Runtime) |
 | --- | --- | --- | --- |
+| **Qwen4-35B-NVFP4** (Recommended) | `35B` MoE (`3B` active) `NVFP4` + bundled coding/agent adapters (`adapters/peft`, `adapters/mlx`) & `dflash2` | [`balllvin/Qwen4-35B-NVFP4`](https://huggingface.co/balllvin/Qwen4-35B-NVFP4) via [`Balllvin/qwen4-mac`](https://github.com/Balllvin/qwen4-mac) (`--lora-adapter .../adapters/peft`) or MLX (`--adapter-path .../adapters/mlx`) | [`balllvin/Qwen4-35B-NVFP4`](https://huggingface.co/balllvin/Qwen4-35B-NVFP4) (`vLLM` `--lora-modules adapter=.../adapters/peft`) |
 | **BS-1.0-Tiny** | `1.7B` pure `W4A16_NVFP4` (`1.83 GB`, `256K` ctx) + bundled `bscode_lora/` | — | [`balllvin/BS-1.0-Tiny-NVFP4`](https://huggingface.co/balllvin/BS-1.0-Tiny-NVFP4) (`--lora-modules bscode=.../bscode_lora`) |
 | **BS-0.5-Mini** | Rank-32 LoRA+ (`~68 MB`, Apache-2.0) on `Inkling-2-Mini` | [`balllvin/Inkling-2-Mini-MLX`](https://huggingface.co/balllvin/Inkling-2-Mini-MLX) via [`Balllvin/inkling-mac`](https://github.com/Balllvin/inkling-mac) (`--adapter balllvin/BS-0.5-Mini`) | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) + [`balllvin/BS-0.5-Mini`](https://huggingface.co/balllvin/BS-0.5-Mini) |
 | **BS-0.5-Tiny** | Rank-48 LoRA (`193 MB`) on `LFM3-1.7B` | [`balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4-MLX`](https://huggingface.co/balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4-MLX) (`--adapter bs-0.5-tiny=balllvin/BS-0.5-Tiny`) | [`balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4`](https://huggingface.co/balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4) |
@@ -140,7 +141,40 @@ teamwork **on** or **off**):
 
 ### Local Inference Engines & Quickstarts
 
-#### 1. `BS-1.0-Tiny` on NVIDIA GPU (`vLLM`)
+#### 1. `Qwen4-35B-NVFP4` + Adapter (Recommended — Apple Silicon & NVIDIA Blackwell)
+
+Download the full [`balllvin/Qwen4-35B-NVFP4`](https://huggingface.co/balllvin/Qwen4-35B-NVFP4)
+repository so you get the base weights together with the bundled coding/agent
+adapters (`adapters/peft`, `adapters/mlx`) and `dflash2` speculative drafter:
+
+```sh
+huggingface-cli download balllvin/Qwen4-35B-NVFP4 --local-dir ~/models/Qwen4-35B-NVFP4
+```
+
+Serve on Apple Silicon with [`Balllvin/qwen4-mac`](https://github.com/Balllvin/qwen4-mac)
+and register with `bscode`:
+
+```sh
+git clone https://github.com/Balllvin/qwen4-mac.git && cd qwen4-mac && make all
+./splash serve \
+  --model local/Qwen4-35B-NVFP4 \
+  --model-dir "$HOME/models/Qwen4-35B-NVFP4" \
+  --draft-model "$HOME/models/Qwen4-35B-NVFP4/dflash2" \
+  --lora-adapter "$HOME/models/Qwen4-35B-NVFP4/adapters/peft" \
+  --offline --host 127.0.0.1 --port 8097 \
+  --max-context 262144 --ple-memory 2G --kv-format nvfp4 --max-concurrent-requests 5 \
+  --state-format fp32 --cached-states exact --activations bf16 --weights fast --verify-rows auto
+
+bscode providers add qwen4 --base-url http://127.0.0.1:8097/v1 --models local/Qwen4-35B-NVFP4 --no-key
+bscode --provider qwen4 --model local/Qwen4-35B-NVFP4
+```
+
+Native MLX (`adapters/mlx`) and NVIDIA Blackwell `vLLM`
+(`--lora-modules adapter=.../adapters/peft`) setup instructions are in the
+[`balllvin/Qwen4-35B-NVFP4`](https://huggingface.co/balllvin/Qwen4-35B-NVFP4)
+model card.
+
+#### 2. `BS-1.0-Tiny` on NVIDIA GPU (`vLLM`)
 
 Download the `1.83 GB` pure `W4A16_NVFP4` checkpoint + `bscode_lora/` subfolder and
 serve both base and harness-adapted modes on one endpoint:
@@ -159,7 +193,7 @@ bscode providers add local --base-url http://127.0.0.1:8080/v1 --models bscode,b
 bscode --provider local --model bscode --harness-mode ptc --team on
 ```
 
-#### 2. `Inkling-2-Mini` + `BS-0.5-Mini` on Apple Silicon ([`Balllvin/inkling-mac`](https://github.com/Balllvin/inkling-mac))
+#### 3. `Inkling-2-Mini` + `BS-0.5-Mini` on Apple Silicon ([`Balllvin/inkling-mac`](https://github.com/Balllvin/inkling-mac))
 
 Native MLX + Metal 4 + ANE server (up to `120 tok/s` single-agent MTP and `117 tok/s`
 across 4 concurrent agents; pass `--skip-build` on M1–M4 Macs or
@@ -174,7 +208,7 @@ inkling-mlx serve --model thinkingmachines/Inkling-2-Mini --adapter balllvin/BS-
 bscode providers add inkling --base-url http://127.0.0.1:8095/v1 --models inkling-2-mini --no-key
 ```
 
-#### 3. `Splash` on Apple Silicon ([`Balllvin/splash`](https://github.com/Balllvin/splash) / [`incoai/splash`](https://github.com/incoai/splash))
+#### 4. `Splash` on Apple Silicon ([`Balllvin/splash`](https://github.com/Balllvin/splash) / [`incoai/splash`](https://github.com/incoai/splash))
 
 Metal 4 + DFlash2 speculative decoding + persistent SSD prefix caching
 (`~/.bs/kv-cache-splash`) for `Inkling-2-Mini`, `Flint`, and `Qwen3.8-27B`:
@@ -187,7 +221,7 @@ splash serve --model balllvin/Flint-abliterated-Arete-NVFP4-MLX \
 bscode providers add splash --base-url http://127.0.0.1:8000/v1 --models balllvin/Flint-abliterated-Arete-NVFP4-MLX --no-key
 ```
 
-#### 4. `Dory 1.0 4B` on Apple Silicon ([`Balllvin/brainspa-mlx`](https://github.com/Balllvin/brainspa-mlx))
+#### 5. `Dory 1.0 4B` on Apple Silicon ([`Balllvin/brainspa-mlx`](https://github.com/Balllvin/brainspa-mlx))
 
 ```sh
 git clone https://github.com/Balllvin/brainspa-mlx.git && cd brainspa-mlx && uv sync

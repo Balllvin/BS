@@ -61,6 +61,7 @@ and `bscode doctor`.
 
 For tuned local coding with `bscode` (`Balllvin/BS`) PTC mode (agent teamwork on
 or off):
+- **Qwen4-35B-NVFP4 (`balllvin/Qwen4-35B-NVFP4`, recommended):** download with its bundled coding/agent adapters (`adapters/peft` for [`Balllvin/qwen4-mac`](https://github.com/Balllvin/qwen4-mac) / `vLLM`, `adapters/mlx` for MLX) and `dflash2` drafter: `huggingface-cli download balllvin/Qwen4-35B-NVFP4 --local-dir ~/models/Qwen4-35B-NVFP4`.
 - **BS-1.0-Tiny (`balllvin/BS-1.0-Tiny-NVFP4`):** pure `W4A16_NVFP4` (`1.83 GB`, `256K` ctx) + bundled `bscode_lora/` subfolder for NVIDIA / `vLLM` (`--enable-lora --max-lora-rank 32 --lora-modules bscode=./BS-1.0-Tiny-NVFP4/bscode_lora --reasoning-parser qwen3`).
 - **BS-0.5-Mini (`balllvin/BS-0.5-Mini`):** use [`Balllvin/inkling-mac`](https://github.com/Balllvin/inkling-mac) (`inkling-mlx serve --model thinkingmachines/Inkling-2-Mini --adapter balllvin/BS-0.5-Mini`) or [`balllvin/Inkling-2-Mini-MLX`](https://huggingface.co/balllvin/Inkling-2-Mini-MLX) on Apple Silicon, or [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) on non-MLX / NVIDIA hosts.
 - **BS-0.5-Tiny (`balllvin/BS-0.5-Tiny`):** use [`balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4-MLX`](https://huggingface.co/balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4-MLX) (`--adapter bs-0.5-tiny=balllvin/BS-0.5-Tiny`) on Apple Silicon / MLX, or [`balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4`](https://huggingface.co/balllvin/LFM3-1.7B-Abliterated-Arete-NVFP4) on NVIDIA Blackwell / non-MLX hosts.
@@ -99,6 +100,7 @@ docs for current names and defaults before quoting them.
 
 | Server | Knobs |
 | --- | --- |
+| **`qwen4-mac` (`Balllvin/qwen4-mac`, Qwen4-35B-NVFP4 on Apple Silicon)** | `--lora-adapter ~/models/Qwen4-35B-NVFP4/adapters/peft --draft-model ~/models/Qwen4-35B-NVFP4/dflash2 --kv-format nvfp4 --max-context 262144 --max-concurrent-requests 5 --state-format fp32 --cached-states exact` |
 | **Splash (`Balllvin/splash` / `incoai/splash`, recommended on Apple Silicon)** | `--kv-format bf16 --state-format fp32 --cached-states exact --activations bf16 --ple-memory auto --persistent-cache --cache-dir ~/.bs/kv-cache-splash --max-cache-disk 32G --max-concurrent-requests 8` — native Metal 4 NAX + DFlash2 + automatic SSD hybrid KV/recurrent prefix persistence across sessions and restarts |
 | **`inkling-mac` (`Balllvin/inkling-mac`, Inkling-2-Mini on Apple Silicon)** | `inkling-mlx serve --model thinkingmachines/Inkling-2-Mini --adapter balllvin/BS-0.5-Mini --port 8095` — native Metal 4 + ANE + MTP drafter (pass `--skip-build` on M1–M4 or `--no-mtp --cache-limit-gb 2.0` on 32 GB Macs) |
 | **`brainspa-mlx` (`Balllvin/brainspa-mlx`, Dory 1.0 4B on Apple Silicon)** | `uv run brainspa-mlx serve --model balllvin/Dory1.0-4B-abliterated-Arete-NVFP4-MLX --port 8080` — keeps `--prompt-cache-bytes` (4 GB default) warm; set `max_tokens` high so looped reasoning completes |
