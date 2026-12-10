@@ -1,4 +1,4 @@
-#include "sessions_int.h"
+#include "bs_agent.h"
 
 /* ---------- Path, Lock & Stream Helpers ---------- */
 
@@ -394,37 +394,86 @@ int session_reanchor_cwd(const char *session_file, const char *new_cwd, Buf *out
         if (fslash && fslash > session_file) {
             const char *id_slash = fslash - 1;
             while (id_slash > session_file && *id_slash != '/') id_slash--;
-            if (*id_slash == '/' && id_slash > session_file) {
-                const char *proj_slash = id_slash - 1;
-                while (proj_slash > session_file && *proj_slash != '/') proj_slash--;
-                if (*proj_slash == '/' && proj_slash >= session_file) {
-                    size_t rlen = (size_t)(proj_slash - session_file);
-                    size_t oplen = (size_t)(id_slash - (proj_slash + 1));
-                    size_t ilen = (size_t)(fslash - (id_slash + 1));
-                    char new_proj[260];
-                    session_project_key(ncwd, new_proj, sizeof(new_proj));
-                    if (oplen > 0 && ilen > 0 &&
-                        (strlen(new_proj) != oplen || memcmp(proj_slash + 1, new_proj, oplen) != 0)) {
-                        Buf old_sdir, old_pdir, new_pdir, new_sdir;
-                        buf_init(&old_sdir); buf_init(&old_pdir); buf_init(&new_pdir); buf_init(&new_sdir);
-                        buf_push(&old_sdir, session_file, (size_t)(fslash - session_file));
-                        buf_push(&old_pdir, session_file, (size_t)(id_slash - session_file));
-                        if (rlen > 0) buf_printf(&new_pdir, "%.*s/%s", (int)rlen, session_file, new_proj);
-                        else buf_printf(&new_pdir, "/%s", new_proj);
-                        buf_printf(&new_sdir, "%s/%.*s", new_pdir.data, (int)ilen, id_slash + 1);
-                        if (ensure_dir_p(new_pdir.data, 0700) == 0) {
-                            (void)chmod(new_pdir.data, 0700);
-                            if (rename(old_sdir.data, new_sdir.data) == 0) (void)rmdir(old_pdir.data);
-                            else rc = -1;
-                        } else {
-                            rc = -1;
-                        }
-                        buf_free(&old_sdir); buf_free(&old_pdir); buf_free(&new_pdir); buf_free(&new_sdir);
-                    }
+            const char *proj_slash = (*id_slash == '/' && id_slash > session_file) ? id_slash - 1 : NULL;
+            while (proj_slash && proj_slash > session_file && *proj_slash != '/') proj_slash--;
+            if (proj_slash && *proj_slash == '/') {
+                size_t rlen = (size_t)(proj_slash - session_file), oplen = (size_t)(id_slash - (proj_slash + 1)), ilen = (size_t)(fslash - (id_slash + 1));
+                char new_proj[260]; session_project_key(ncwd, new_proj, sizeof(new_proj));
+                if (oplen > 0 && ilen > 0 && (strlen(new_proj) != oplen || memcmp(proj_slash + 1, new_proj, oplen) != 0)) {
+                    Buf os, op, np, ns; buf_init(&os); buf_init(&op); buf_init(&np); buf_init(&ns);
+                    buf_push(&os, session_file, (size_t)(fslash - session_file)); buf_push(&op, session_file, (size_t)(id_slash - session_file));
+                    buf_printf(&np, rlen > 0 ? "%.*s/%s" : "/%s", rlen > 0 ? (int)rlen : 0, rlen > 0 ? session_file : new_proj, new_proj);
+                    if (rlen == 0) { buf_clear(&np); buf_printf(&np, "/%s", new_proj); }
+                    buf_printf(&ns, "%s/%.*s", np.data, (int)ilen, id_slash + 1);
+                    if (ensure_dir_p(np.data, 0700) == 0) { (void)chmod(np.data, 0700); if (rename(os.data, ns.data) == 0) (void)rmdir(op.data); else rc = -1; }
+                    else rc = -1;
+                    buf_free(&os); buf_free(&op); buf_free(&np); buf_free(&ns);
                 }
             }
         }
     }
-    unlock_session_dir(lfd);
-    return rc;
+    unlock_session_dir(lfd); return rc;
+}
+
+int session_rename(const char *id, const char *title) {
+    if (!id || !*id) return -1;
+    BsPaths p; bs_paths_get(&p); Arena a; arena_init(&a, 4096);
+    Json *obj = bs_sess_load_titles_obj(&a); if (!obj) obj = json_new_obj(&a);
+    if (!title || !*title) { if (!json_get(obj, id)) { arena_free(&a); return 0; } json_obj_del(obj, id); }
+    else json_obj_set(&a, obj, id, json_new_str(&a, title));
+    Buf out; buf_init(&out); json_write(&out, obj); buf_push_c(&out, '\n');
+    int rc = write_atomic(p.session_titles, out.data, out.len, 0600);
+    buf_free(&out); arena_free(&a); return rc;
+}
+
+static uint64_t walk_path_tree(const char *path, bool remove_tree) {
+    struct stat st;
+    if (lstat(path, &st) != 0 || (!remove_tree && S_ISLNK(st.st_mode))) return 0;
+    if (!S_ISDIR(st.st_mode)) { if (remove_tree) (void)unlink(path); return (uint64_t)st.st_size; }
+    DIR *dp = opendir(path); uint64_t sum = 0;
+    if (dp) {
+        Buf sub; buf_init(&sub);
+        for (struct dirent *de; (de = readdir(dp)) != NULL; ) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            buf_clear(&sub); buf_printf(&sub, "%s/%s", path, de->d_name); sum += walk_path_tree(sub.data, remove_tree);
+        }
+        buf_free(&sub); closedir(dp);
+    }
+    if (remove_tree) (void)rmdir(path);
+    return sum;
+}
+
+int session_delete(const char *id, const char *cwd) {
+    if (!bs_sess_valid_id(id)) return -1;
+    char dir[PATH_MAX], root[PATH_MAX], nroot[PATH_MAX], ndir[PATH_MAX];
+    if (!bs_sess_find_dir_by_id(id, cwd, dir, sizeof(dir)) && !(cwd && bs_sess_find_dir_by_id(id, NULL, dir, sizeof(dir)))) return -1;
+    sessions_root(root, sizeof(root)); bs_sess_norm_path(root, nroot, sizeof(nroot)); bs_sess_norm_path(dir, ndir, sizeof(ndir));
+    size_t rlen = strlen(nroot); if (strncmp(ndir, nroot, rlen) != 0 || ndir[rlen] != '/') return -1;
+    Buf trash; buf_init(&trash); buf_printf(&trash, "%s/.deleting-%d-%llu-%s", root, (int)getpid(), (unsigned long long)now_ms(), id);
+    int rc = rename(dir, trash.data);
+    if (rc != 0 && errno != ENOENT) { buf_free(&trash); return -1; }
+    if (rc == 0) (void)walk_path_tree(trash.data, true);
+    buf_free(&trash); char *slash = strrchr(dir, '/'); if (slash && slash > dir) { *slash = '\0'; (void)rmdir(dir); }
+    (void)session_rename(id, ""); return 0;
+}
+
+void bs_disk_usage_report(bool as_json, Buf *out) {
+    if (!out) return;
+    BsPaths p; bs_paths_get(&p); char sroot[PATH_MAX], hdir[PATH_MAX + 16];
+    sessions_root(sroot, sizeof(sroot)); bs_sess_resolve_harness_dir(&p, true, hdir, sizeof(hdir));
+    const char *areas[7] = { "sessions", "session cache", "worktrees", "logs", "cache", "skills", "total" };
+    const char *bases[7] = { sroot, hdir, p.bs_home, p.logs_dir, p.bs_home, p.bs_home, p.bs_home };
+    const char *subs[7]  = { NULL, "/storages", "/worktrees", NULL, "/cache", "/skills", NULL };
+    if (as_json) buf_push_c(out, '[');
+    for (size_t i = 0; i < 7; i++) {
+        char pbuf[PATH_MAX + 32];
+        const char *path = subs[i] ? (snprintf(pbuf, sizeof(pbuf), "%s%s", bases[i], subs[i]), pbuf) : bases[i];
+        uint64_t bytes = walk_path_tree(path, false);
+        if (as_json) {
+            if (i > 0) buf_push_c(out, ',');
+            buf_push_c(out, '{'); bs_sess_json_str_kv(out, "area", areas[i], false); bs_sess_json_str_kv(out, "path", path, true);
+            buf_printf(out, ",\"bytes\":%llu}", (unsigned long long)bytes);
+        } else buf_printf(out, "%-14s %12llu  %s\n", areas[i], (unsigned long long)bytes, path);
+    }
+    if (as_json) buf_puts(out, "]\n");
 }

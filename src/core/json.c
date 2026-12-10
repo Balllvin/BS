@@ -4,10 +4,15 @@
 
 typedef struct { Arena *a; const char *start, *p, *end; char *err; size_t err_cap; int depth; } JsonParser;
 
+static uint32_t json_hash_n(const char *s, size_t n) {
+    uint32_t h = 2166136261U;
+    for (size_t i = 0; i < n; i++) { h ^= (uint8_t)s[i]; h *= 16777619U; }
+    return h;
+}
+
 static bool jp_err(JsonParser *jp, const char *msg) {
-    if (jp->err && jp->err_cap > 0 && jp->err[0] == '\0') {
+    if (jp->err && jp->err_cap > 0 && jp->err[0] == '\0')
         snprintf(jp->err, jp->err_cap, "json error at %zu: %s", (size_t)(jp->p - jp->start), msg);
-    }
     return false;
 }
 
@@ -16,7 +21,7 @@ static void jp_skip_ws(JsonParser *jp) {
     while (jp->p < jp->end && (*jp->p == ' ' || *jp->p == '\t' || *jp->p == '\n' || *jp->p == '\r')) jp->p++;
 }
 
-static int hex_val(char c) {
+static int jp_hex_val(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
@@ -27,7 +32,7 @@ static bool jp_hex4(JsonParser *jp, uint32_t *out) {
     if (jp->end - jp->p < 4) return jp_err(jp, "truncated unicode escape");
     uint32_t v = 0;
     for (int i = 0; i < 4; i++) {
-        int d = hex_val(jp->p[i]);
+        int d = jp_hex_val(jp->p[i]);
         if (d < 0) return jp_err(jp, "invalid hex in unicode escape");
         v = (v << 4) | (uint32_t)d;
     }
@@ -97,17 +102,30 @@ static Json *jp_parse_value(JsonParser *jp);
 
 static Json *jp_parse_number(JsonParser *jp) {
     const char *num_start = jp->p;
-    if (jp->p < jp->end && *jp->p == '-') jp->p++;
+    bool neg = false;
+    if (jp->p < jp->end && *jp->p == '-') { neg = true; jp->p++; }
     if (jp->p >= jp->end) return jp_null(jp, "invalid number");
-    if (*jp->p == '0') { if (++jp->p < jp->end && *jp->p >= '0' && *jp->p <= '9') return jp_null(jp, "leading zero in number"); }
-    else if (*jp->p >= '1' && *jp->p <= '9') jp_digits(jp);
-    else return jp_null(jp, "invalid number");
-    if (jp->p < jp->end && *jp->p == '.') { jp->p++; if (!jp_digits(jp)) return jp_null(jp, "invalid fraction in number"); }
-    if (jp->p < jp->end && (*jp->p == 'e' || *jp->p == 'E')) {
+    const char *dstart = jp->p;
+    uint64_t acc = 0;
+    if (*jp->p == '0') {
+        if (++jp->p < jp->end && *jp->p >= '0' && *jp->p <= '9') return jp_null(jp, "leading zero in number");
+    } else if (*jp->p >= '1' && *jp->p <= '9') {
+        while (jp->p < jp->end && *jp->p >= '0' && *jp->p <= '9') {
+            if (jp->p - dstart < 15) acc = acc * 10ULL + (uint64_t)(*jp->p - '0');
+            jp->p++;
+        }
+    } else return jp_null(jp, "invalid number");
+    size_t ndigits = (size_t)(jp->p - dstart);
+    bool has_frac = (jp->p < jp->end && *jp->p == '.');
+    if (has_frac) { jp->p++; if (!jp_digits(jp)) return jp_null(jp, "invalid fraction in number"); }
+    bool has_exp = (jp->p < jp->end && (*jp->p == 'e' || *jp->p == 'E'));
+    if (has_exp) {
         jp->p++;
         if (jp->p < jp->end && (*jp->p == '+' || *jp->p == '-')) jp->p++;
         if (!jp_digits(jp)) return jp_null(jp, "invalid exponent in number");
     }
+    if (!has_frac && !has_exp && ndigits <= 15)
+        return json_new_num(jp->a, neg ? -(double)acc : (double)acc);
     size_t nlen = (size_t)(jp->p - num_start);
     char sbuf[128], *nbuf = nlen < sizeof(sbuf) ? sbuf : (char *)malloc(nlen + 1);
     if (!nbuf) abort();
@@ -117,6 +135,53 @@ static Json *jp_parse_number(JsonParser *jp) {
     bool ok = (endp == nbuf + nlen) && isfinite(val);
     if (nbuf != sbuf) free(nbuf);
     return ok ? json_new_num(jp->a, val) : jp_null(jp, "number out of range");
+}
+
+static void *arena_grow(Arena *a, void *items, size_t len, size_t *cap, size_t esz) {
+    if (len < *cap) return items;
+    size_t nc = *cap ? *cap * 2 : 8;
+    void *ni = arena_alloc(a, nc * esz);
+    if (len > 0) memcpy(ni, items, len * esz);
+    *cap = nc;
+    return ni;
+}
+
+static void json_obj_insert_bucket(uint32_t *buckets, size_t mask, const JsonKV *items, size_t idx) {
+    const JsonKV *kv = &items[idx];
+    size_t slot = (size_t)kv->khash & mask;
+    for (;;) {
+        uint32_t b = buckets[slot];
+        if (b == 0) { buckets[slot] = (uint32_t)(idx + 1); return; }
+        const JsonKV *ex = &items[b - 1];
+        if (ex->khash == kv->khash && ex->klen == kv->klen && memcmp(ex->key, kv->key, kv->klen) == 0) {
+            buckets[slot] = (uint32_t)(idx + 1);
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+static void json_obj_fill_buckets(Json *obj) {
+    if (!obj->u.obj.buckets || obj->u.obj.nbuckets == 0) return;
+    memset(obj->u.obj.buckets, 0, obj->u.obj.nbuckets * sizeof(uint32_t));
+    size_t mask = obj->u.obj.nbuckets - 1;
+    for (size_t i = 0; i < obj->u.obj.len; i++)
+        json_obj_insert_bucket(obj->u.obj.buckets, mask, obj->u.obj.items, i);
+}
+
+static void json_obj_rehash(Arena *a, Json *obj) {
+    if (!a || !obj || obj->kind != J_OBJ || obj->u.obj.len < 16) return;
+    size_t nb = 32;
+    while (nb < obj->u.obj.len * 2 && nb <= SIZE_MAX / 2) nb <<= 1;
+    obj->u.obj.buckets = (uint32_t *)arena_alloc(a, nb * sizeof(uint32_t));
+    obj->u.obj.nbuckets = nb;
+    json_obj_fill_buckets(obj);
+}
+
+static void jp_obj_push_owned(Arena *a, Json *obj, char *key, size_t klen, Json *val) {
+    if (!val) val = json_new_null(a);
+    obj->u.obj.items = (JsonKV *)arena_grow(a, obj->u.obj.items, obj->u.obj.len, &obj->u.obj.cap, sizeof(JsonKV));
+    obj->u.obj.items[obj->u.obj.len++] = (JsonKV){ key, klen, json_hash_n(key, klen), val };
 }
 
 static Json *jp_parse_array(JsonParser *jp) {
@@ -151,10 +216,14 @@ static Json *jp_parse_object(JsonParser *jp) {
         jp->p++;
         Json *val = jp_parse_value(jp);
         if (!val) return NULL;
-        json_obj_set(jp->a, obj, key, val);
+        jp_obj_push_owned(jp->a, obj, key, klen, val);
         jp_skip_ws(jp);
         if (jp->p < jp->end && *jp->p == ',') { jp->p++; continue; }
-        if (jp->p < jp->end && *jp->p == '}') { jp->p++; jp->depth--; return obj; }
+        if (jp->p < jp->end && *jp->p == '}') {
+            jp->p++; jp->depth--;
+            if (obj->u.obj.len >= 16) json_obj_rehash(jp->a, obj);
+            return obj;
+        }
         return jp_null(jp, "expected ',' or '}' in object");
     }
 }
@@ -215,8 +284,22 @@ Json *json_new_strn(Arena *a, const char *s, size_t len) {
 
 Json *json_get(const Json *obj, const char *key) {
     if (!obj || obj->kind != J_OBJ || !key) return NULL;
-    for (size_t i = 0; i < obj->u.obj.len; i++) {
-        if (strcmp(obj->u.obj.items[i].key, key) == 0) return obj->u.obj.items[i].val;
+    size_t klen = strlen(key);
+    uint32_t khash = json_hash_n(key, klen);
+    if (obj->u.obj.buckets && obj->u.obj.nbuckets > 0) {
+        size_t mask = obj->u.obj.nbuckets - 1;
+        size_t slot = (size_t)khash & mask;
+        for (;;) {
+            uint32_t b = obj->u.obj.buckets[slot];
+            if (b == 0) return NULL;
+            const JsonKV *it = &obj->u.obj.items[b - 1];
+            if (it->khash == khash && it->klen == klen && memcmp(it->key, key, klen) == 0) return it->val;
+            slot = (slot + 1) & mask;
+        }
+    }
+    for (size_t i = obj->u.obj.len; i-- > 0; ) {
+        const JsonKV *it = &obj->u.obj.items[i];
+        if (it->khash == khash && it->klen == klen && memcmp(it->key, key, klen) == 0) return it->val;
     }
     return NULL;
 }
@@ -234,33 +317,56 @@ int64_t json_i64(const Json *o, const char *k, int64_t d) {
     return (v && isfinite(v->u.num) && v->u.num >= (double)INT64_MIN && v->u.num < 9223372036854775808.0) ? (int64_t)v->u.num : d;
 }
 
-static void *arena_grow(Arena *a, void *items, size_t len, size_t *cap, size_t esz) {
-    if (len < *cap) return items;
-    size_t nc = *cap ? *cap * 2 : 8;
-    void *ni = arena_alloc(a, nc * esz);
-    if (len > 0) memcpy(ni, items, len * esz);
-    *cap = nc;
-    return ni;
-}
-
 void json_obj_set(Arena *a, Json *obj, const char *key, Json *val) {
     if (!a || !obj || obj->kind != J_OBJ || !key) return;
     if (!val) val = json_new_null(a);
-    for (size_t i = 0; i < obj->u.obj.len; i++) {
-        if (strcmp(obj->u.obj.items[i].key, key) == 0) { obj->u.obj.items[i].val = val; return; }
+    size_t klen = strlen(key);
+    uint32_t khash = json_hash_n(key, klen);
+    if (obj->u.obj.buckets && obj->u.obj.nbuckets > 0) {
+        size_t mask = obj->u.obj.nbuckets - 1;
+        size_t slot = (size_t)khash & mask;
+        for (;;) {
+            uint32_t b = obj->u.obj.buckets[slot];
+            if (b == 0) break;
+            JsonKV *it = &obj->u.obj.items[b - 1];
+            if (it->khash == khash && it->klen == klen && memcmp(it->key, key, klen) == 0) { it->val = val; return; }
+            slot = (slot + 1) & mask;
+        }
+    } else {
+        for (size_t i = obj->u.obj.len; i-- > 0; ) {
+            JsonKV *it = &obj->u.obj.items[i];
+            if (it->khash == khash && it->klen == klen && memcmp(it->key, key, klen) == 0) { it->val = val; return; }
+        }
     }
     obj->u.obj.items = (JsonKV *)arena_grow(a, obj->u.obj.items, obj->u.obj.len, &obj->u.obj.cap, sizeof(JsonKV));
-    obj->u.obj.items[obj->u.obj.len++] = (JsonKV){ arena_strdup(a, key), val };
+    size_t idx = obj->u.obj.len++;
+    obj->u.obj.items[idx] = (JsonKV){ arena_strndup(a, key, klen), klen, khash, val };
+    if (obj->u.obj.len >= 16) {
+        if (!obj->u.obj.buckets || obj->u.obj.len * 2 > obj->u.obj.nbuckets) {
+            obj->u.obj.buckets = NULL;
+            json_obj_rehash(a, obj);
+        } else {
+            json_obj_insert_bucket(obj->u.obj.buckets, obj->u.obj.nbuckets - 1, obj->u.obj.items, idx);
+        }
+    }
 }
 
 void json_obj_del(Json *obj, const char *key) {
     if (!obj || obj->kind != J_OBJ || !key) return;
-    for (size_t i = 0; i < obj->u.obj.len; i++) {
-        if (strcmp(obj->u.obj.items[i].key, key) == 0) {
+    size_t klen = strlen(key);
+    uint32_t khash = json_hash_n(key, klen);
+    bool deleted = false;
+    for (size_t i = 0; i < obj->u.obj.len; ) {
+        JsonKV *it = &obj->u.obj.items[i];
+        if (it->khash == khash && it->klen == klen && memcmp(it->key, key, klen) == 0) {
             size_t rem = --obj->u.obj.len - i;
             if (rem > 0) memmove(&obj->u.obj.items[i], &obj->u.obj.items[i + 1], rem * sizeof(JsonKV));
-            return;
-        }
+            deleted = true;
+        } else i++;
+    }
+    if (deleted && obj->u.obj.buckets) {
+        if (obj->u.obj.len < 16) { obj->u.obj.buckets = NULL; obj->u.obj.nbuckets = 0; }
+        else json_obj_fill_buckets(obj);
     }
 }
 
@@ -291,9 +397,25 @@ static size_t valid_utf8_seq(const unsigned char *p, size_t rem) {
 
 void json_escape_append(Buf *b, const char *s, size_t len) {
     if (!b || (len > 0 && !s)) return;
+    static const uint8_t JESC_SAFE[256] = {
+        0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+        1,1,0,1,1,1,1,1,1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,
+        1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,1,1,1,1,0,1,1,1,
+        1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1
+    };
     static const char hx[] = "0123456789abcdef", ctl[] = "\b\f\n\r\t", rep[] = "bfnrt";
     buf_reserve(b, len);
     for (size_t i = 0; i < len; ) {
+        size_t start = i;
+        while (i < len && JESC_SAFE[(unsigned char)s[i]]) i++;
+        if (i > start) {
+            size_t run = i - start;
+            buf_reserve(b, run);
+            memcpy(b->data + b->len, s + start, run);
+            b->len += run;
+            b->data[b->len] = '\0';
+            if (i >= len) break;
+        }
         unsigned char c = (unsigned char)s[i];
         if (c == '"' || c == '\\') { char e[2] = { '\\', (char)c }; buf_push(b, e, 2); i++; }
         else if (c < 0x20) {
@@ -301,8 +423,6 @@ void json_escape_append(Buf *b, const char *s, size_t len) {
             if (hit) { char e[2] = { '\\', rep[hit - ctl] }; buf_push(b, e, 2); }
             else { char u[6] = { '\\', 'u', '0', '0', hx[(c >> 4) & 0xf], hx[c & 0xf] }; buf_push(b, u, 6); }
             i++;
-        } else if (c < 0x80) {
-            buf_push_c(b, (char)c); i++;
         } else {
             size_t seq = valid_utf8_seq((const unsigned char *)(s + i), len - i);
             if (seq >= 2) { buf_push(b, s + i, seq); i += seq; }
@@ -331,7 +451,8 @@ void json_write(Buf *b, const Json *v) {
         for (size_t i = 0; i < v->u.obj.len; i++) {
             if (i) buf_push_c(b, ',');
             const char *k = v->u.obj.items[i].key ? v->u.obj.items[i].key : "";
-            buf_push_c(b, '"'); json_escape_append(b, k, strlen(k)); buf_puts(b, "\":");
+            size_t kl = v->u.obj.items[i].key ? v->u.obj.items[i].klen : 0;
+            buf_push_c(b, '"'); json_escape_append(b, k, kl); buf_puts(b, "\":");
             json_write(b, v->u.obj.items[i].val);
         }
         buf_push_c(b, '}'); break;

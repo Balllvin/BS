@@ -1,4 +1,4 @@
-#include "bs.h"
+#include "bs_agent.h"
 
 #define MCP_DEF_TIMEOUT_MS 30000
 #define MCP_PROBE_TIMEOUT_MS 8000

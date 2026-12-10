@@ -1,5 +1,4 @@
-#include "tui_internal.h"
-#include "../tools/bgjobs.h"
+#include "bs_agent.h"
 
 static int valid_ci(int ci, int fb) { return (ci >= 0 && ci < 23) ? ci : fb; }
 

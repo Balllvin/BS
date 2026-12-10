@@ -1,4 +1,4 @@
-#include "tui_internal.h"
+#include "bs_agent.h"
 
 /* ---------- Render Line Buffers & Plain Wrapping ---------- */
 
@@ -12,13 +12,12 @@ static void rlines_reserve(TuiRLines *rl, size_t extra) {
     rl->cap = ncap;
 }
 
-void tui_rlines_push_plain(TuiRLines *rl, const char *txt, int fg, int bg,
-                           bool hb, bool bd, bool it) {
+void tui_rlines_push_plain(TuiRLines *rl, const char *txt, int fg, int bg, bool hb, bool bd, bool it) {
     rlines_reserve(rl, 1);
     const char *s = txt ? txt : "";
     MdSpan *sp = (MdSpan *)malloc(sizeof(MdSpan));
     if (!sp) abort();
-    *sp = (MdSpan){bs_strdup(s), strlen(s), fg, bg, hb, bd, it, false, false};
+    *sp = (MdSpan){bs_strdup(s), strlen(s), fg, bg, hb, bd, it, false, false, 0};
     rl->lines[rl->len++] = (MdLine){sp, 1, 1, bg, hb};
 }
 
@@ -52,8 +51,7 @@ void tui_wrap_plain(TuiRLines *rl, const char *p1, const char *p2, const char *t
                 while (sp > off && p[sp - 1] != ' ') sp = tui_utf8_prev(p, sp);
                 if (sp > off) end = sp;
             }
-            Buf ln;
-            buf_init(&ln);
+            Buf ln; buf_init(&ln);
             buf_puts(&ln, first ? pfx1 : pfx2);
             buf_push(&ln, p + off, end - off);
             tui_rlines_push_plain(rl, ln.data ? ln.data : "", fg, bg, hb, bd, it);
@@ -68,20 +66,51 @@ void tui_wrap_plain(TuiRLines *rl, const char *p1, const char *p2, const char *t
 
 /* ---------- Transcript Rendering ---------- */
 
-static void append_md_lines(TuiRLines *rl, const char *text, int w, int sbg, bool sel) {
-    MdLines ml = {0};
-    md_render(text, w, "\xe2\x97\x8f ", "  ", C_TEAL, C_FG, sbg, sel, sel, &ml);
-    if (ml.len > 0) {
-        rlines_reserve(rl, ml.len);
-        memcpy(&rl->lines[rl->len], ml.lines, ml.len * sizeof(MdLine));
-        rl->len += ml.len;
+static void clone_md_lines(TuiRLines *rl, const MdLines *ml) {
+    if (!ml->len) return;
+    rlines_reserve(rl, ml->len);
+    for (size_t i = 0; i < ml->len; i++) {
+        const MdLine *src = &ml->lines[i];
+        MdLine dst = {NULL, src->n_spans, src->n_spans, src->line_bg, src->has_line_bg};
+        if (src->n_spans) {
+            dst.spans = (MdSpan *)malloc(src->n_spans * sizeof(MdSpan));
+            if (!dst.spans) abort();
+            for (size_t j = 0; j < src->n_spans; j++) {
+                dst.spans[j] = src->spans[j];
+                dst.spans[j].text = md_xstrndup(src->spans[j].text ? src->spans[j].text : "", src->spans[j].len);
+            }
+        }
+        rl->lines[rl->len++] = dst;
     }
-    /* Transfer MdLine span ownership directly to rl; free only the outer array. */
-    free(ml.lines);
 }
 
-static void render_tool_entry(const TuiState *t, const Entry *e, int w, int sbg,
-                              bool sel, TuiRLines *rl) {
+static void append_md_lines(TuiRLines *rl, Entry *e, int w, int sbg, bool sel) {
+    const char *txt = e->text.data ? e->text.data : "";
+    if (!*txt && e->open) {
+        MdLines ml = {0};
+        md_render("...", w, "\xe2\x97\x8f ", "  ", C_TEAL, C_FG, sbg, sel, sel, &ml);
+        if (ml.len > 0) {
+            rlines_reserve(rl, ml.len);
+            memcpy(&rl->lines[rl->len], ml.lines, ml.len * sizeof(MdLine));
+            rl->len += ml.len;
+        }
+        free(ml.lines);
+        return;
+    }
+    if (!e->cached_valid || e->cached_len != e->text.len ||
+        e->cached_w != w || e->cached_sbg != sbg || e->cached_sel != sel) {
+        md_lines_free(&e->cached_md);
+        md_render(txt, w, "\xe2\x97\x8f ", "  ", C_TEAL, C_FG, sbg, sel, sel, &e->cached_md);
+        e->cached_len = e->text.len;
+        e->cached_w = w;
+        e->cached_sbg = sbg;
+        e->cached_sel = sel;
+        e->cached_valid = true;
+    }
+    clone_md_lines(rl, &e->cached_md);
+}
+
+static void render_tool_entry(const TuiState *t, const Entry *e, int w, int sbg, bool sel, TuiRLines *rl) {
     const char *txt = e->text.data ? e->text.data : "";
     bool open = t->expand_all || e->expanded;
     char hd[340];
@@ -98,9 +127,7 @@ static void render_tool_entry(const TuiState *t, const Entry *e, int w, int sbg,
         if (ln < ml) {
             bool del = len > 0 && p[0] == '-' && (len < 3 || strncmp(p, "---", 3) != 0);
             bool ins = len > 0 && p[0] == '+' && (len < 3 || strncmp(p, "+++", 3) != 0);
-            Buf one;
-            buf_init(&one);
-            buf_push(&one, p, len);
+            Buf one; buf_init(&one); buf_push(&one, p, len);
             tui_wrap_plain(rl, ln == 0 ? "  \xe2\x8e\xbf " : "    ", "    ",
                            one.data ? one.data : "", w,
                            del ? C_RED : ins ? C_GREEN : C_COMMENT,
@@ -108,8 +135,7 @@ static void render_tool_entry(const TuiState *t, const Entry *e, int w, int sbg,
                            del || ins || sel, false, false);
             buf_free(&one);
         }
-        ln++;
-        tl++;
+        ln++; tl++;
         p = nl ? nl + 1 : p + len;
     }
     if (tl > ml) {
@@ -121,20 +147,52 @@ static void render_tool_entry(const TuiState *t, const Entry *e, int w, int sbg,
 
 static void render_plan_entry(const char *txt, int w, int sbg, bool sel, TuiRLines *rl) {
     tui_rlines_push_plain(rl, "\xe2\x98\xb0 Plan", C_PLAN, sbg, sel, true, false);
-    Arena a;
-    arena_init(&a, 2048);
+    Arena a; arena_init(&a, 2048);
     Json *arr = json_parse(&a, txt, strlen(txt), NULL, 0);
     if (arr && arr->kind == J_ARR) {
         for (size_t k = 0; k < arr->u.arr.len; k++) {
             const char *st = json_str(arr->u.arr.items[k], "status", "pending");
             const char *ct = json_str(arr->u.arr.items[k], "content", "");
-            const char *pfx = !strcmp(st, "completed") ? "  [x] "
-                            : !strcmp(st, "in_progress") ? "  [~] " : "  [ ] ";
+            const char *pfx = !strcmp(st, "completed") ? "  [x] " : !strcmp(st, "in_progress") ? "  [~] " : "  [ ] ";
             int fg = !strcmp(st, "completed") ? C_COMMENT : C_FG_DARK;
             tui_wrap_plain(rl, pfx, "      ", ct, w, fg, sbg, sel, false, false);
         }
     }
     arena_free(&a);
+}
+
+static void render_entry_lines(TuiState *t, Entry *e, int w, int sbg, bool sel, TuiRLines *rl, bool *tog) {
+    const char *txt = e->text.data ? e->text.data : "";
+    if (e->kind == ENT_USER) {
+        tui_wrap_plain(rl, " \xe2\x9d\xaf ", "   ", txt, w, C_FG, sel ? C_PB_ACT : C_BG_HL, true, false, false);
+    } else if (e->kind == ENT_ASST) {
+        append_md_lines(rl, e, w, sbg, sel);
+    } else if (e->kind == ENT_THOUGHT) {
+        bool open = t->expand_all || ((bool)t->expand_thinking != (bool)e->expanded);
+        *tog = (*txt != '\0');
+        if (!open) {
+            char m[128];
+            snprintf(m, sizeof(m), "%s %s (%zu bytes)  ctrl+e to expand",
+                     e->open ? TUI_SPIN[t->tick % 10] : "\xe2\x9c\xbb",
+                     e->open ? "Thinking..." : "Thought", e->text.len);
+            tui_rlines_push_plain(rl, m, C_DARK5, sbg, sel, false, true);
+        } else {
+            tui_rlines_push_plain(rl, "\xe2\x9c\xbb Thinking", C_DARK5, sbg, sel, false, true);
+            tui_wrap_plain(rl, "  ", "  ", txt, w, C_DARK5, sbg, sel, false, true);
+        }
+    } else if (e->kind == ENT_TOOL) {
+        *tog = (*txt != '\0');
+        render_tool_entry(t, e, w, sbg, sel, rl);
+    } else if (e->kind == ENT_SUBAGENT) {
+        tui_render_subagent_card(t, e, w, sbg, sel, rl);
+    } else if (e->kind == ENT_PLAN) {
+        render_plan_entry(txt, w, sbg, sel, rl);
+    } else if (e->kind == ENT_NOTICE) {
+        const char *pfx = e->level == 2 ? "\xe2\x9c\x97 " : e->level == 1 ? "! " : "\xc2\xb7 ";
+        tui_wrap_plain(rl, pfx, "  ", txt, w, e->level == 2 ? C_RED : e->level == 1 ? C_YELLOW : C_DARK5, sbg, sel, false, false);
+    } else {
+        tui_wrap_plain(rl, "", "", txt, w, C_COMMENT, sbg, sel, false, false);
+    }
 }
 
 void tui_build_transcript(TuiState *t, int w, TuiRLines *rl) {
@@ -145,42 +203,7 @@ void tui_build_transcript(TuiState *t, int w, TuiRLines *rl) {
         bool sel = (t->focus == 1 && t->sel_entry == (int)i), tog = false;
         if (rl->len > 0) tui_rlines_push_plain(rl, "", C_FG, C_BG, false, false, false);
         int start = (int)rl->len, sbg = sel ? C_BG_HL : C_BG;
-        const char *txt = e->text.data ? e->text.data : "";
-
-        if (e->kind == ENT_USER) {
-            tui_wrap_plain(rl, " \xe2\x9d\xaf ", "   ", txt, w, C_FG,
-                           sel ? C_PB_ACT : C_BG_HL, true, false, false);
-        } else if (e->kind == ENT_ASST) {
-            append_md_lines(rl, (!*txt && e->open) ? "..." : txt, w, sbg, sel);
-        } else if (e->kind == ENT_THOUGHT) {
-            /* Thinking defaults open when expand_thinking is on; e->expanded flips per block. */
-            bool open = t->expand_all || ((bool)t->expand_thinking != (bool)e->expanded);
-            tog = (*txt != '\0');
-            if (!open) {
-                char m[128];
-                snprintf(m, sizeof(m), "%s %s (%zu bytes)  ctrl+e to expand",
-                         e->open ? TUI_SPIN[t->tick % 10] : "\xe2\x9c\xbb",
-                         e->open ? "Thinking..." : "Thought", e->text.len);
-                tui_rlines_push_plain(rl, m, C_DARK5, sbg, sel, false, true);
-            } else {
-                tui_rlines_push_plain(rl, "\xe2\x9c\xbb Thinking", C_DARK5, sbg, sel, false, true);
-                tui_wrap_plain(rl, "  ", "  ", txt, w, C_DARK5, sbg, sel, false, true);
-            }
-        } else if (e->kind == ENT_TOOL) {
-            tog = (*txt != '\0');
-            render_tool_entry(t, e, w, sbg, sel, rl);
-        } else if (e->kind == ENT_SUBAGENT) {
-            tui_render_subagent_card(t, e, w, sbg, sel, rl);
-        } else if (e->kind == ENT_PLAN) {
-            render_plan_entry(txt, w, sbg, sel, rl);
-        } else if (e->kind == ENT_NOTICE) {
-            const char *pfx = e->level == 2 ? "\xe2\x9c\x97 " : e->level == 1 ? "! " : "\xc2\xb7 ";
-            int fg = e->level == 2 ? C_RED : e->level == 1 ? C_YELLOW : C_DARK5;
-            tui_wrap_plain(rl, pfx, "  ", txt, w, fg, sbg, sel, false, false);
-        } else {
-            tui_wrap_plain(rl, "", "", txt, w, C_COMMENT, sbg, sel, false, false);
-        }
-
+        render_entry_lines(t, e, w, sbg, sel, rl, &tog);
         if (t->n_spans == t->cap_spans) {
             t->cap_spans = t->cap_spans ? t->cap_spans * 2 : 64;
             t->spans = (BlockSpan *)realloc(t->spans, t->cap_spans * sizeof(BlockSpan));
@@ -194,9 +217,7 @@ void tui_build_transcript(TuiState *t, int w, TuiRLines *rl) {
 
 void tui_drop_clear(TuiState *t) {
     if (!t) return;
-    for (size_t i = 0; i < t->n_drop; i++) {
-        free(t->drop[i].left); free(t->drop[i].right); free(t->drop[i].value);
-    }
+    for (size_t i = 0; i < t->n_drop; i++) { free(t->drop[i].left); free(t->drop[i].right); free(t->drop[i].value); }
     t->n_drop = 0; t->drop_kind = DROP_NONE; t->drop_wide = false;
     t->drop_title[0] = t->drop_cmd[0] = t->drop_flags[0] = '\0';
 }
@@ -214,37 +235,30 @@ static void format_model_hint(const BsConfig *cfg, const CatalogModel *m, char *
     if (m->ctx > 0) tui_fmt_tok((uint64_t)m->ctx, cb, sizeof(cb));
     bool is_loc = is_localhost_provider(cfg, m->provider);
     bool is_or = !strcmp(m->provider ? m->provider : "", "openrouter");
-    snprintf(out, cap, "%s%s%s%s%s%s%s",
-             m->provider ? m->provider : "", is_loc ? " \xc2\xb7 local" : "",
-             cb[0] ? " \xc2\xb7 " : "", cb,
-             is_or ? (m->paid ? " \xc2\xb7 paid" : " \xc2\xb7 free") : "",
+    snprintf(out, cap, "%s%s%s%s%s%s%s", m->provider ? m->provider : "", is_loc ? " \xc2\xb7 local" : "",
+             cb[0] ? " \xc2\xb7 " : "", cb, is_or ? (m->paid ? " \xc2\xb7 paid" : " \xc2\xb7 free") : "",
              m->vision ? " \xc2\xb7 vision" : "", m->pdf ? " \xc2\xb7 pdf" : "");
 }
 
-static bool localhost_disp_unique(const BsConfig *cfg, const CatalogModel *models,
-                                  size_t n_models, const char *disp) {
+static bool localhost_disp_unique(const BsConfig *cfg, const CatalogModel *models, size_t n_models, const char *disp) {
     size_t cnt = 0;
     for (size_t i = 0; i < n_models; i++) {
         if (!is_localhost_provider(cfg, models[i].provider)) continue;
-        char d[192];
-        display_model_id(cfg, models[i].provider, models[i].id, "", d, sizeof(d));
+        char d[192]; display_model_id(cfg, models[i].provider, models[i].id, "", d, sizeof(d));
         if (!strcmp(d, disp) && ++cnt > 1) return false;
     }
     return cnt == 1;
 }
 
-static void drop_push_opt(TuiState *t, const char *qbuf, const char *lbl,
-                          const char *desc, const char *val) {
+static void drop_push_opt(TuiState *t, const char *qbuf, const char *lbl, const char *desc, const char *val) {
     if (!qbuf[0] || tui_tokens_match(lbl, desc, val, qbuf)) tui_drop_push(t, lbl, desc, val);
 }
 
-static void drop_push_opt_table(TuiState *t, const char *qbuf,
-                                const char *const rows[][2], size_t n) {
+static void drop_push_opt_table(TuiState *t, const char *qbuf, const char *const rows[][2], size_t n) {
     for (size_t i = 0; i < n; i++) drop_push_opt(t, qbuf, rows[i][0], rows[i][1], rows[i][0]);
 }
 
-static void set_drop_scope_flags(TuiState *t, const char *cmd, char *qbuf,
-                                 bool allow_sess, bool allow_proj,
+static void set_drop_scope_flags(TuiState *t, const char *cmd, char *qbuf, bool allow_sess, bool allow_proj,
                                  bool *out_so, bool *out_pr) {
     bool so = allow_sess && tui_strip_flag(qbuf, "--session");
     bool pr = allow_proj && !so && tui_strip_flag(qbuf, "--project");
@@ -254,15 +268,13 @@ static void set_drop_scope_flags(TuiState *t, const char *cmd, char *qbuf,
     if (out_pr) *out_pr = pr;
 }
 
-static void drop_push_models(TuiState *t, const char *qbuf,
-                             bool include_inherit, bool include_fb_presets) {
+static void drop_push_models(TuiState *t, const char *qbuf, bool include_inherit, bool include_fb_presets) {
     if (include_inherit) drop_push_opt(t, qbuf, "inherit", "same as parent model", "inherit");
     if (include_fb_presets) {
         drop_push_opt(t, qbuf, "default", "restore default free chain", "default");
         drop_push_opt(t, qbuf, "none", "disable fallbacks", "none");
     }
-    CatalogModel *models = NULL;
-    size_t n_models = 0;
+    CatalogModel *models = NULL; size_t n_models = 0;
     list_all_models(&t->s->cfg, t->s->provider, &models, &n_models);
     bool *used = n_models ? (bool *)calloc(n_models, sizeof(bool)) : NULL;
     size_t ql = strlen(qbuf);
@@ -271,8 +283,7 @@ static void drop_push_models(TuiState *t, const char *qbuf,
         for (size_t i = 0; i < n_models; i++) {
             if (used[i]) continue;
             const char *id = models[i].id ? models[i].id : "", *sl = strchr(id, '/');
-            char disp[192];
-            display_model_id(&t->s->cfg, models[i].provider, id, "", disp, sizeof(disp));
+            char disp[192]; display_model_id(&t->s->cfg, models[i].provider, id, "", disp, sizeof(disp));
             const char *dsl = strchr(disp, '/');
             bool is_loc = is_localhost_provider(&t->s->cfg, models[i].provider);
             char tags[64];
@@ -294,8 +305,7 @@ static void drop_push_models(TuiState *t, const char *qbuf,
             tui_drop_push(t, disp, hint, val);
         }
     }
-    free(used);
-    catalog_models_free(models, n_models);
+    free(used); catalog_models_free(models, n_models);
 }
 
 static void rebuild_arg_dropdown(TuiState *t, const char *cmd, char *qbuf) {
@@ -304,27 +314,21 @@ static void rebuild_arg_dropdown(TuiState *t, const char *cmd, char *qbuf) {
         set_drop_scope_flags(t, cmd, qbuf, true, false, &so, NULL);
         drop_push_models(t, qbuf, false, false);
         t->drop_kind = DROP_ARG; t->drop_wide = true;
-        snprintf(t->drop_title, sizeof(t->drop_title), " Models (%zu match%s%s) ",
-                 t->n_drop, t->n_drop == 1 ? "" : "es", so ? " \xc2\xb7 session" : "");
+        snprintf(t->drop_title, sizeof(t->drop_title), " Models (%zu match%s%s) ", t->n_drop, t->n_drop == 1 ? "" : "es", so ? " \xc2\xb7 session" : "");
     } else if (!strcmp(cmd, "/subagents")) {
         set_drop_scope_flags(t, cmd, qbuf, true, true, NULL, NULL);
         for (size_t i = 0; i < t->s->cfg.n_subagent_model_opts; i++) {
             const SubagentOption *o = &t->s->cfg.subagent_model_opts[i];
-            if (o->model && *o->model) {
-                const char *lbl = (o->name && *o->name) ? o->name : o->model;
-                drop_push_opt(t, qbuf, lbl, o->note ? o->note : o->model, o->model);
-            }
+            if (o->model && *o->model) drop_push_opt(t, qbuf, (o->name && *o->name) ? o->name : o->model, o->note ? o->note : o->model, o->model);
         }
         drop_push_models(t, qbuf, true, false);
         t->drop_kind = DROP_ARG; t->drop_wide = true;
-        snprintf(t->drop_title, sizeof(t->drop_title), " Subagent model (%zu match%s) ",
-                 t->n_drop, t->n_drop == 1 ? "" : "es");
+        snprintf(t->drop_title, sizeof(t->drop_title), " Subagent model (%zu match%s) ", t->n_drop, t->n_drop == 1 ? "" : "es");
     } else if (!strcmp(cmd, "/fallback")) {
         set_drop_scope_flags(t, cmd, qbuf, true, true, NULL, NULL);
         drop_push_models(t, qbuf, false, true);
         t->drop_kind = DROP_ARG; t->drop_wide = true;
-        snprintf(t->drop_title, sizeof(t->drop_title), " Fallback models (%zu match%s) ",
-                 t->n_drop, t->n_drop == 1 ? "" : "es");
+        snprintf(t->drop_title, sizeof(t->drop_title), " Fallback models (%zu match%s) ", t->n_drop, t->n_drop == 1 ? "" : "es");
     } else if (!strcmp(cmd, "/effort") || !strcmp(cmd, "/subagent-effort")) {
         bool sub = !strcmp(cmd, "/subagent-effort");
         set_drop_scope_flags(t, cmd, qbuf, true, sub, &so, &pr);
@@ -333,20 +337,16 @@ static void rebuild_arg_dropdown(TuiState *t, const char *cmd, char *qbuf) {
         else { snprintf(tp, sizeof(tp), "%s", t->s->provider); snprintf(tm, sizeof(tm), "%s", t->s->model); }
         size_t nl = model_reasoning_levels(&t->s->cfg, tp, tm, lv, 8);
         display_model_id(&t->s->cfg, tp, tm, "", disp, sizeof(disp));
-        if (nl == 0) snprintf(hint, sizeof(hint), "%s (no configurable levels)", disp);
-        else snprintf(hint, sizeof(hint), "effort for %s", disp);
+        snprintf(hint, sizeof(hint), nl == 0 ? "%s (no configurable levels)" : "effort for %s", disp);
         drop_push_opt(t, qbuf, sub ? "inherit" : "default", sub ? "same as parent effort" : hint, sub ? "inherit" : "default");
         for (size_t i = 0; i < nl; i++) drop_push_opt(t, qbuf, lv[i], hint, lv[i]);
         t->drop_kind = DROP_ARG;
-        snprintf(t->drop_title, sizeof(t->drop_title), " %s (%s)%s ",
-                 sub ? "Subagent effort" : "Effort", disp,
+        snprintf(t->drop_title, sizeof(t->drop_title), " %s (%s)%s ", sub ? "Subagent effort" : "Effort", disp,
                  so ? " \xc2\xb7 session" : pr ? " \xc2\xb7 project" : "");
     } else if (!strcmp(cmd, "/mode")) {
         set_drop_scope_flags(t, cmd, qbuf, true, false, &so, NULL);
         static const char *const ms[5][2] = {{"ask","asks before edits"},{"plan","read-only"},{"auto","workspace-write"},{"dont-ask","declines asks"},{"always-approve","no sandbox"}};
-        for (int i = 0; i < 5; i++) {
-            if (t->s->cfg.plan_mode || strcmp(ms[i][0], "plan") != 0) drop_push_opt(t, qbuf, ms[i][0], ms[i][1], ms[i][0]);
-        }
+        for (int i = 0; i < 5; i++) if (t->s->cfg.plan_mode || strcmp(ms[i][0], "plan") != 0) drop_push_opt(t, qbuf, ms[i][0], ms[i][1], ms[i][0]);
         t->drop_kind = DROP_ARG; snprintf(t->drop_title, sizeof(t->drop_title), " Mode%s ", so ? " (session)" : "");
     } else if (!strcmp(cmd, "/provider")) {
         set_drop_scope_flags(t, cmd, qbuf, false, false, NULL, NULL);
@@ -396,14 +396,11 @@ void tui_rebuild_dropdown(TuiState *t) {
         char raw_cmd[64], qbuf[256];
         size_t clen = (size_t)(sp - p);
         if (clen >= sizeof(raw_cmd)) clen = sizeof(raw_cmd) - 1;
-        memcpy(raw_cmd, p, clen);
-        raw_cmd[clen] = '\0';
-        snprintf(qbuf, sizeof(qbuf), "%s", sp + 1);
-        trim_ascii(qbuf);
+        memcpy(raw_cmd, p, clen); raw_cmd[clen] = '\0';
+        snprintf(qbuf, sizeof(qbuf), "%s", sp + 1); trim_ascii(qbuf);
         rebuild_arg_dropdown(t, tui_canonical_cmd(raw_cmd), qbuf);
     } else if (*p == '/' && !strchr(p, ' ') && !strchr(p + 1, '/')) {
-        char low[64];
-        snprintf(low, sizeof(low), "%s", p);
+        char low[64]; snprintf(low, sizeof(low), "%s", p);
         for (size_t i = 0; low[i]; i++) low[i] = (char)tolower((unsigned char)low[i]);
         size_t low_len = strlen(low);
         for (int pass = 0; pass < 3; pass++) {
@@ -416,8 +413,7 @@ void tui_rebuild_dropdown(TuiState *t) {
                 if (m) tui_drop_push(t, nm, TUI_COMMANDS[i].desc, nm);
             }
         }
-        t->drop_kind = DROP_CMD;
-        snprintf(t->drop_title, sizeof(t->drop_title), " Commands ");
+        t->drop_kind = DROP_CMD; snprintf(t->drop_title, sizeof(t->drop_title), " Commands ");
     }
     if (t->drop_idx >= t->n_drop) t->drop_idx = 0;
 }
@@ -426,8 +422,7 @@ void tui_rebuild_dropdown(TuiState *t) {
 
 void tui_prompt_layout_free(PromptLayout *pl) {
     if (!pl) return;
-    free(pl->rows);
-    memset(pl, 0, sizeof(*pl));
+    free(pl->rows); memset(pl, 0, sizeof(*pl));
 }
 
 static void prompt_layout_push(PromptLayout *pl, size_t sb, size_t eb, int ncols, bool hard_end) {
@@ -440,10 +435,7 @@ static void prompt_layout_push(PromptLayout *pl, size_t sb, size_t eb, int ncols
     pl->rows[pl->n_rows++] = (PromptRow){sb, eb, ncols, hard_end};
 }
 
-int tui_prompt_width(const TuiState *t) {
-    int pw = t ? t->cols - 7 : 80;
-    return pw < 8 ? 8 : pw;
-}
+int tui_prompt_width(const TuiState *t) { int pw = t ? t->cols - 7 : 80; return pw < 8 ? 8 : pw; }
 
 void tui_build_prompt_layout(const char *pin, size_t plen, size_t cursor, int pw, PromptLayout *pl) {
     if (!pl) return;
@@ -451,8 +443,7 @@ void tui_build_prompt_layout(const char *pin, size_t plen, size_t cursor, int pw
     if (pw < 8) pw = 8;
     if (!pin) plen = 0;
     if (cursor > plen) cursor = plen;
-    size_t i = 0;
-    bool has_nl = false;
+    size_t i = 0; bool has_nl = false;
     do {
         size_t line_end = i;
         while (line_end < plen && pin[line_end] != '\n') line_end++;
@@ -461,8 +452,7 @@ void tui_build_prompt_layout(const char *pin, size_t plen, size_t cursor, int pw
             if (cursor == i) { pl->crow = pl->n_rows - 1; pl->ccol = 0; }
         } else {
             for (size_t off = i; off < line_end; ) {
-                size_t end = off;
-                int cols = 0;
+                size_t end = off; int cols = 0;
                 while (end < line_end && cols < pw) { end = tui_utf8_next(pin, line_end, end); cols++; }
                 if (end < line_end) {
                     size_t sp = end;
@@ -484,16 +474,13 @@ void tui_build_prompt_layout(const char *pin, size_t plen, size_t cursor, int pw
     } while (has_nl);
 }
 
-size_t tui_prompt_byte_at_row_col(const char *pin, const PromptLayout *pl,
-                                  size_t target_row, int target_col) {
+size_t tui_prompt_byte_at_row_col(const char *pin, const PromptLayout *pl, size_t target_row, int target_col) {
     if (!pl || !pl->n_rows) return 0;
     if (target_row >= pl->n_rows) target_row = pl->n_rows - 1;
     if (target_col < 0) target_col = 0;
     const PromptRow *r = &pl->rows[target_row];
     if (!pin) return r->start_b;
-    size_t limit = r->is_hard_end
-                 ? r->end_b
-                 : (r->end_b > r->start_b ? tui_utf8_prev(pin, r->end_b) : r->end_b);
+    size_t limit = r->is_hard_end ? r->end_b : (r->end_b > r->start_b ? tui_utf8_prev(pin, r->end_b) : r->end_b);
     size_t b = r->start_b;
     for (int col = 0; b < limit && col < target_col; col++) b = tui_utf8_next(pin, r->end_b, b);
     return b;

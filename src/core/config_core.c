@@ -1,4 +1,5 @@
-#include "config_int.h"
+#include "bs.h"
+#include <stddef.h>
 
 const char *const bs_cfg_efforts[7] = { "off", "minimal", "low", "medium", "high", "xhigh", "max" };
 static const char *const BLOCKED_PROJ[] = {
@@ -113,7 +114,7 @@ static const CfgField CFG_FIELDS[] = {
     { "max_subagents", "maxSubagents", "maxSubagents", FK_SIZE, offsetof(BsConfig, max_subagents), NULL, 40, false },
     { "max_agents", "maxAgents", "maxAgents,max_concurrent_agents", FK_SIZE, offsetof(BsConfig, max_agents), NULL, 0, false },
     { "kv_cache_ttl", "kvCacheTtl", "kvCacheTtl", FK_U64, offsetof(BsConfig, kv_cache_ttl), NULL, 24, false },
-    { "compact_threshold", "compactThreshold", "compactThreshold", FK_SIZE, offsetof(BsConfig, compact_threshold), NULL, 85, false },
+    { "compact_threshold", "compactThreshold", "compactThreshold", FK_SIZE, offsetof(BsConfig, compact_threshold), NULL, BS_COMPACT_TARGET_TOKENS, false },
     { "auto_continue", "autoContinue", "autoContinue,max_auto_continue", FK_SIZE, offsetof(BsConfig, auto_continue), NULL, 5, false },
     { "auto_update", "updateCheck", "updateCheck,check_for_updates,update_check", FK_BOOL, offsetof(BsConfig, update_check), NULL, 1, true },
     { "update_channel", "updateChannel", "updateChannel", FK_STR, offsetof(BsConfig, update_channel), "stable", 0, true },
@@ -323,25 +324,20 @@ static const CfgField *find_setting(const char *key) {
 }
 int config_unset_project_key(const char *cwd, const char *cli_key) {
     if (!cli_key || !*cli_key) return -1;
-    const CfgField *f = find_setting(cli_key);
-    if (!f) return -1;
+    const CfgField *f = find_setting(cli_key); if (!f) return -1;
     const char *jk = f->json_key ? f->json_key : (!strcmp(f->cli_key, "sandbox_mode") ? "sandbox" : NULL);
     if (!jk) return -1;
-    BsPaths p; bs_paths_get(&p);
-    char target[PATH_MAX];
+    BsPaths p; bs_paths_get(&p); char target[PATH_MAX];
     if (!find_project_config(cwd, p.home, target, sizeof(target))) return 0;
     Buf raw; buf_init(&raw);
     if (read_file_buf(target, BS_CFG_MAX_BYTES, &raw) != 0) { buf_free(&raw); return -1; }
     if (!raw.len) { buf_free(&raw); return 0; }
     Arena a; arena_init(&a, 4096);
-    Json *proj = json_parse(&a, raw.data, raw.len, NULL, 0);
-    buf_free(&raw);
+    Json *proj = json_parse(&a, raw.data, raw.len, NULL, 0); buf_free(&raw);
     if (!proj || proj->kind != J_OBJ) { arena_free(&a); return -1; }
     if (!json_get(proj, jk)) { arena_free(&a); return 0; }
     json_obj_del(proj, jk);
-    int rc = bs_cfg_write_json_file(target, proj, 0600);
-    arena_free(&a);
-    return rc;
+    int rc = bs_cfg_write_json_file(target, proj, 0600); arena_free(&a); return rc;
 }
 static void parse_csv(const char *val, char ***out, size_t *out_n) {
     clear_str_list(out, out_n);

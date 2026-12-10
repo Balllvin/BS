@@ -1,4 +1,4 @@
-#include "tui_internal.h"
+#include "bs_agent.h"
 
 const Rgb TUI_PAL[23] = {
     {10,10,10},{20,20,20},{36,36,36},{225,225,225},{200,200,200},{65,65,65},{108,108,108},{90,90,90},{120,120,120},
@@ -127,10 +127,6 @@ int tui_mode_ci(const char *m) {
     return !strcmp(m,"plan")?C_PLAN:!strcmp(m,"ask")?C_BLUE:!strcmp(m,"auto")?C_GREEN:!strcmp(m,"always-approve")?C_RED:!strcmp(m,"dont-ask")?C_YELLOW:C_FG_DARK;
 }
 
-void tui_b_fg(Buf *b, int ci) { buf_printf(b, "\x1b[38;2;%u;%u;%um", TUI_PAL[ci].r, TUI_PAL[ci].g, TUI_PAL[ci].b); }
-void tui_b_bg(Buf *b, int ci) { buf_printf(b, "\x1b[48;2;%u;%u;%um", TUI_PAL[ci].r, TUI_PAL[ci].g, TUI_PAL[ci].b); }
-void tui_b_rst(Buf *b) { buf_puts(b, "\x1b[0m"); }
-void tui_b_mv(Buf *b, int r, int c) { buf_printf(b, "\x1b[%d;%dH", r, c); }
 void tui_b_spaces(Buf *b, int n) { while (n-- > 0) buf_push_c(b, ' '); }
 
 void tui_b_clip(Buf *b, const char *s, int mc, int *uc) {
@@ -156,7 +152,10 @@ void tui_b_row_hl(Buf *b, int r, int x, int w, int bg) {
 }
 
 void tui_entries_clear(TuiState *t) {
-    for (size_t i = 0; i < t->n_entries; i++) buf_free(&t->entries[i].text);
+    for (size_t i = 0; i < t->n_entries; i++) {
+        buf_free(&t->entries[i].text);
+        md_lines_free(&t->entries[i].cached_md);
+    }
     t->n_entries = 0;
     tui_subagents_clear(t);
 }
@@ -164,6 +163,7 @@ void tui_entries_clear(TuiState *t) {
 Entry *tui_push_entry(TuiState *t, EntryKind k) {
     if (t->n_entries >= MAX_ENTRIES) {
         buf_free(&t->entries[0].text);
+        md_lines_free(&t->entries[0].cached_md);
         memmove(&t->entries[0], &t->entries[1], (--t->n_entries) * sizeof(Entry));
     }
     if (t->n_entries == t->cap_entries) {
@@ -224,31 +224,16 @@ void tui_reset_hitboxes(TuiState *t) {
     t->drop_vis_start = t->drop_vis_count = t->n_queue_vis = t->n_footer_hints = 0;
     t->modal_x0 = t->modal_y0 = t->modal_x1 = t->modal_y1 = t->modal_list_y0 = t->modal_list_y1 = 0;
     t->modal_vis_start = t->modal_vis_count = 0;
-    t->sub_back_x0 = t->sub_back_x1 = t->sub_back_y = 0;
-    t->sub_prev_x0 = t->sub_prev_x1 = t->sub_next_x0 = t->sub_next_x1 = t->sub_nav_y = 0;
-    memset(t->footer_x0, 0, sizeof(t->footer_x0)); memset(t->footer_x1, 0, sizeof(t->footer_x1));
-    memset(t->footer_act, 0, sizeof(t->footer_act));
+    t->sub_back_x0 = t->sub_back_x1 = t->sub_back_y = t->sub_prev_x0 = t->sub_prev_x1 = t->sub_next_x0 = t->sub_next_x1 = t->sub_nav_y = 0;
+    memset(t->footer_x0, 0, sizeof(t->footer_x0)); memset(t->footer_x1, 0, sizeof(t->footer_x1)); memset(t->footer_act, 0, sizeof(t->footer_act));
     memset(t->queue_edit_x0, 0, sizeof(t->queue_edit_x0)); memset(t->queue_edit_x1, 0, sizeof(t->queue_edit_x1));
     memset(t->queue_cancel_x0, 0, sizeof(t->queue_cancel_x0)); memset(t->queue_cancel_x1, 0, sizeof(t->queue_cancel_x1));
     memset(t->queue_vis_idx, 0, sizeof(t->queue_vis_idx)); memset(t->welcome_y_sc, 0, sizeof(t->welcome_y_sc));
 }
 
-void tui_add_notice(TuiState *t, const char *msg, int lvl) {
-    Entry *e = tui_push_entry(t, ENT_NOTICE);
-    e->level = lvl;
-    if (msg) tui_append_cell_safe(&e->text, msg, strlen(msg));
-}
-
-void tui_set_toast(TuiState *t, const char *msg) {
-    snprintf(t->toast, sizeof(t->toast), "%s", msg ? msg : "");
-    t->toast_until_ms = now_ms() + 3000;
-}
-
-void tui_queue_push(TuiState *t, const char *s) {
-    t->queue = (char **)realloc(t->queue, (t->n_queue + 1) * sizeof(char *));
-    t->queue[t->n_queue++] = bs_strdup(s ? s : "");
-    tui_queue_persist(t);
-}
+void tui_add_notice(TuiState *t, const char *msg, int lvl) { Entry *e = tui_push_entry(t, ENT_NOTICE); e->level = lvl; if (msg) tui_append_cell_safe(&e->text, msg, strlen(msg)); }
+void tui_set_toast(TuiState *t, const char *msg) { snprintf(t->toast, sizeof(t->toast), "%s", msg ? msg : ""); t->toast_until_ms = now_ms() + 3000; }
+void tui_queue_push(TuiState *t, const char *s) { t->queue = (char **)realloc(t->queue, (t->n_queue + 1) * sizeof(char *)); t->queue[t->n_queue++] = bs_strdup(s ? s : ""); tui_queue_persist(t); }
 
 void tui_queue_insert(TuiState *t, size_t idx, const char *s) {
     if (!t || !s) return;
@@ -257,17 +242,14 @@ void tui_queue_insert(TuiState *t, size_t idx, const char *s) {
     if (!nq) return;
     t->queue = nq;
     if (idx < t->n_queue) memmove(&t->queue[idx + 1], &t->queue[idx], (t->n_queue - idx) * sizeof(char *));
-    t->queue[idx] = bs_strdup(s);
-    t->n_queue++;
-    tui_queue_persist(t);
+    t->queue[idx] = bs_strdup(s); t->n_queue++; tui_queue_persist(t);
 }
 
 void tui_queue_remove(TuiState *t, size_t idx) {
     if (!t || idx >= t->n_queue) return;
     free(t->queue[idx]);
     if (idx + 1 < t->n_queue) memmove(&t->queue[idx], &t->queue[idx + 1], (t->n_queue - idx - 1) * sizeof(char *));
-    t->n_queue--;
-    if (t->n_queue == 0) { free(t->queue); t->queue = NULL; }
+    if (--t->n_queue == 0) { free(t->queue); t->queue = NULL; }
     tui_queue_persist(t);
 }
 
@@ -345,12 +327,10 @@ void tui_modal_add_item(Modal *m, const char *lbl, const char *val, const char *
 }
 
 void tui_open_text_modal(TuiState *t, const char *title, const char *text) {
-    tui_modal_clear(&t->modal);
-    t->modal.type = MODAL_TEXT;
+    tui_modal_clear(&t->modal); t->modal.type = MODAL_TEXT;
     snprintf(t->modal.title, sizeof(t->modal.title), "%s", title ? title : "");
     for (const char *p = text ? text : ""; *p; ) {
-        const char *nl = strchr(p, '\n');
-        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        const char *nl = strchr(p, '\n'); size_t len = nl ? (size_t)(nl - p) : strlen(p);
         Buf tmp; buf_init(&tmp); tui_append_cell_safe(&tmp, p, len);
         t->modal.tlines = (char **)realloc(t->modal.tlines, (t->modal.n_tlines + 1) * sizeof(char *));
         t->modal.tlines[t->modal.n_tlines++] = bs_strdup(tmp.data ? tmp.data : "");
@@ -358,25 +338,146 @@ void tui_open_text_modal(TuiState *t, const char *title, const char *text) {
     }
     if (!t->modal.n_tlines) { t->modal.tlines = (char **)malloc(sizeof(char *)); t->modal.tlines[0] = bs_strdup(""); t->modal.n_tlines = 1; }
 }
-
 void tui_open_picker(TuiState *t, ModalAct act, const char *title, const char *body, bool dash) {
-    tui_modal_clear(&t->modal);
-    t->modal.type = MODAL_PICKER; t->modal.act = act; t->modal.dashboard = dash;
+    tui_modal_clear(&t->modal); t->modal.type = MODAL_PICKER; t->modal.act = act; t->modal.dashboard = dash;
     snprintf(t->modal.title, sizeof(t->modal.title), "%s", title ? title : "");
     if (body) snprintf(t->modal.body, sizeof(t->modal.body), "%s", body);
 }
-
 void tui_open_yesno(TuiState *t, ModalAct act, const char *title, const char *body, const char *nl, const char *nv, const char *yl, const char *yv) {
-    tui_open_picker(t, act, title, body, false);
-    tui_modal_add_item(&t->modal, nl, nv, "", false);
-    tui_modal_add_item(&t->modal, yl, yv, "", false);
+    tui_open_picker(t, act, title, body, false); tui_modal_add_item(&t->modal, nl, nv, "", false); tui_modal_add_item(&t->modal, yl, yv, "", false);
 }
-
 void tui_open_input_modal(TuiState *t, ModalAct act, const char *title, const char *body, const char *hint, bool secret, const char *arg) {
-    tui_modal_clear(&t->modal);
-    t->modal.type = MODAL_INPUT; t->modal.act = act; t->modal.secret = secret;
+    tui_modal_clear(&t->modal); t->modal.type = MODAL_INPUT; t->modal.act = act; t->modal.secret = secret;
     snprintf(t->modal.title, sizeof(t->modal.title), "%s", title ? title : "");
     if (body) snprintf(t->modal.body, sizeof(t->modal.body), "%s", body);
     if (hint) snprintf(t->modal.hint, sizeof(t->modal.hint), "%s", hint);
     if (arg) snprintf(t->modal.act_arg, sizeof(t->modal.act_arg), "%s", arg);
+}
+
+void tui_resolve_app_hotkey(TuiState *t, char hc, uint64_t now) {
+    Modal *m = &t->modal;
+    if (m->app_confirm_always) {
+        m->app_confirm_always = false;
+        if (hc == 'y') tui_apply_approval(t, APPROVE_ALWAYS);
+    } else if (hc == 'y') tui_apply_approval(t, APPROVE_ONCE);
+    else if (hc == 'n') tui_apply_approval(t, APPROVE_DENY);
+    else if (hc == 'a' && m->app_remember) {
+        m->app_confirm_always = true; m->app_yes_sel = false; m->app_from_key = true;
+        m->app_armed_ms = now + DIALOG_ARM_MS;
+    }
+}
+
+static void app_type_char(TuiState *t, char ch) {
+    t->modal.app_typed = true;
+    snprintf(t->modal.app_note, sizeof(t->modal.app_note), "typing goes to the input box");
+    tui_prompt_ins(&t->prompt, &t->cursor, &ch, 1);
+}
+
+static void handle_approval_key(TuiState *t, const KeyEv *k, uint64_t now) {
+    Modal *m = &t->modal;
+    uint64_t win = t->s->cfg.approval_key_window_ms > 5000 ? 5000 : t->s->cfg.approval_key_window_ms;
+    if (k->code == K_ESC) {
+        if (m->app_confirm_always) { m->app_confirm_always = false; m->app_hot_ch = 0; }
+        else tui_apply_approval(t, APPROVE_DENY);
+    } else if (k->code == K_UP || k->code == K_DOWN) {
+        m->app_typed = false; m->app_note[0] = '\0';
+        if (m->app_confirm_always) m->app_yes_sel = !m->app_yes_sel;
+        else { int n = m->app_remember ? 3 : 2; m->app_sel = (k->code == K_UP) ? (m->app_sel + n - 1) % n : (m->app_sel + 1) % n; }
+    } else if (k->code == K_ENTER) {
+        if (m->app_hot_ch) { char hc = m->app_hot_ch; m->app_hot_ch = 0; tui_resolve_app_hotkey(t, hc, now); }
+        else if (m->app_confirm_always) { if (now >= m->app_armed_ms) { bool y = m->app_yes_sel; m->app_confirm_always = false; if (y) tui_apply_approval(t, APPROVE_ALWAYS); } }
+        else if (!m->app_typed && !t->prompt.len) {
+            ApprovalDecision d = m->app_remember ? (m->app_sel == 0 ? APPROVE_ONCE : m->app_sel == 1 ? APPROVE_ALWAYS : APPROVE_DENY) : (m->app_sel == 0 ? APPROVE_ONCE : APPROVE_DENY);
+            if (d == APPROVE_ALWAYS) { m->app_confirm_always = true; m->app_yes_sel = false; m->app_from_key = false; m->app_armed_ms = now + DIALOG_ARM_MS; }
+            else tui_apply_approval(t, d);
+        } else if (t->prompt.len) { tui_queue_push(t, t->prompt.data); buf_clear(&t->prompt); t->cursor = 0; tui_set_toast(t, "queued prompt"); }
+    } else if (k->code == K_CHAR && k->ch_len == 1) {
+        char ch = k->ch[0];
+        if (m->app_hot_ch) {
+            char pr = m->app_hot_ch; m->app_hot_ch = 0;
+            if (m->app_confirm_always && m->app_from_key) { app_type_char(t, 'a'); m->app_confirm_always = false; }
+            app_type_char(t, pr); app_type_char(t, ch);
+        } else if (m->app_confirm_always) {
+            if (now >= m->app_armed_ms && (ch == 'y' || ch == 'n')) {
+                if (!win) { m->app_confirm_always = false; if (ch == 'y') tui_apply_approval(t, APPROVE_ALWAYS); }
+                else { m->app_hot_ch = ch; m->app_hot_exp_ms = now + win; snprintf(m->app_note, sizeof(m->app_note), ch == 'y' ? "y: allow always..." : "n: back..."); }
+            } else { bool fk = m->app_from_key; m->app_confirm_always = false; if (fk) app_type_char(t, 'a'); app_type_char(t, ch); }
+        } else if (!m->app_typed && !t->prompt.len && now >= m->app_armed_ms && (ch == 'y' || ch == 'n' || (ch == 'a' && m->app_remember))) {
+            if (!win) tui_resolve_app_hotkey(t, ch, now);
+            else { m->app_hot_ch = ch; m->app_hot_exp_ms = now + win; snprintf(m->app_note, sizeof(m->app_note), ch == 'y' ? "y: allow once..." : ch == 'a' ? "a: allow always?..." : "n: deny..."); }
+        } else app_type_char(t, ch);
+    } else if (k->code == K_BS && t->cursor > 0) tui_prompt_del(&t->prompt, tui_utf8_prev(t->prompt.data, t->cursor), t->cursor, &t->cursor);
+}
+
+static bool modal_edit_input_key(Modal *m, const KeyEv *k) {
+    if (k->code == K_BS && m->input.len > 0) m->input.len = tui_utf8_prev(m->input.data, m->input.len);
+    else if ((k->code == K_WORD_BS || k->code == K_CTRL_W) && m->input.len > 0) m->input.len = tui_word_left_pos(m->input.data, m->input.len);
+    else if (k->code == K_CTRL_U) m->input.len = 0;
+    else if (k->code == K_CHAR) { buf_push(&m->input, k->ch, k->ch_len); return true; }
+    else return (k->code == K_BS || k->code == K_WORD_BS || k->code == K_CTRL_W);
+    if (m->input.data) m->input.data[m->input.len] = '\0';
+    return true;
+}
+
+static void handle_picker_key(TuiState *t, const KeyEv *k) {
+    Modal *m = &t->modal;
+    size_t *filt = m->n_items ? (size_t *)malloc(m->n_items * sizeof(size_t)) : NULL;
+    size_t nf = filt ? tui_picker_filtered_indices(m, filt, m->n_items) : 0;
+    if (m->pick_idx >= nf) m->pick_idx = nf ? nf - 1 : 0;
+    if (k->code == K_ESC) {
+        if (m->searchable && m->input.len > 0) { buf_clear(&m->input); m->pick_idx = 0; }
+        else tui_modal_clear(m);
+    } else if (m->searchable && modal_edit_input_key(m, k)) m->pick_idx = 0;
+    else if ((k->code == K_UP || k->code == K_MW_UP) && m->pick_idx > 0) m->pick_idx--;
+    else if ((k->code == K_DOWN || k->code == K_MW_DN) && m->pick_idx + 1 < nf) m->pick_idx++;
+    else if (k->code == K_PGUP) m->pick_idx = m->pick_idx > 8 ? m->pick_idx - 8 : 0;
+    else if (k->code == K_PGDN && nf) m->pick_idx = m->pick_idx + 8 < nf ? m->pick_idx + 8 : nf - 1;
+    else if (k->code == K_HOME) m->pick_idx = 0;
+    else if (k->code == K_END && nf) m->pick_idx = nf - 1;
+    else if (k->code == K_ENTER && (nf > 0 || (m->searchable && m->act == ACT_MODEL && m->input.len > 0))) {
+        char *val = (nf > 0) ? bs_strdup(m->items[filt[m->pick_idx]].value) : bs_strdup(m->input.data);
+        char act_arg[160]; snprintf(act_arg, sizeof(act_arg), "%s", m->act_arg);
+        ModalAct act = m->act; tui_modal_clear(m);
+        tui_exec_picker_selection(t, act, act_arg, val);
+        free(val);
+    }
+    free(filt);
+}
+
+static void handle_input_modal_key(TuiState *t, const KeyEv *k) {
+    Modal *m = &t->modal;
+    if (k->code == K_ESC) { tui_modal_clear(m); return; }
+    if (k->code != K_ENTER) { modal_edit_input_key(m, k); return; }
+    char *val = bs_strdup(m->input.data ? m->input.data : "");
+    trim_ascii(val);
+    ModalAct act = m->act; char arg[160]; snprintf(arg, sizeof(arg), "%s", m->act_arg);
+    if (!*val) { snprintf(m->err, sizeof(m->err), "value cannot be empty"); free(val); return; }
+    if (act == ACT_MAX_AGENTS) {
+        const char *nv = (!strcasecmp(val, "off") || !strcasecmp(val, "default") || !strcasecmp(val, "none")) ? "0" : val;
+        bool ok_num = (*nv != '\0');
+        for (size_t i = 0; nv[i]; i++) if (!isdigit((unsigned char)nv[i])) { ok_num = false; break; }
+        if (!ok_num) { snprintf(m->err, sizeof(m->err), "enter a non-negative integer or off"); free(val); return; }
+        tui_modal_clear(m); tui_set_cfg(t, "max_agents", nv, true, false, NULL);
+    } else {
+        tui_modal_clear(m);
+        if (act == ACT_LOGIN) tui_add_notice(t, save_api_key(arg, val) == 0 ? "API key saved" : "save failed", 0);
+        else if (act == ACT_RENAME) tui_add_notice(t, session_rename(arg, val) == 0 ? "session renamed" : "rename failed", 0);
+        else if (act == ACT_MODEL_CUSTOM) tui_set_cfg(t, "default_model", val, strcmp(arg, "session") != 0, false, NULL);
+    }
+    free(val);
+}
+
+void tui_handle_modal_key(TuiState *t, const KeyEv *k) {
+    Modal *m = &t->modal;
+    if (m->type == MODAL_APPROVAL) handle_approval_key(t, k, now_ms());
+    else if (m->type == MODAL_TEXT) {
+        size_t st = (size_t)(t->rows > 10 ? t->rows - 6 : 4);
+        if (k->code == K_ESC || (k->code == K_CHAR && k->ch_len == 1 && k->ch[0] == 'q')) tui_modal_clear(m);
+        else if ((k->code == K_UP || k->code == K_MW_UP || (k->code == K_CHAR && k->ch[0] == 'k')) && m->text_off > 0) m->text_off--;
+        else if (k->code == K_DOWN || k->code == K_MW_DN || (k->code == K_CHAR && k->ch[0] == 'j')) m->text_off++;
+        else if (k->code == K_PGUP || k->code == K_CTRL_U) m->text_off = m->text_off > st ? m->text_off - st : 0;
+        else if (k->code == K_PGDN || k->code == K_CTRL_D) m->text_off += st;
+    } else if (m->type == MODAL_PICKER) handle_picker_key(t, k);
+    else if (m->type == MODAL_INPUT) handle_input_modal_key(t, k);
+    else if (m->type == MODAL_SUBAGENT) tui_subagent_handle_key(t, k);
 }

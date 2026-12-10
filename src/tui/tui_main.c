@@ -1,4 +1,4 @@
-#include "tui_internal.h"
+#include "bs_agent.h"
 
 static int g_win_pipe[2] = {-1, -1};
 static volatile sig_atomic_t g_sig_quit = 0;
@@ -186,10 +186,10 @@ void tui_apply_approval(TuiState *t, ApprovalDecision dec) {
     if (t->modal.type == MODAL_APPROVAL) tui_modal_clear(&t->modal);
 }
 
-static void drain_worker_events(TuiState *t) {
+static void drain_worker_events(TuiState *t, bool *out_urgent, bool *out_stream) {
     char drain[128];
     while (read(t->ev_pipe[0], drain, sizeof(drain)) > 0) {}
-    UiEv *local = NULL; size_t n = 0; bool open_app = false;
+    UiEv *local = NULL; size_t n = 0; bool open_app = false, urgent = false, stream = false;
     ApprovalRequest rc_app = {0}; char rt[64], rs[256], rd[1024];
 
     pthread_mutex_lock(&t->mu);
@@ -205,8 +205,9 @@ static void drain_worker_events(TuiState *t) {
 
     for (size_t i = 0; i < n; i++) {
         UiEv *ev = &local[i];
-        if (ev->has_stats) t->s->last_stats = ev->stats;
+        if (ev->has_stats) { t->s->last_stats = ev->stats; urgent = true; }
         if (ev->is_done) {
+            urgent = true;
             if (t->worker_active) { pthread_join(t->worker, NULL); t->worker_active = false; }
             t->busy = false;
             tui_subagent_finish_active(t);
@@ -234,19 +235,26 @@ static void drain_worker_events(TuiState *t) {
             }
             continue;
         }
-        if (tui_subagent_handle_event(t, ev)) continue;
+        if (tui_subagent_handle_event(t, ev)) {
+            if (!strcmp(ev->kind, "subagent_delta") || !strcmp(ev->kind, "subagent_thinking")) stream = true;
+            else urgent = true;
+            continue;
+        }
         if ((!strcmp(ev->kind, "delta") || !strcmp(ev->kind, "thinking")) && ev->text) {
             EntryKind ek = !strcmp(ev->kind, "delta") ? ENT_ASST : ENT_THOUGHT;
             Entry *last = t->n_entries ? &t->entries[t->n_entries - 1] : NULL;
             if (!last || last->kind != ek) { last = tui_push_entry(t, ek); last->open = true; }
             tui_append_cell_safe(&last->text, ev->text, strlen(ev->text));
+            stream = true;
         } else if (!strcmp(ev->kind, "tool_start")) {
+            urgent = true;
             if (t->n_entries && t->entries[t->n_entries - 1].open) t->entries[t->n_entries - 1].open = false;
             Entry *te = tui_push_entry(t, ENT_TOOL);
             snprintf(te->name, sizeof(te->name), "%s", ev->tool ? ev->tool : "tool");
             if (ev->text) tui_format_tool_summary(ev->text, te->summary, sizeof(te->summary));
             te->running = true; te->ok = true;
         } else if (!strcmp(ev->kind, "tool_end")) {
+            urgent = true;
             Entry *te = NULL;
             for (size_t k = t->n_entries; k > 0; k--) {
                 if (t->entries[k - 1].kind == ENT_TOOL && t->entries[k - 1].running) { te = &t->entries[k - 1]; break; }
@@ -263,15 +271,18 @@ static void drain_worker_events(TuiState *t) {
                 }
             }
         } else if (!strcmp(ev->kind, "status") && ev->text) {
+            urgent = true;
             Entry *se = tui_push_entry(t, ENT_STATUS);
             tui_append_cell_safe(&se->text, ev->text, strlen(ev->text));
         } else if (!strcmp(ev->kind, "error") && ev->text) {
+            urgent = true;
             tui_add_notice(t, ev->text, 2);
         }
     }
     for (size_t i = 0; i < n; i++) { free(local[i].kind); free(local[i].text); free(local[i].tool); }
     free(local);
     if (open_app) {
+        urgent = true;
         tui_modal_clear(&t->modal);
         Modal *m = &t->modal;
         m->type = MODAL_APPROVAL;
@@ -285,6 +296,8 @@ static void drain_worker_events(TuiState *t) {
         m->app_sel = !strcasecmp(def, "deny") ? (m->app_remember ? 2 : 1) : 0;
         m->app_armed_ms = now_ms() + DIALOG_ARM_MS;
     }
+    if (out_urgent) *out_urgent = urgent;
+    if (out_stream) *out_stream = stream;
 }
 
 static bool is_unbracketed_drop_chunk(const unsigned char *buf, size_t len) {
@@ -346,25 +359,49 @@ int tui_run(AgentSession *s, const char *initial_prompt, const ImageAttachment *
 
     unsigned char inbuf[4096]; size_t inlen = 0; bool in_paste = false;
     Buf paste_buf; buf_init(&paste_buf);
+    bool need_render = true, stream_dirty = false;
+    uint64_t last_render_ms = 0, last_tick_ms = now_ms();
     while (t.running && !g_sig_quit) {
-        if (t.modal.type == MODAL_APPROVAL && t.modal.app_hot_ch && now_ms() >= t.modal.app_hot_exp_ms) {
+        uint64_t now = now_ms();
+        if (t.modal.type == MODAL_APPROVAL && t.modal.app_hot_ch && now >= t.modal.app_hot_exp_ms) {
             char hc = t.modal.app_hot_ch; t.modal.app_hot_ch = 0;
-            tui_resolve_app_hotkey(&t, hc, now_ms());
+            tui_resolve_app_hotkey(&t, hc, now);
+            need_render = true;
         }
-        tui_render_ui(&t);
+        if (stream_dirty && (!t.busy || now - last_render_ms >= 16)) need_render = true;
+        if (need_render) {
+            tui_render_ui(&t);
+            last_render_ms = now_ms();
+            need_render = false;
+            stream_dirty = false;
+        }
+        now = now_ms();
         int to_ms = -1;
         if (t.modal.type == MODAL_APPROVAL && t.modal.app_hot_ch) {
-            uint64_t nw = now_ms(), rem = t.modal.app_hot_exp_ms > nw ? t.modal.app_hot_exp_ms - nw : 0;
+            uint64_t rem = t.modal.app_hot_exp_ms > now ? t.modal.app_hot_exp_ms - now : 0;
             to_ms = (int)(rem > 100 ? 100 : rem);
-        } else if (t.busy) to_ms = 100;
+        } else if (stream_dirty) {
+            uint64_t el = now - last_render_ms;
+            to_ms = el >= 16 ? 0 : (int)(16 - el);
+        } else if (t.busy) {
+            uint64_t el = now - last_tick_ms;
+            to_ms = el >= 100 ? 0 : (int)(100 - el);
+        }
         struct pollfd pfds[3] = {{STDIN_FILENO, POLLIN, 0}, {g_win_pipe[0], POLLIN, 0}, {t.ev_pipe[0], POLLIN, 0}};
         if (poll(pfds, 3, to_ms) < 0 && errno == EINTR) continue;
-        if (t.busy) t.tick++;
-        if (pfds[1].revents & POLLIN) { char wb[32]; while (read(g_win_pipe[0], wb, sizeof(wb)) > 0) {} update_winsz(&t); }
-        if (pfds[2].revents & POLLIN) drain_worker_events(&t);
+        now = now_ms();
+        if (t.busy && now - last_tick_ms >= 100) { t.tick++; last_tick_ms = now; need_render = true; }
+        if (pfds[1].revents & POLLIN) { char wb[32]; while (read(g_win_pipe[0], wb, sizeof(wb)) > 0) {} update_winsz(&t); need_render = true; }
+        if (pfds[2].revents & POLLIN) {
+            bool urgent = false, stream = false;
+            drain_worker_events(&t, &urgent, &stream);
+            if (urgent) need_render = true;
+            else if (stream) stream_dirty = true;
+        }
         if (pfds[0].revents & POLLIN) {
             ssize_t r = read(STDIN_FILENO, inbuf + inlen, sizeof(inbuf) - inlen);
             if (r > 0) {
+                need_render = true;
                 inlen += (size_t)r;
                 if (inlen == 1 && inbuf[0] == 0x1b) {
                     struct pollfd sp = {STDIN_FILENO, POLLIN, 0};
@@ -423,6 +460,8 @@ int tui_run(AgentSession *s, const char *initial_prompt, const ImageAttachment *
     close(t.ev_pipe[0]); close(t.ev_pipe[1]); close(g_win_pipe[0]); close(g_win_pipe[1]);
     g_win_pipe[0] = g_win_pipe[1] = -1;
     pthread_mutex_destroy(&t.mu); pthread_cond_destroy(&t.app_cv);
+    for (size_t i = 0; i < t.n_evq; i++) { free(t.evq[i].kind); free(t.evq[i].text); free(t.evq[i].tool); }
+    free(t.evq);
     tui_modal_clear(&t.modal); tui_entries_clear(&t); free(t.entries); free(t.spans); free(t.subagents);
     str_list_free(t.history, t.n_history); str_list_free(t.queue, t.n_queue);
     tui_drop_clear(&t); free(t.drop); tui_clear_imgs(&t);

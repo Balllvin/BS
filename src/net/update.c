@@ -1,4 +1,4 @@
-#include "bs.h"
+#include "bs_agent.h"
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #define BS_OS "darwin"
@@ -409,4 +409,32 @@ int doctor_cli(const BsConfig *cfg, bool as_json) {
     doc_row(&jb, as_json, hok && (perm & 0077) == 0, "bs_home", hok ? det : "missing ~/.bs directory");
     if (as_json) { buf_push_c(&jb, ']'); printf("%s\n", jb.data); }
     buf_free(&jb); return 0;
+}
+
+int inspect_cli(const BsConfig *cfg, const char *cwd, bool as_json) {
+    ModeId m = parse_mode_id(cfg->mode, NULL);
+    bool strict = false;
+    SandboxPreset sb = resolve_sandbox_preset(cfg->sandbox, m, &strict);
+    SkillInfo *sk = NULL; size_t n_sk = 0;
+    discover_skills(cwd, cfg->agents_skills, &sk, &n_sk);
+    HiddenPaths hp; hidden_paths_build(cwd, &hp);
+    if (as_json) {
+        Arena a; arena_init(&a, 4096); Json *o = json_new_obj(&a);
+        json_obj_set(&a, o, "cwd", json_new_str(&a, cwd));
+        json_obj_set(&a, o, "mode", json_new_str(&a, mode_id_name(m)));
+        json_obj_set(&a, o, "sandbox", json_new_str(&a, sandbox_preset_name(sb)));
+        json_obj_set(&a, o, "network", json_new_bool(&a, cfg->tool_network && !strict));
+        Json *ha = json_new_arr(&a);
+        for (size_t i = 0; i < hp.n_paths; i++) json_arr_push(&a, ha, json_new_str(&a, hp.paths[i]));
+        json_obj_set(&a, o, "hiddenPaths", ha);
+        json_obj_set(&a, o, "mcpCount", json_new_num(&a, (double)cfg->n_mcp_servers));
+        json_obj_set(&a, o, "skillCount", json_new_num(&a, (double)n_sk));
+        Buf out; buf_init(&out); json_write(&out, o); printf("%s\n", out.data);
+        buf_free(&out); arena_free(&a);
+    } else {
+        printf("cwd: %s\nmode: %s\nsandbox: %s\nnetwork: %s\nhidden paths: %zu\nmcp servers: %zu\nskills: %zu\n",
+               cwd, mode_id_name(m), sandbox_preset_name(sb),
+               (cfg->tool_network && !strict) ? "on" : "off", hp.n_paths, cfg->n_mcp_servers, n_sk);
+    }
+    hidden_paths_free(&hp); free_skills(sk, n_sk); return 0;
 }

@@ -1,20 +1,4 @@
-#include "agent_int.h"
-
-#if defined(__has_include)
-#  if __has_include("../tools/bgjobs.h")
-#    include "../tools/bgjobs.h"
-#  else
-#    include "bgjobs.h"
-#  endif
-#  if __has_include("../tools/screen.h")
-#    include "../tools/screen.h"
-#  else
-#    include "screen.h"
-#  endif
-#else
-#  include "../tools/bgjobs.h"
-#  include "../tools/screen.h"
-#endif
+#include "bs_agent.h"
 
 void bs_agent_jstr_q(Buf *b, const char *s, size_t n) {
     buf_push_c(b, '"');
@@ -462,6 +446,9 @@ int bs_agent_start_inner(AgentSession *s, const BsConfig *cfg, const char *cwd,
     if (!s->session_id[0]) { gen_uuid_v4(s->session_id); s->seq = 4; }
     if (depth > 0 && parent_sid && *parent_sid) save_parent_sid(s->session_id, parent_sid);
     s->tctx.session_id = bs_strdup(s->session_id);
+    s->tctx.session_file = s->session_file;
+    s->tctx.history = s->history;
+    s->tctx.n_history = s->n_history;
     return 0;
 }
 
@@ -487,6 +474,7 @@ void agent_shutdown(AgentSession *s) {
     free(s->tctx.todos_json); free(s->tctx.session_id);
     tunnel_mgr_close(s->tunnel_mgr);
     bs_agent_history_clear(s);
+    free(s->cached_key_prov); free(s->cached_key_val);
     free(s->extra_rules); free(s->allowed_tools_csv); free(s->disallowed_tools_csv);
     config_free(&s->cfg);
     memset(s, 0, sizeof(*s));

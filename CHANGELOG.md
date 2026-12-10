@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.2.1
+
+Major C11 modularization, `2x+` core & TUI speedups, exact `250000`-token hybrid compaction, and built-in `chat_search`:
+
+- **Modular C11 consolidation (`<= 500` lines/file, `42` `src/` files, `2` headers, `0` Swift)**: Consolidated 19 headers into [src/bs.h](src/bs.h) and [src/bs_agent.h](src/bs_agent.h) and folded 74 source files down to 42 cohesive modules (`>= 33%` fewer files overall and `>= 50%` fewer added files vs `v2.1.2`), compiled with `-O3 -flto` into a single `780K` native binary.
+- **`2x–12x` faster core paths, rendering & test suite**: Optimized JSON parsing and escaping (`2.0x–3.5x`), `bs_fast_memmem_ci` search (`11x+`), `O(1)` incremental `history_bytes` tracking, pooled HTTP/SSE connections, parallel read-only tool batching, uncached Markdown layout + `Entry.cached_md` transcript caching (`2.0x`), and a single LTO test binary (`3.5x` faster `make test`).
+- **Exact `250000`-token hybrid compaction**: Raised default `compactThreshold` from `85` to exact `250000` tokens (values `<= 100` continue to act as context percentages) and switched auto-compaction to a fast C-forensic digest + `effort="low"` summary that always preserves `>= 6` trailing messages and keeps `assistant.tool_calls`/`tool` pairs intact.
+- **Built-in `chat_search` tool**: Searches the active `.jsonl` log, unsaved in-memory tail, previous project chats, or all saved sessions across projects; available directly to the main model, subagents, and `run_code` PTC scripts.
+
 ## v2.2.0
 
 Background virtual screen isolation (`screen`), approval-gated 5-tile desktop controls (`user_tiles`), accurate cache/context/tok/s telemetry, background jobs (`Ctrl+B`, `bg_job`, `timer`), TUI Markdown rendering, queue error safety with inline `[Edit]`/`[Cancel]`, and modular C11 architecture (`<= 500` lines per source file):

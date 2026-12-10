@@ -1,5 +1,4 @@
-#include "tui_internal.h"
-#include "../tools/bgjobs.h"
+#include "bs_agent.h"
 
 const char *tui_canonical_cmd(const char *raw) {
     if (!raw) return "";
@@ -197,7 +196,7 @@ static void open_bundled_doc(TuiState *t, const char *fn) {
     if (!loaded) {
         buf_clear(&fb);
         if (!strcmp(fn, "COMMANDS.md")) { buf_puts(&fb, "Commands:\n"); for (size_t i = 0; i < TUI_N_COMMANDS; i++) buf_printf(&fb, "  %-18s %s\n", TUI_COMMANDS[i].name, TUI_COMMANDS[i].desc); buf_puts(&fb, "\nShortcuts:\n"); for (size_t i = 0; i < TUI_N_KEYMAP; i++) buf_printf(&fb, "  %-20s %s\n", TUI_KEYMAP[i].keys, TUI_KEYMAP[i].act); }
-        else if (!strcmp(fn, "CHANGELOG.md")) buf_printf(&fb, "%s v%s Changelog\n\nv2.2.0\n  - Background jobs (/bg, Ctrl+B), expanded thinking (Ctrl+E), queue edit/cancel\n", BS_NAME, BS_VERSION);
+        else if (!strcmp(fn, "CHANGELOG.md")) buf_printf(&fb, "%s v%s Changelog\n\nv%s\n  - Consolidate modules, 2x core/TUI speedups, 250K hybrid compaction, chat_search tool\n\nv2.2.0\n  - Background jobs (/bg, Ctrl+B), expanded thinking (Ctrl+E), queue edit/cancel\n", BS_NAME, BS_VERSION, BS_VERSION);
         else buf_printf(&fb, "%s v%s\nRun %s --help for CLI usage or /help for commands.\n", BS_NAME, BS_VERSION, BS_COMMAND);
     }
     tui_open_text_modal(t, fn, fb.data ? fb.data : BS_NAME " v" BS_VERSION "\n"); buf_free(&fb);

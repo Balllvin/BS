@@ -1,4 +1,4 @@
-#include "tui_internal.h"
+#include "bs_agent.h"
 
 static void sanitize_oneline(const char *src, char *out, size_t cap) {
     if (!out || !cap) return;
@@ -301,9 +301,9 @@ static void push_card_header(TuiRLines *rl, const char *p1, int fg1, const char 
     }
     MdSpan *sp = (MdSpan *)calloc(3, sizeof(MdSpan));
     if (!sp) abort();
-    sp[0] = (MdSpan){bs_strdup(p1), strlen(p1), fg1, bg, hb, true, false, false, false};
-    sp[1] = (MdSpan){bs_strdup(p2), strlen(p2), fg2, bg, hb, false, false, false, false};
-    sp[2] = (MdSpan){bs_strdup(p3), strlen(p3), fg3, bg, hb, true, false, false, false};
+    sp[0] = (MdSpan){bs_strdup(p1), strlen(p1), fg1, bg, hb, true, false, false, false, 0};
+    sp[1] = (MdSpan){bs_strdup(p2), strlen(p2), fg2, bg, hb, false, false, false, false, 0};
+    sp[2] = (MdSpan){bs_strdup(p3), strlen(p3), fg3, bg, hb, true, false, false, false, 0};
     rl->lines[rl->len++] = (MdLine){sp, 3, 3, bg, hb};
 }
 
@@ -461,4 +461,31 @@ bool tui_subagent_handle_click(TuiState *t, int mx, int my) {
         else if (mx >= t->sub_next_x0 && mx <= t->sub_next_x1) tui_subagent_switch(t, 1);
     }
     return true;
+}
+
+static void sub_scroll_move(TuiState *t, ssize_t delta) {
+    if (delta < 0) {
+        size_t s = (size_t)(-delta);
+        t->sub_scroll = t->sub_scroll > s ? t->sub_scroll - s : 0;
+        t->sub_follow = false;
+    } else {
+        size_t s = (size_t)delta;
+        t->sub_scroll = (t->sub_scroll + s < t->sub_max_scroll) ? t->sub_scroll + s : t->sub_max_scroll;
+        if (t->sub_scroll >= t->sub_max_scroll) t->sub_follow = true;
+    }
+}
+
+void tui_subagent_handle_key(TuiState *t, const KeyEv *k) {
+    if (!t || !k) return;
+    ssize_t page = (ssize_t)(t->rows > 8 ? t->rows - 7 : 4);
+    char c = (k->code == K_CHAR && k->ch_len == 1) ? k->ch[0] : 0;
+    if (k->code == K_ESC || k->code == K_BS || c == 'q') tui_modal_clear(&t->modal);
+    else if (k->code == K_LEFT || k->code == K_STAB) tui_subagent_switch(t, -1);
+    else if (k->code == K_RIGHT || k->code == K_TAB) tui_subagent_switch(t, 1);
+    else if (k->code == K_UP || k->code == K_MW_UP || c == 'k') sub_scroll_move(t, k->code == K_MW_UP ? -3 : -1);
+    else if (k->code == K_DOWN || k->code == K_MW_DN || c == 'j') sub_scroll_move(t, k->code == K_MW_DN ? 3 : 1);
+    else if (k->code == K_PGUP || k->code == K_CTRL_U) sub_scroll_move(t, -page);
+    else if (k->code == K_PGDN || k->code == K_CTRL_D) sub_scroll_move(t, page);
+    else if (k->code == K_HOME || k->code == K_DOC_START || c == 'g') { t->sub_scroll = 0; t->sub_follow = false; }
+    else if (k->code == K_END || k->code == K_DOC_END || c == 'G') { t->sub_scroll = t->sub_max_scroll; t->sub_follow = true; }
 }

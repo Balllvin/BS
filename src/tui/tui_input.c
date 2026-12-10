@@ -1,6 +1,4 @@
-#include "tui_internal.h"
-
-void tui_handle_modal_key(TuiState *t, const KeyEv *k);
+#include "bs_agent.h"
 
 void tui_prompt_ins(Buf *p, size_t *cur, const char *s, size_t n) {
     if (*cur > p->len) *cur = p->len;
@@ -104,18 +102,9 @@ void tui_submit_prompt(TuiState *t) {
         buf_free(&clean); free(tr); return;
     }
     if (t->busy) {
-        if (*ptxt) {
-            tui_queue_push(t, ptxt);
-            tui_set_toast(t, "queued prompt");
-            for (size_t i = 0; i < ni; i++) image_attachment_free(&imgs[i]);
-            free(imgs);
-        } else {
-            t->pending_imgs = imgs; t->n_pending_imgs = ni;
-            tui_set_toast(t, "wait for turn to send image");
-        }
-    } else {
-        tui_start_turn(t, ptxt, imgs, ni);
-    }
+        if (*ptxt) { tui_queue_push(t, ptxt); tui_set_toast(t, "queued prompt"); for (size_t i = 0; i < ni; i++) image_attachment_free(&imgs[i]); free(imgs); }
+        else { t->pending_imgs = imgs; t->n_pending_imgs = ni; tui_set_toast(t, "wait for turn to send image"); }
+    } else tui_start_turn(t, ptxt, imgs, ni);
     buf_free(&clean); free(tr);
 }
 
@@ -124,28 +113,21 @@ void tui_handle_paste(TuiState *t, const char *data, size_t len) {
     Buf norm; buf_init(&norm);
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)data[i];
-        if (c == '\r') {
-            if (i + 1 < len && data[i + 1] == '\n') i++;
-            buf_push_c(&norm, '\n');
-        } else if (c == '\t') buf_puts(&norm, "  ");
+        if (c == '\r') { if (i + 1 < len && data[i + 1] == '\n') i++; buf_push_c(&norm, '\n'); }
+        else if (c == '\t') buf_puts(&norm, "  ");
         else if (c == '\n' || (c >= 0x20 && c != 0x7f)) buf_push_c(&norm, (char)c);
     }
     if (!norm.len) { buf_free(&norm); return; }
     if (t->modal.type == MODAL_APPROVAL) {
         t->modal.app_hot_ch = 0; t->modal.app_confirm_always = false; t->modal.app_typed = true;
         snprintf(t->modal.app_note, sizeof(t->modal.app_note), "pasted text goes to the input box");
-        tui_prompt_ins(&t->prompt, &t->cursor, norm.data, norm.len);
-        t->desired_col = -1;
+        tui_prompt_ins(&t->prompt, &t->cursor, norm.data, norm.len); t->desired_col = -1;
     } else if (t->modal.type == MODAL_INPUT || (t->modal.type == MODAL_PICKER && t->modal.searchable)) {
         for (size_t i = 0; i < norm.len; i++) if (norm.data[i] != '\n') buf_push_c(&t->modal.input, norm.data[i]);
         if (t->modal.type == MODAL_PICKER) t->modal.pick_idx = 0;
     } else if (t->modal.type == MODAL_NONE) {
         t->focus = 0;
-        if (!tui_try_attach_image_paths(t, norm.data, norm.len)) {
-            tui_prompt_ins(&t->prompt, &t->cursor, norm.data, norm.len);
-            tui_rebuild_dropdown(t);
-            t->desired_col = -1;
-        }
+        if (!tui_try_attach_image_paths(t, norm.data, norm.len)) { tui_prompt_ins(&t->prompt, &t->cursor, norm.data, norm.len); tui_rebuild_dropdown(t); t->desired_col = -1; }
     }
     buf_free(&norm);
 }
@@ -259,10 +241,8 @@ static void handle_mouse_click(TuiState *t, int mx, int my) {
             case FA_TOGGLE_ENT:
                 if (t->sel_entry >= 0 && (size_t)t->sel_entry < t->n_entries) {
                     Entry *e = &t->entries[t->sel_entry];
-                    if (e->kind == ENT_SUBAGENT && e->subagent_idx >= 0) tui_subagent_open_modal(t, e->subagent_idx);
-                    else e->expanded = !e->expanded;
-                }
-                break;
+                    if (e->kind == ENT_SUBAGENT && e->subagent_idx >= 0) tui_subagent_open_modal(t, e->subagent_idx); else e->expanded = !e->expanded;
+                } break;
             case FA_EXPAND_ALL: t->expand_all = !t->expand_all; tui_set_toast(t, t->expand_all ? "expanded blocks" : "collapsed blocks"); break;
             case FA_PROMPT: t->focus = 0; break;
             case FA_MODE: cycle_permission_mode(t); break;
@@ -279,10 +259,8 @@ static void handle_mouse_click(TuiState *t, int mx, int my) {
         return;
     }
     if (t->welcome_x0 > 0 && mx >= t->welcome_x0 && mx <= t->welcome_x1) {
-        if (my == t->welcome_y_sc[0]) { tui_exec_slash_command(t, "/new"); return; }
-        if (my == t->welcome_y_sc[1]) { tui_exec_slash_command(t, "/resume"); return; }
-        if (my == t->welcome_y_sc[2]) { tui_exec_slash_command(t, "/changelog"); return; }
-        if (my == t->welcome_y_sc[3]) { tui_exec_slash_command(t, "/quit"); return; }
+        static const char *const wcmds[4] = { "/new", "/resume", "/changelog", "/quit" };
+        for (int wi = 0; wi < 4; wi++) if (my == t->welcome_y_sc[wi]) { tui_exec_slash_command(t, wcmds[wi]); return; }
     }
     if (my >= t->chat_y0 && my <= t->chat_y1 && t->n_entries) {
         size_t bh = (size_t)(t->chat_y1 - t->chat_y0 + 1);
@@ -335,20 +313,13 @@ void tui_handle_key(TuiState *t, const KeyEv *k) {
     case K_CTRL_E: toggle_thinking(t); return;
     case K_CTRL_G:
         if (t->focus == 1 && t->sel_entry >= 0 && (size_t)t->sel_entry < t->n_entries &&
-            t->entries[t->sel_entry].kind == ENT_SUBAGENT && t->entries[t->sel_entry].subagent_idx >= 0) {
+            t->entries[t->sel_entry].kind == ENT_SUBAGENT && t->entries[t->sel_entry].subagent_idx >= 0)
             tui_subagent_open_modal(t, t->entries[t->sel_entry].subagent_idx);
-        } else if (t->n_subagents > 0) {
-            tui_subagent_open_latest(t);
-        } else {
-            tui_set_toast(t, "no subagents in this session");
-        }
+        else if (t->n_subagents > 0) tui_subagent_open_latest(t);
+        else tui_set_toast(t, "no subagents in this session");
         return;
     case K_CTRL_V: tui_attach_clipboard_or_text(t); return;
-    case K_SUPER_V: {
-        uint64_t now = now_ms();
-        if (now - t->last_clip_ms >= 500) { t->last_clip_ms = now; tui_attach_clipboard_or_text(t); }
-        return;
-    }
+    case K_SUPER_V: { uint64_t now = now_ms(); if (now - t->last_clip_ms >= 500) { t->last_clip_ms = now; tui_attach_clipboard_or_text(t); } return; }
     case K_F1: case K_CTRL_DOT: tui_open_keyhelp(t, false); return;
     case K_F2: tui_exec_slash_command(t, "/settings"); return;
     case K_CTRL_O: t->expand_all = !t->expand_all; tui_set_toast(t, t->expand_all ? "expanded blocks" : "collapsed blocks"); return;
@@ -358,18 +329,13 @@ void tui_handle_key(TuiState *t, const KeyEv *k) {
     case K_CTRL_P: buf_clear(&t->prompt); t->cursor = 0; tui_prompt_ins(&t->prompt, &t->cursor, "/", 1); t->focus = 0; tui_rebuild_dropdown(t); return;
     case K_STAB: cycle_permission_mode(t); return;
     case K_MW_UP:
-        if (t->drop_y0 > 0 && k->my >= t->drop_y0 && k->my <= t->drop_y1) { if (t->drop_idx > 0) t->drop_idx--; }
-        else t->scroll_from_bottom += 3;
+        if (t->drop_y0 > 0 && k->my >= t->drop_y0 && k->my <= t->drop_y1) { if (t->drop_idx > 0) t->drop_idx--; } else t->scroll_from_bottom += 3;
         return;
     case K_MW_DN:
         if (t->drop_y0 > 0 && k->my >= t->drop_y0 && k->my <= t->drop_y1) { if (t->drop_idx + 1 < t->n_drop) t->drop_idx++; }
         else t->scroll_from_bottom = t->scroll_from_bottom > 3 ? t->scroll_from_bottom - 3 : 0;
         return;
-    case K_PGUP: case K_PGDN: {
-        size_t p = (size_t)(t->chat_y1 - t->chat_y0 + 1);
-        t->scroll_from_bottom = k->code == K_PGUP ? t->scroll_from_bottom + p : (t->scroll_from_bottom > p ? t->scroll_from_bottom - p : 0);
-        return;
-    }
+    case K_PGUP: case K_PGDN: { size_t p = (size_t)(t->chat_y1 - t->chat_y0 + 1); t->scroll_from_bottom = k->code == K_PGUP ? t->scroll_from_bottom + p : (t->scroll_from_bottom > p ? t->scroll_from_bottom - p : 0); return; }
     case K_TAB:
         if (t->focus == 0 && t->n_drop > 0) {
             const DropRow *sel = &t->drop[t->drop_idx]; char filled[512];
@@ -431,27 +397,91 @@ void tui_handle_key(TuiState *t, const KeyEv *k) {
     else if (k->code == K_DOC_END) t->cursor = t->prompt.len;
     else if (k->code == K_CTRL_U) { size_t s = t->cursor; while (s > 0 && t->prompt.data[s - 1] != '\n') s--; if (s == t->cursor && s > 0) s--; tui_prompt_del(&t->prompt, s, t->cursor, &t->cursor); tui_rebuild_dropdown(t); }
     else if (k->code == K_CTRL_K) { size_t e = t->cursor; while (e < t->prompt.len && t->prompt.data[e] != '\n') e++; tui_prompt_del(&t->prompt, t->cursor, e, &t->cursor); tui_rebuild_dropdown(t); }
-    else if (k->code == K_UP) {
-        if (t->n_drop) { if (t->drop_idx > 0) t->drop_idx--; return; }
+    else if (k->code == K_UP || k->code == K_DOWN) {
+        bool up = (k->code == K_UP);
+        if (t->n_drop) { if (up && t->drop_idx > 0) t->drop_idx--; else if (!up && t->drop_idx + 1 < t->n_drop) t->drop_idx++; return; }
         const char *pin = t->prompt.data ? t->prompt.data : "";
         PromptLayout pl; tui_build_prompt_layout(pin, t->prompt.len, t->cursor, tui_prompt_width(t), &pl);
-        if (pl.crow > 0) { if (t->desired_col < 0) t->desired_col = pl.ccol; t->cursor = tui_prompt_byte_at_row_col(pin, &pl, pl.crow - 1, t->desired_col); tui_prompt_layout_free(&pl); return; }
+        if ((up && pl.crow > 0) || (!up && pl.crow + 1 < pl.n_rows)) {
+            if (t->desired_col < 0) t->desired_col = pl.ccol;
+            t->cursor = tui_prompt_byte_at_row_col(pin, &pl, up ? pl.crow - 1 : pl.crow + 1, t->desired_col);
+            tui_prompt_layout_free(&pl); return;
+        }
         tui_prompt_layout_free(&pl);
-        if (t->n_history) {
+        if (up && t->n_history) {
             if (t->hist_idx < 0) { buf_clear(&t->hist_draft); buf_puts(&t->hist_draft, pin); t->hist_idx = (ssize_t)t->n_history - 1; }
             else if (t->hist_idx > 0) t->hist_idx--;
             buf_clear(&t->prompt); buf_puts(&t->prompt, t->history[t->hist_idx]); t->cursor = t->prompt.len; t->desired_col = -1; tui_rebuild_dropdown(t);
-        } else t->cursor = 0;
-    } else if (k->code == K_DOWN) {
-        if (t->n_drop) { if (t->drop_idx + 1 < t->n_drop) t->drop_idx++; return; }
-        const char *pin = t->prompt.data ? t->prompt.data : "";
-        PromptLayout pl; tui_build_prompt_layout(pin, t->prompt.len, t->cursor, tui_prompt_width(t), &pl);
-        if (pl.crow + 1 < pl.n_rows) { if (t->desired_col < 0) t->desired_col = pl.ccol; t->cursor = tui_prompt_byte_at_row_col(pin, &pl, pl.crow + 1, t->desired_col); tui_prompt_layout_free(&pl); return; }
-        tui_prompt_layout_free(&pl);
-        if (t->hist_idx >= 0) {
+        } else if (!up && t->hist_idx >= 0) {
             if ((size_t)t->hist_idx + 1 < t->n_history) { t->hist_idx++; buf_clear(&t->prompt); buf_puts(&t->prompt, t->history[t->hist_idx]); }
             else { t->hist_idx = -1; buf_clear(&t->prompt); buf_puts(&t->prompt, t->hist_draft.data ? t->hist_draft.data : ""); }
             t->cursor = t->prompt.len; t->desired_col = -1; tui_rebuild_dropdown(t);
-        } else t->cursor = t->prompt.len;
+        } else t->cursor = up ? 0 : t->prompt.len;
     }
+}
+
+bool tui_parse_next_key(const unsigned char *buf, size_t *pos, size_t len, KeyEv *ev) {
+    static const struct { const char *seq; int code; } CSIS[] = {
+        {"\x1b[A",K_UP},{"\x1b[B",K_DOWN},{"\x1b[C",K_RIGHT},{"\x1b[D",K_LEFT},{"\x1b[H",K_HOME},{"\x1b[1~",K_HOME},{"\x1b[7~",K_HOME},
+        {"\x1b[F",K_END},{"\x1b[4~",K_END},{"\x1b[8~",K_END},{"\x1b[5~",K_PGUP},{"\x1b[6~",K_PGDN},{"\x1b[3~",K_DEL},{"\x1b[Z",K_STAB},
+        {"\x1b[11~",K_F1},{"\x1b[12~",K_F2},{"\x1b[13~",K_F3},{"\x1b[13;2u",K_NEWLINE},{"\x1b[27;2;13~",K_NEWLINE},
+        {"\x1b[46;5u",K_CTRL_DOT},{"\x1b[27;5;46~",K_CTRL_DOT},{"\x1b[118;5u",K_CTRL_V},{"\x1b[27;5;118~",K_CTRL_V},
+        {"\x1b[27;9;118~",K_SUPER_V},{"\x1b[118;9u",K_SUPER_V},{"\x1b[27;13;118~",K_SUPER_V},
+        {"\x1b[1;3D",K_WORD_LEFT},{"\x1b[1;5D",K_WORD_LEFT},{"\x1b[1;9D",K_WORD_LEFT},{"\x1b[5D",K_WORD_LEFT},{"\x1b[3D",K_WORD_LEFT},
+        {"\x1b[1;3C",K_WORD_RIGHT},{"\x1b[1;5C",K_WORD_RIGHT},{"\x1b[1;9C",K_WORD_RIGHT},{"\x1b[5C",K_WORD_RIGHT},{"\x1b[3C",K_WORD_RIGHT},
+        {"\x1b[3;3~",K_WORD_DEL},{"\x1b[3;5~",K_WORD_DEL},{"\x1b[1;5H",K_DOC_START},{"\x1b[1;3A",K_DOC_START},{"\x1b[1;9A",K_DOC_START},
+        {"\x1b[1;5F",K_DOC_END},{"\x1b[1;3B",K_DOC_END},{"\x1b[1;9B",K_DOC_END},{"\x1b[1;2D",K_LEFT},{"\x1b[1;2C",K_RIGHT},
+    };
+    static const int CM[32] = {
+        [1]=K_CTRL_A,[2]=K_CTRL_B,[3]=K_CTRL_C,[4]=K_CTRL_D,[5]=K_CTRL_E,[6]=K_CTRL_F,[7]=K_CTRL_G,[8]=K_BS,[9]=K_TAB,[10]=K_NEWLINE,
+        [11]=K_CTRL_K,[13]=K_ENTER,[14]=K_CTRL_N,[15]=K_CTRL_O,[16]=K_CTRL_P,[17]=K_CTRL_Q,[18]=K_CTRL_R,[19]=K_CTRL_S,[20]=K_CTRL_T,
+        [21]=K_CTRL_U,[22]=K_CTRL_V,[23]=K_CTRL_W,[24]=K_CTRL_X,[28]=K_CTRL_BSLASH
+    };
+    while (*pos < len) {
+        memset(ev, 0, sizeof(*ev));
+        unsigned char c = buf[*pos];
+        if (c == 0x1b) {
+            if (*pos + 1 < len && buf[*pos + 1] == '[') {
+                if (*pos + 6 <= len && !memcmp(buf + *pos, "\x1b[200~", 6)) { *pos += 6; ev->code = K_PASTE_START; return true; }
+                if (*pos + 6 <= len && !memcmp(buf + *pos, "\x1b[201~", 6)) { *pos += 6; continue; }
+                if (*pos + 3 < len && buf[*pos + 2] == '<') {
+                    size_t j = *pos + 3; while (j < len && buf[j] != 'M' && buf[j] != 'm') j++;
+                    if (j >= len) return false;
+                    int mb = 0, mx = 1, my = 1; sscanf((const char *)buf + *pos + 3, "%d;%d;%d", &mb, &mx, &my);
+                    *pos = j + 1; ev->mx = mx; ev->my = my;
+                    if (mb == 64) ev->code = K_MW_UP; else if (mb == 65) ev->code = K_MW_DN;
+                    else if (!(mb & 32) && (mb & 3) == 0 && buf[j] == 'M') ev->code = K_M_CLICK; else continue;
+                    return true;
+                }
+                size_t j = *pos + 2; while (j < len && !(buf[j] >= '@' && buf[j] <= '~')) j++;
+                if (j >= len) return false;
+                size_t sl = j - *pos + 1; const char *sq = (const char *)buf + *pos; *pos = j + 1;
+                int matched = 0;
+                for (size_t i = 0; i < sizeof(CSIS)/sizeof(CSIS[0]); i++) if (strlen(CSIS[i].seq) == sl && !memcmp(sq, CSIS[i].seq, sl)) { matched = CSIS[i].code; break; }
+                if (!matched) continue;
+                ev->code = matched; return true;
+            }
+            if (*pos + 1 < len && buf[*pos + 1] == 'O') {
+                if (*pos + 2 >= len) return false;
+                char f = (char)buf[*pos + 2]; *pos += 3;
+                int oc = f=='A'?K_UP:f=='B'?K_DOWN:f=='C'?K_RIGHT:f=='D'?K_LEFT:f=='H'?K_HOME:f=='F'?K_END:f=='P'?K_F1:f=='Q'?K_F2:f=='R'?K_F3:0;
+                if (!oc) continue;
+                ev->code = oc; return true;
+            }
+            if (*pos + 1 < len) {
+                unsigned char nx = buf[*pos + 1];
+                int ec = (nx=='\r'||nx=='\n')?K_NEWLINE:(nx==0x7f||nx==0x08)?K_WORD_BS:(nx=='b'||nx=='B')?K_WORD_LEFT:
+                         (nx=='f'||nx=='F')?K_WORD_RIGHT:(nx=='d'||nx=='D')?K_WORD_DEL:(nx=='<')?K_DOC_START:(nx=='>')?K_DOC_END:0;
+                if (ec) { *pos += 2; ev->code = ec; return true; }
+            }
+            *pos += 1; ev->code = K_ESC; return true;
+        }
+        *pos += 1;
+        if (c == 0x7f) { ev->code = K_BS; return true; }
+        if (c < 0x20) { if (CM[c]) { ev->code = CM[c]; return true; } continue; }
+        size_t st = *pos - 1, en = tui_utf8_next((const char *)buf, len, st);
+        ev->ch_len = (en - st > 7) ? 7 : (en - st); memcpy(ev->ch, buf + st, ev->ch_len);
+        *pos = en; ev->code = K_CHAR; return true;
+    }
+    return false;
 }

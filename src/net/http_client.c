@@ -1,4 +1,4 @@
-#include "net_int.h"
+#include "bs_agent.h"
 
 /* ---------- URL Parsing & Redirect Resolution ---------- */
 
@@ -78,10 +78,7 @@ static int resolve_redirect_url(const ParsedUrl *cur, const char *loc, Buf *out)
 /* ---------- HTTP/1.1 Framing & Streaming ---------- */
 
 typedef struct { int status; bool has_content_length, is_chunked, conn_close; uint64_t content_length; char *content_type, *location; } ParsedHead;
-static void parsed_head_free(ParsedHead *h) {
-    if (!h) return;
-    free(h->content_type); free(h->location); memset(h, 0, sizeof(*h));
-}
+static void parsed_head_free(ParsedHead *h) { if (h) { free(h->content_type); free(h->location); memset(h, 0, sizeof(*h)); } }
 
 static void rx_consume(Buf *rx, size_t n) {
     if (n >= rx->len) { rx->len = 0; if (rx->data) rx->data[0] = '\0'; return; }
@@ -141,7 +138,7 @@ static int parse_http_head_block(const char *block, size_t len, ParsedHead *out)
 
 static ssize_t rx_read_until(NetHttpConn *c, Buf *rx, size_t max_len, int timeout_ms,
                              volatile sig_atomic_t *cancel, bool blank_line, size_t *sep_len) {
-    char tmp[8192];
+    char tmp[65536];
     for (;;) {
         if (blank_line) {
             for (size_t i = 0; i + 1 < rx->len; i++) {
@@ -173,7 +170,7 @@ static int http_read_headers(NetHttpConn *c, Buf *rx, int timeout_ms, volatile s
 
 static int stream_body_bytes(NetHttpConn *c, Buf *rx, uint64_t rem, bool until_eof, int timeout_ms,
                              volatile sig_atomic_t *cancel, http_chunk_cb cb, void *ctx) {
-    char tmp[16384];
+    char tmp[65536];
     while (until_eof || rem > 0) {
         if (rx->len > 0) {
             size_t take = (!until_eof && rem < (uint64_t)rx->len) ? (size_t)rem : rx->len;
@@ -372,7 +369,7 @@ int http_request(const char *method, const char *url, const HttpHeader *headers,
     return rc;
 }
 
-typedef struct { Buf line, event_name, data_buf; bool has_data; http_sse_cb cb; void *ctx; } SseParser;
+typedef struct { Buf line, event_name, data_buf; size_t rx_off; bool has_data; http_sse_cb cb; void *ctx; } SseParser;
 
 static int sse_dispatch_block(SseParser *p) {
     if (!p->has_data && p->event_name.len == 0) return 0;
@@ -398,18 +395,19 @@ static int sse_process_line(SseParser *p, const char *line, size_t len) {
     return (!prev && vl == 6 && memcmp(val, "[DONE]", 6) == 0) ? sse_dispatch_block(p) : 0;
 }
 
+static void sse_compact_rx(SseParser *p) {
+    if (p->rx_off >= p->line.len) { buf_clear(&p->line); p->rx_off = 0; }
+    else if (p->rx_off >= 4096) { rx_consume(&p->line, p->rx_off); p->rx_off = 0; }
+}
 static int sse_chunk_cb(const char *data, size_t len, void *ctx) {
-    SseParser *p = (SseParser *)ctx; buf_push(&p->line, data, len);
-    size_t start = 0;
-    for (size_t i = 0; i < p->line.len; i++) {
+    SseParser *p = (SseParser *)ctx; buf_push(&p->line, data, len); size_t start = p->rx_off;
+    for (size_t i = start; i < p->line.len; i++) {
         if (p->line.data[i] == '\n') {
-            int rc = sse_process_line(p, p->line.data + start, i - start);
-            start = i + 1;
-            if (rc != 0) { rx_consume(&p->line, start); return rc; }
+            int rc = sse_process_line(p, p->line.data + start, i - start); start = i + 1;
+            if (rc != 0) { p->rx_off = start; sse_compact_rx(p); return rc; }
         }
     }
-    if (start > 0) rx_consume(&p->line, start);
-    return 0;
+    p->rx_off = start; sse_compact_rx(p); return 0;
 }
 
 int http_stream_sse(const char *method, const char *url, const HttpHeader *headers, size_t n_headers,
@@ -433,7 +431,8 @@ int http_stream_sse(const char *method, const char *url, const HttpHeader *heade
             buf_init(&parser.line); buf_init(&parser.event_name); buf_init(&parser.data_buf);
             int src = http_read_chunked_or_len(&x.conn, &x.head, x.method, &x.rx, timeout_ms, cancel, sse_chunk_cb, &parser);
             if (src == 0) {
-                if (parser.line.len > 0) (void)sse_process_line(&parser, parser.line.data, parser.line.len);
+                if (parser.line.len > parser.rx_off)
+                    (void)sse_process_line(&parser, parser.line.data + parser.rx_off, parser.line.len - parser.rx_off);
                 (void)sse_dispatch_block(&parser); rel = true; final_rc = 0;
             } else if (src == 1) final_rc = 0;
             buf_free(&parser.line); buf_free(&parser.event_name); buf_free(&parser.data_buf);

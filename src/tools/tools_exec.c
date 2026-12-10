@@ -1,4 +1,4 @@
-#include "tools_int.h"
+#include "bs_agent.h"
 
 #define WEB_FETCH_MAX (64U * 1024U)
 
@@ -19,6 +19,7 @@ static const SchemaDef CORE_SCHEMAS[] = {
     {"user_tiles", "Inspect or control the user's real desktop tiling workspaces and windows (always requires approval).", "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"focus_workspace\",\"move_window\",\"set_layout\"]},\"workspace\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5},\"window\":{\"type\":\"string\"},\"layout\":{\"type\":\"string\"}},\"required\":[\"action\"]}"},
     {"bg_job", "Inspect, wait on, read output from, or kill background shell jobs.", "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"status\",\"output\",\"wait\",\"kill\"]},\"id\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"tail_bytes\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"}},\"required\":[\"action\"]}"},
     {"timer", "Sleep for a bounded duration or until a background job finishes.", "{\"type\":\"object\",\"properties\":{\"seconds\":{\"type\":\"number\"},\"until_job_id\":{\"type\":\"string\"},\"note\":{\"type\":\"string\"}}}"},
+    {"chat_search", "Search messages in current session (including pre-compaction history) or previous chat sessions.", "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\",\"enum\":[\"current\",\"previous\",\"all\"]},\"session_id\":{\"type\":\"string\"},\"role\":{\"type\":\"string\",\"enum\":[\"any\",\"user\",\"assistant\",\"tool\",\"thinking\"]},\"around_index\":{\"type\":\"integer\"},\"context\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"all_projects\":{\"type\":\"boolean\"}}}"}
 };
 
 void tools_jstr_n(Buf *b, const char *s, size_t n) {
@@ -155,56 +156,35 @@ static int tool_bash(ToolContext *ctx, const Json *args, Buf *out, bool *out_dec
     if (ctx->mode == MODE_PLAN) { buf_puts(out, "rejected: plan mode forbids bash"); return -1; }
     bool bg_req = json_bool(args, "background", false);
     int64_t tmo = json_i64(args, "timeout_ms", 120000);
-    if (tmo < 100) tmo = 100;
-    if (tmo > 3600000) tmo = 3600000;
+    if (tmo < 100) tmo = 100; else if (tmo > 3600000) tmo = 3600000;
     char run_cwd[PATH_MAX];
     if (tools_resolve_and_check(ctx, (wdir && wdir[0]) ? wdir : NULL, run_cwd, sizeof(run_cwd), out) != 0) return -1;
-    ShellAnalysis sa;
-    shell_analyze(cmd, &sa);
+    ShellAnalysis sa; shell_analyze(cmd, &sa);
     bool net_blk = sa.needs_network && !ctx->allow_net;
-    if (net_blk && ctx->sandbox == SANDBOX_READ_ONLY) {
-        buf_puts(out, "strict sandbox blocks network commands");
-        return -1;
-    }
+    if (net_blk && ctx->sandbox == SANDBOX_READ_ONLY) { buf_puts(out, "strict sandbox blocks network commands"); return -1; }
     if (tools_authorize(ctx, "bash", cmd, cmd, sa.reason, net_blk, false,
-                        sa.needs_approval || net_blk, sa.is_destructive || net_blk,
-                        out, out_declined) != 0) {
-        return -1;
-    }
+                        sa.needs_approval || net_blk, sa.is_destructive || net_blk, out, out_declined) != 0) return -1;
     bool eff_net = ctx->allow_net && ctx->sandbox != SANDBOX_READ_ONLY;
     if (bg_req) {
         if (!ctx->bg_jobs) ctx->bg_jobs = bg_jobs_new();
         if (!ctx->bg_jobs) { buf_puts(out, "failed to initialize background job table"); return -1; }
-        char bg_id[32] = "";
-        Buf err_out; buf_init(&err_out);
-        if (bg_spawn_cmd(ctx->bg_jobs, cmd, run_cwd, ctx->sandbox, eff_net, &ctx->hidden,
-                         bg_id, sizeof(bg_id), &err_out) != 0) {
-            if (err_out.len) buf_push(out, err_out.data, err_out.len);
-            else buf_puts(out, "failed to spawn background command");
-            buf_free(&err_out);
-            return -1;
+        char bg_id[32] = ""; Buf err_out; buf_init(&err_out);
+        if (bg_spawn_cmd(ctx->bg_jobs, cmd, run_cwd, ctx->sandbox, eff_net, &ctx->hidden, bg_id, sizeof(bg_id), &err_out) != 0) {
+            if (err_out.len) buf_push(out, err_out.data, err_out.len); else buf_puts(out, "failed to spawn background command");
+            buf_free(&err_out); return -1;
         }
-        buf_free(&err_out);
-        buf_printf(out, "{\"background\":true,\"id\":\"%s\"}", bg_id);
+        buf_free(&err_out); buf_printf(out, "{\"background\":true,\"id\":\"%s\"}", bg_id);
         return 0;
     }
     if (!ctx->bg_jobs && ctx->bg_flag) ctx->bg_jobs = bg_jobs_new();
-    Buf cmd_out; buf_init(&cmd_out);
-    int ec = 0;
-    bool backgrounded = false;
-    char bg_id[32] = "";
+    Buf cmd_out; buf_init(&cmd_out); int ec = 0; bool backgrounded = false; char bg_id[32] = "";
     int rc = run_sandboxed_cmd_bg(cmd, run_cwd, ctx->sandbox, eff_net, &ctx->hidden, (int)tmo,
-                                  ctx->cancel_flag, ctx->bg_flag, ctx->bg_jobs,
-                                  &backgrounded, bg_id, sizeof(bg_id), &cmd_out, &ec);
+                                  ctx->cancel_flag, ctx->bg_flag, ctx->bg_jobs, &backgrounded, bg_id, sizeof(bg_id), &cmd_out, &ec);
     if (rc != 0) { buf_push(out, cmd_out.data, cmd_out.len); buf_free(&cmd_out); return -1; }
     if (backgrounded) {
-        if (cmd_out.len) {
-            buf_push(out, cmd_out.data, cmd_out.len);
-            if (cmd_out.data[cmd_out.len - 1] != '\n') buf_push_c(out, '\n');
-        }
+        if (cmd_out.len) { buf_push(out, cmd_out.data, cmd_out.len); if (cmd_out.data[cmd_out.len - 1] != '\n') buf_push_c(out, '\n'); }
         buf_printf(out, "[moved to background as %s; inspect via bg_job or timer]", bg_id);
-        buf_free(&cmd_out);
-        return 0;
+        buf_free(&cmd_out); return 0;
     }
     if (ec != 0) buf_printf(out, "[exit %d]\n", ec);
     if (cmd_out.len) buf_push(out, cmd_out.data, cmd_out.len);
@@ -271,18 +251,15 @@ static void scan_skills_dir(const char *dir, SkillInfo **arr, size_t *n, size_t 
 }
 
 static int cmp_skill_info(const void *a, const void *b) {
-    const SkillInfo *sa = (const SkillInfo *)a;
-    const SkillInfo *sb = (const SkillInfo *)b;
+    const SkillInfo *sa = (const SkillInfo *)a, *sb = (const SkillInfo *)b;
     return strcmp(sa->name ? sa->name : "", sb->name ? sb->name : "");
 }
 
 int discover_skills(const char *cwd, bool include_agents_skills, SkillInfo **out, size_t *out_n) {
     if (!out || !out_n) return -1;
-    *out = NULL; *out_n = 0;
-    size_t cap = 0;
+    *out = NULL; *out_n = 0; size_t cap = 0;
     BsPaths bp; bs_paths_get(&bp);
-    char d[PATH_MAX];
-    const char *c = (cwd && cwd[0]) ? cwd : ".";
+    char d[PATH_MAX]; const char *c = (cwd && cwd[0]) ? cwd : ".";
     if (tools_path_join2(d, sizeof(d), c, ".bs/skills")) scan_skills_dir(d, out, out_n, &cap);
     if (include_agents_skills && tools_path_join2(d, sizeof(d), c, ".agents/skills")) scan_skills_dir(d, out, out_n, &cap);
     if (tools_path_join2(d, sizeof(d), bp.bs_home, "skills")) scan_skills_dir(d, out, out_n, &cap);
@@ -292,11 +269,8 @@ int discover_skills(const char *cwd, bool include_agents_skills, SkillInfo **out
     if (!has_local) {
         *out = (SkillInfo *)realloc(*out, (*out_n + 1) * sizeof(SkillInfo));
         if (!*out) abort();
-        (*out)[(*out_n)++] = (SkillInfo){
-            bs_strdup("bs-local"),
-            bs_strdup("Configure local LLM servers with BS (providers, max_agents, prefix/KV cache, compaction)."),
-            NULL
-        };
+        (*out)[(*out_n)++] = (SkillInfo){ bs_strdup("bs-local"),
+            bs_strdup("Configure local LLM servers with BS (providers, max_agents, prefix/KV cache, compaction)."), NULL };
     }
     if (*out_n > 1) qsort(*out, *out_n, sizeof(SkillInfo), cmp_skill_info);
     return 0;
@@ -437,6 +411,21 @@ static int tool_timer(ToolContext *ctx, const char *args_json, Buf *out) {
     return timer_tool_exec(ctx->bg_jobs, args_json, ctx->cancel_flag, out);
 }
 
+static int tools_chat_search(ToolContext *ctx, const Json *args, Buf *out) {
+    const char *query = json_str(args, "query", NULL);
+    if (tools_check_deny(ctx, "chat_search", query ? query : "", out) != 0) return -1;
+    int64_t around = json_i64(args, "around_index", -1);
+    int64_t context_n = json_i64(args, "context", 0);
+    int64_t limit_n = json_i64(args, "limit", 0);
+    return session_search_messages(ctx->cwd, ctx->session_file, ctx->session_id,
+                                   ctx->history, ctx->n_history, query,
+                                   json_str(args, "scope", NULL), json_str(args, "session_id", NULL),
+                                   json_str(args, "role", NULL), around,
+                                   context_n > 0 ? (size_t)context_n : 0,
+                                   limit_n > 0 ? (size_t)limit_n : 0,
+                                   json_bool(args, "all_projects", false), out);
+}
+
 int run_builtin_tool(ToolContext *ctx, const char *name, const char *args_json, Buf *out, bool *out_declined) {
     if (out_declined) *out_declined = false;
     if (!ctx || !name || !out) return -1;
@@ -482,6 +471,7 @@ int run_builtin_tool(ToolContext *ctx, const char *name, const char *args_json, 
     else if (!strcmp(norm, "user_tiles")) rc = tool_user_tiles(ctx, args, js, out, out_declined);
     else if (!strcmp(norm, "bg_job")) rc = tool_bg_job(ctx, args, js, out);
     else if (!strcmp(norm, "timer")) rc = tool_timer(ctx, js, out);
+    else if (!strcmp(norm, "chat_search")) rc = tools_chat_search(ctx, args, out);
     else buf_printf(out, "unknown tool %s", norm);
 
     arena_free(&a);

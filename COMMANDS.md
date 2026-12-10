@@ -155,7 +155,7 @@ Headless JSON errors carry structured `code` values (`PAYMENT_REQUIRED`,
 - `/image <path|paste|clear>` (alias `/img`) — attach or clear images
 - `/skills` — list bundled, user, and project skills
 - `/transcript` (alias `/log`) — open full conversation viewer
-- `/find <text>` — search the transcript
+- `/find <text>` — search the transcript (also available to the model/subagents/`run_code` via the built-in `chat_search` tool across active, unsaved, and prior sessions)
 - `/bg` (aliases `/jobs`, `/bg-jobs`) — inspect running or finished background commands and timers
 - `/thinking` — toggle thinking block expansion (`Ctrl+E`)
 - `/queue [send|edit <N>|cancel <N>|clear]` — inspect, edit, cancel, clear, or manually resume queued prompts
@@ -199,7 +199,7 @@ or `--project` to write project-scoped overrides to `.bs/config.json`.
 | `max_agents` | Cap total live agents including main (`0` = off, `1` = no delegation, `--project`) |
 | `max_steps` | Max tool calls per turn (default `200`, auto-extends on active recovery) |
 | `max_repeat_tool_calls` | Loop guard on identical tool calls (default `5`, `0` = off) |
-| `compact_threshold` | Context fill percent triggering compaction (default `85`) |
+| `compact_threshold` | Token count (`250000` default) or context percent (`<= 100`) triggering compaction |
 | `kv_cache_ttl` | Hours before expiring saved KV-cache slot files in `~/.bs/kv-cache` (default `12`, `0` = keep) |
 | `agents_skills` | Load `~/.agents/skills` and `.agents/skills` (default `false`) |
 | `rules` | Extra system-prompt instructions |

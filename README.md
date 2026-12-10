@@ -177,19 +177,19 @@ curl -fsSL https://github.com/Balllvin/BS/releases/latest/download/install.sh | 
 Requirements: C11 compiler (`gcc` or `clang`), `make`, `python3` (for E2E), `node` (for brand/release scripts).
 
 ```sh
-make check-structure   # verify <= 500 lines per C/H file and zero Swift
-make                   # build stripped release binary -> build/bscode
-make test              # run C unit test suites (test_bscode, test_bgjobs, test_screen, test_markdown)
+make check-structure   # verify <= 500 lines per C/H file, <= 46 src files, 0 Swift
+make                   # build stripped LTO -O3 release binary -> build/bscode
+make test              # run consolidated C unit test suite (test_bscode)
 make asan              # run C unit tests under ASan/UBSan/LSan
 python3 tests/e2e.py   # run end-to-end CLI/agent/peerd/TUI tests
 node scripts/brand-check.mjs
 ```
 
-Repository layout:
-- `src/` — modular C11 source (`core/`, `net/`, `agent/`, `tools/`, `tui/`, `cli/`), each file `<= 500` lines
-- `skills/bs-local/` — bundled local-model bring-up skill
-- `tests/` — C unit test suites (`test_bscode.c`, `test_bgjobs.c`, `test_screen.c`, `test_markdown.c`) and Python E2E/benchmark suite (`e2e.py`)
-- `scripts/` — structure check (`check_structure.py`), brand check, and release packager
+Repository layout & invariants:
+- `src/` — modular C11 source (`core/`, `net/`, `agent/`, `tools/`, `tui/`, `cli/`), strictly `-std=c11 -Wall -Wextra -Wshadow`, `<= 500` lines per file, `<= 46` source/header files, zero Swift/Node/Rust runtime deps, one owner per shared job (`Buf`, `Arena`, `Json`, HTTP/process helpers).
+- `skills/bs-local/` — bundled local-model bring-up skill.
+- `tests/` — consolidated C unit suite (`test_bscode.c`) and Python E2E suite (`e2e.py`).
+- `scripts/` — brand check and release packager (`make check-structure` validates the repo structure).
 
 ## Credits & License
 

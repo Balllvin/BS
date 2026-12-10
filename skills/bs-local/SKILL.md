@@ -5,28 +5,26 @@ description: 'Use when bringing up or tuning a local model in bscode (Splash on 
 
 # BS local
 
-Bring up a local model in `bscode` v2.2.0 with a registered provider, a bounded agent count, active prefix caching, SSD state persistence, and compaction tuned to the context window. Every step names the C11 module that implements it so you can verify the wiring directly.
+Bring up a local model in `bscode` v2.2.1 with a registered provider, a bounded agent count, active prefix caching, SSD state persistence, and compaction tuned to the context window. Every step names the C11 module that implements it so you can verify the wiring directly.
 
 ## Where things live
 
-`bscode` v2.2.0 is pure C11 under `src/` with no Node, TypeScript, or external harness layer.
+`bscode` v2.2.1 is pure C11 under `src/` with no Node, TypeScript, or external harness layer (`42` source files, `2` shared headers `src/bs.h` + `src/bs_agent.h`).
 
 | Concern | C11 source |
 | --- | --- |
 | Settings keys, aliases, env overrides (`BS_MAX_AGENTS`, `BS_KV_CACHE_TTL`, `BS_COMPACT_THRESHOLD`), `~/.bs/config.json` and `<repo>/.bs/config.json` I/O | `src/core/config_core.c` (`CFG_FIELDS`, `ENV_MAP`, `config_load`, `setting_apply`) |
 | Provider presets (`ollama` 11434, `lmstudio` 1234, cloud presets), `balllvin/` loopback labels, SSD KV cache expiry | `src/core/config_models.c` (`PRESETS`, `display_model_id`, `sweep_kv_cache`) |
-| CLI `providers` (`add`, `list`, `use`, `detect`, `remove`) and `config` subcommands | `src/cli/cli_cmds.c` (`cmd_providers`, `cmd_config`) |
-| OpenAI-compatible request builder (`stream_options.include_usage`, uncapped output on loopback/private endpoints) | `src/net/llm_req.c` (`build_openai_request`, `is_loopback_url`, `is_private_peer_url`) |
-| SSE parser, live TTFT/tok/s/`cached_tokens` stats, streaming repetition-loop breaker | `src/net/llm_sse.c` (`has_repetition_loop`) |
-| GitHub release self-update | `src/net/update.c` (`update_cli`) |
-| Session startup, boot `sweep_kv_cache(kv_cache_ttl)` call, tool schema assembly | `src/agent/agent_session.c` (`bs_agent_start_inner`, `bs_agent_build_tools_array`) |
-| Turn loop, system prompt, and context budget extension | `src/agent/agent_turn.c` (`build_system_prompt`, `agent_run_turn`) |
+| CLI subcommands (`providers`, `config`, `sessions`, `doctor`, `peers`) | `src/cli/cli.c` (`cmd_providers`, `cmd_config`, `sessions_cli`) |
+| OpenAI-compatible request builder (`stream_options.include_usage`), SSE parser (TTFT/tok/s/`cached_tokens`), streaming loop breaker | `src/net/llm.c` (`build_openai_request`, `has_repetition_loop`) |
+| GitHub release self-update & `bscode inspect` | `src/net/update.c` (`update_cli`, `inspect_cli`) |
+| Session startup, boot `sweep_kv_cache(kv_cache_ttl)` call, `chat_search` (`chat_search_tool`) & tool schema assembly | `src/agent/agent_session.c`, `src/agent/sessions_query.c` |
+| Turn loop, system prompt, parallel read-only tool batches, and context budget extension | `src/agent/agent_turn.c` (`build_system_prompt`, `agent_run_turn`) |
 | Parallel `subagent` pthread execution and live event relay | `src/agent/agent_subagent.c` (`bs_agent_run_subagent_batch`, `bs_agent_run_subagent_one`) |
-| Context compaction (`compact_threshold`, default 85) and per-turn image eviction | `src/agent/agent_compact.c` (`agent_compact`, `bs_agent_evict_turn_blobs`) |
-| History sanitization, transient error retry, reactive compaction on context overflow | `src/agent/agent_recover.c` (`bs_agent_sanitize_history`, `bs_agent_recover_llm_error`) |
+| Context compaction (`compact_threshold`, default `250000` tokens; hybrid C-forensic + `effort="low"`) and recovery | `src/agent/agent_compact.c` (`agent_compact`, `bs_agent_recover_llm_error`) |
 | Built-in tools, alphabetical skill discovery, foreground/background `bash` | `src/tools/tools_exec.c` (`builtin_tool_schemas`, `discover_skills`, `tool_bash`) |
-| Background process table, `bg_job`, `timer` | `src/tools/bgjobs_core.c`, `src/tools/bgjobs_tools.c` |
-| Isolated background virtual display (`screen`), separate from `user_tiles.c` | `src/tools/screen.c` (`screen_macos.c`, `screen_linux.c`) |
+| Background process table, `bg_job`, `timer` | `src/tools/bgjobs.c` |
+| Isolated background virtual display (`screen`) and approval-gated 5-tile separation | `src/tools/screen.c` (`screen_macos.c`, `screen_linux.c`) |
 | TUI slash commands (`/max-agents`, `/subagents`, `/subagent-view`, `/compact`, `/settings`, `/bg`, `/always-approve`) | `src/tui/tui_commands.c`, `src/tui/tui_input.c`, `src/tui/tui_render.c`, `src/tui/tui_transcript.c` |
 | Stacked subagent cards and full-screen subagent viewer (`MODAL_SUBAGENT`, `Ctrl+G`, `[ <- Back ]`) | `src/tui/tui_subagent.c` (`tui_subagent_handle_event`, `tui_render_subagent_modal`) |
 
@@ -116,15 +114,15 @@ Send one short throwaway turn (`"reply with ok"`) after starting the server so t
 
 `kv_cache_ttl` defaults to `24` hours (`0` disables expiry; configure via `bscode config set kv_cache_ttl <hours>` or `BS_KV_CACHE_TTL`). On session boot, `sweep_kv_cache` (`src/core/config_models.c`, called from `src/agent/agent_session.c`) deletes files in `~/.bs/kv-cache` and `~/.bs/kv-cache-splash` whose mtime is older than the TTL.
 
-## Runtime behavior in v2.2.0
+## Runtime behavior in v2.2.1
 
 ### Telemetry, output caps, and auto-continuation
 
-`build_openai_request` (`src/net/llm_req.c`) always sends `"stream":true,"stream_options":{"include_usage":true}` on OpenAI-compatible calls and omits `max_tokens` caps on loopback and private LAN endpoints (`is_loopback_url`, `is_private_peer_url`). `src/net/llm_sse.c` parses server TTFT, decode tok/s, and `cached_tokens` from SSE frames and breaks streaming repetition loops (`has_repetition_loop`). On length cutoffs, `agent_run_turn` (`src/agent/agent_turn.c`) automatically continues up to `auto_continue` (default `5`).
+`src/net/llm.c` always sends `"stream":true,"stream_options":{"include_usage":true}` on OpenAI-compatible calls and omits `max_tokens` caps on loopback and private LAN endpoints (`is_loopback_url`, `is_private_peer_url`). It also parses server TTFT, decode tok/s, and `cached_tokens` from SSE frames and breaks streaming repetition loops (`has_repetition_loop`). On length cutoffs, `agent_run_turn` (`src/agent/agent_turn.c`) automatically continues up to `auto_continue` (default `5`).
 
-### Byte-stable prefix discipline
+### Byte-stable prefix & `chat_search`
 
-Keep `messages[0]`, the tool schema array, and skill ordering stable while a session is hot. Mode switching should keep the leading system message invariant, and skills should stay in deterministic order; changing active tools, toggling `--agents-skills` mid-run, or switching models forces a cold prefix. Keep `subagent_model inherit` locally so `subagent` calls reuse the warmed server instead of loading a second model.
+Keep `messages[0]`, the tool schema array, and skill ordering stable while a session is hot. Mode switching should keep the leading system message invariant, and skills should stay in deterministic order; changing active tools, toggling `--agents-skills` mid-run, or switching models forces a cold prefix. Keep `subagent_model inherit` locally so `subagent` calls reuse the warmed server instead of loading a second model. Use the built-in `chat_search` tool (`src/agent/sessions_query.c`) to query prior turns or previous sessions by keyword instead of stuffing redundant logs into the context window.
 
 ### Parallel subagents, viewer, and approvals
 
@@ -132,11 +130,11 @@ Keep `messages[0]`, the tool schema array, and skill ordering stable while a ses
 
 ### Background jobs and virtual display isolation
 
-Press `Ctrl+B` during a foreground shell command (`src/tui/tui_input.c`) to adopt it into `bgjobs_core.c` and inspect or wait on it with `/bg`, `bg_job`, or `timer`. Use `screen` (`src/tools/screen.c`) for GUI, browser, or TUI automation so headless virtual displays stay isolated from user workspaces (`user_tiles.c`).
+Press `Ctrl+B` during a foreground shell command (`src/tui/tui_input.c`) to adopt it into `src/tools/bgjobs.c` and inspect or wait on it with `/bg`, `bg_job`, or `timer`. Use `screen` (`src/tools/screen.c`) for GUI, browser, or TUI automation so headless virtual displays stay isolated from user workspaces (`user_tiles`).
 
 ### Compaction
 
-Leave `compact_threshold` at `85` (or `80-85`) for Splash 262k contexts (`src/agent/agent_compact.c`). Keep tool output concise with targeted searches rather than whole-file dumps so compaction fires less often and the warm SSD prefix stays valid.
+Leave `compact_threshold` at its default `250000` tokens for Splash 262k contexts (`src/agent/agent_compact.c`); values `<= 100` remain interpreted as context-window percentages for smaller models. Hybrid compaction builds an instant C-forensic digest plus an `effort="low"` summary while keeping at least 6 trailing messages and intact `assistant.tool_calls`/`tool` pairs. Keep tool output concise with targeted searches rather than whole-file dumps so compaction fires less often and the warm SSD prefix stays valid.
 
 ## Verify a live run
 

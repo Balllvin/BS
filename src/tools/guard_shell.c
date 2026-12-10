@@ -1,4 +1,4 @@
-#include "guard_int.h"
+#include "bs_agent.h"
 
 static void flag_set(AnalysisState *st, int prio, int mask, const char *fmt, ...) {
     if (mask & 1) st->out->is_destructive = true;

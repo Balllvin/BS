@@ -1,4 +1,4 @@
-#include "screen_int.h"
+#include "bs_agent.h"
 
 #ifdef __linux__
 
@@ -16,15 +16,15 @@ static void linux_record_child(ScreenMgr *mgr, ScreenSession *s, pid_t pid) {
 
 static int linux_run_sway_env(const char *key, const char *val, bool clr_disp,
                               char *const argv[], Buf *out_buf, int *out_exit) {
-    const ScreenEnvOverride ov[3] = {
+    const BsEnvOverride ov[3] = {
         { key, val },
         { "HYPRLAND_INSTANCE_SIGNATURE", NULL },
         { "DISPLAY", NULL },
     };
-    char **envp = screen_build_env(ov, clr_disp ? 3 : 2);
+    char **envp = bs_build_env_ov(ov, clr_disp ? 3 : 2);
     if (!envp) return -1;
-    int rc = screen_run_argv(argv, envp, NULL, SCREEN_CMD_TIMEOUT_MS, out_buf, out_exit);
-    screen_free_env(envp);
+    int rc = bs_run_argv(argv, envp, NULL, SCREEN_CMD_TIMEOUT_MS, 4U * 1024U * 1024U, out_buf, out_exit);
+    bs_free_env(envp);
     return rc;
 }
 
@@ -135,15 +135,15 @@ int screen_linux_create(ScreenSession *s, Buf *out) {
     buf_free(&conf);
     if (wrc != 0) return screen_json_err(out, "failed to write sway.conf");
 
-    const ScreenEnvOverride ov[] = {
+    const BsEnvOverride ov[] = {
         { "WAYLAND_DISPLAY", NULL }, { "DISPLAY", NULL }, { "HYPRLAND_INSTANCE_SIGNATURE", NULL },
         { "WLR_BACKENDS", "headless" }, { "WLR_LIBINPUT_NO_DEVICES", "1" },
     };
-    char **envp = screen_build_env(ov, 5);
+    char **envp = bs_build_env_ov(ov, 5);
     if (!envp) return screen_json_err(out, "oom building sway env");
 
     pid_t pid = fork();
-    if (pid < 0) { screen_free_env(envp); return screen_json_err(out, "fork failed for sway"); }
+    if (pid < 0) { bs_free_env(envp); return screen_json_err(out, "fork failed for sway"); }
     if (pid == 0) {
         (void)setpgid(0, 0);
         int devnull = open("/dev/null", O_RDONLY);
@@ -154,7 +154,7 @@ int screen_linux_create(ScreenSession *s, Buf *out) {
         execve(sway_bin, argv, envp);
         _exit(127);
     }
-    screen_free_env(envp);
+    bs_free_env(envp);
     s->sway_pid = pid;
 
     Buf ready; buf_init(&ready);
@@ -182,12 +182,12 @@ int screen_linux_create(ScreenSession *s, Buf *out) {
         }
         int st = 0;
         if (waitpid(pid, &st, WNOHANG) == pid) { s->sway_pid = 0; break; }
-        screen_sleep_ms(25);
+        bs_sleep_ms(25);
     }
     buf_free(&ready);
 
     if (!got) {
-        if (s->sway_pid > 1) { screen_kill_pid(s->sway_pid, true); s->sway_pid = 0; }
+        if (s->sway_pid > 1) { bs_kill_pid(s->sway_pid, true); s->sway_pid = 0; }
         return screen_json_err(out, "headless sway did not become ready within 4000ms");
     }
     return 0;
@@ -195,13 +195,13 @@ int screen_linux_create(ScreenSession *s, Buf *out) {
 
 void screen_linux_teardown(ScreenSession *s) {
     for (size_t i = 0; i < s->n_child_pids; i++) {
-        if (s->child_pids[i] > 1) screen_kill_pid(s->child_pids[i], true);
+        if (s->child_pids[i] > 1) bs_kill_pid(s->child_pids[i], true);
     }
     free(s->child_pids);
     s->child_pids = NULL;
     s->n_child_pids = 0;
     if (s->sway_pid > 1) {
-        screen_kill_pid(s->sway_pid, true);
+        bs_kill_pid(s->sway_pid, true);
         s->sway_pid = 0;
     }
 }
@@ -228,17 +228,17 @@ int screen_linux_action(ScreenMgr *mgr, ScreenSession *s, const char *action,
         if (!cmd) cmd = screen_json_str_any(args, "app", "name", NULL);
         if (!cmd || !cmd[0]) return screen_json_err(out, "launch requires command or app");
 
-        const ScreenEnvOverride ov[] = {
+        const BsEnvOverride ov[] = {
             { "WAYLAND_DISPLAY", wayland }, { "SWAYSOCK", swaysock },
             { "XDG_CURRENT_DESKTOP", "sway" }, { "HYPRLAND_INSTANCE_SIGNATURE", NULL }, { "DISPLAY", NULL },
         };
-        char **envp = screen_build_env(ov, 5);
+        char **envp = bs_build_env_ov(ov, 5);
         if (!envp) return screen_json_err(out, "oom");
         char app_log[PATH_MAX];
         snprintf(app_log, sizeof(app_log), "%s/app.log", state_dir);
 
         pid_t pid = fork();
-        if (pid < 0) { screen_free_env(envp); return screen_json_err(out, "fork failed"); }
+        if (pid < 0) { bs_free_env(envp); return screen_json_err(out, "fork failed"); }
         if (pid == 0) {
             (void)setpgid(0, 0);
             int devnull = open("/dev/null", O_RDONLY);
@@ -250,9 +250,9 @@ int screen_linux_action(ScreenMgr *mgr, ScreenSession *s, const char *action,
             execve("/bin/sh", argv, envp);
             _exit(127);
         }
-        screen_free_env(envp);
+        bs_free_env(envp);
         linux_record_child(mgr, s, pid);
-        screen_sleep_ms(120);
+        bs_sleep_ms(120);
 
         Arena a; arena_init(&a, 1024);
         Json *res = json_new_obj(&a);
@@ -320,7 +320,7 @@ int screen_linux_action(ScreenMgr *mgr, ScreenSession *s, const char *action,
         int code = -1;
         int rc = linux_run_swaymsg(swaysock, argv, &cmd_out, &code);
         if (rc == 0 && code == 0 && !strcmp(action, "double_click")) {
-            screen_sleep_ms(50);
+            bs_sleep_ms(50);
             snprintf(cmd_str, sizeof(cmd_str), "seat seat0 cursor press %s, seat seat0 cursor release %s", btn, btn);
             rc = linux_run_swaymsg(swaysock, argv, &cmd_out, &code);
         }
@@ -359,7 +359,7 @@ int screen_linux_action(ScreenMgr *mgr, ScreenSession *s, const char *action,
             snprintf(cmd_str, sizeof(cmd_str), "seat seat0 cursor set %d %d",
                      (int)llround(fx + (tx - fx) * t), (int)llround(fy + (ty - fy) * t));
             (void)linux_run_swaymsg(swaysock, argv, &cmd_out, &code);
-            screen_sleep_ms(12);
+            bs_sleep_ms(12);
         }
         snprintf(cmd_str, sizeof(cmd_str), "seat seat0 cursor release button1");
         if (linux_run_swaymsg(swaysock, argv, &cmd_out, &code) != 0 || code != 0) {

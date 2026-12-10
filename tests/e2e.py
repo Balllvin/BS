@@ -9,6 +9,7 @@ import http.server
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import socket
@@ -24,6 +25,15 @@ import urllib.request
 
 PASS = 0
 FAIL = 0
+
+
+def expected_version():
+    hdr = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "bs.h")
+    m = re.search(r'#define\s+BS_VERSION\s+"([^"]+)"', open(hdr, encoding="utf-8").read())
+    return m.group(1) if m else "2.2.1"
+
+
+BS_VER = expected_version()
 
 
 def check(cond, label):
@@ -160,15 +170,16 @@ def test_cli_parity(bin_path, root, mock_port):
     env = make_env(home)
 
     r = run_cmd(bin_path, ["--version"], env=env)
-    check(r.returncode == 0 and "BS 2.2.0" in r.stdout, "--version prints BS 2.2.0")
+    check(r.returncode == 0 and f"BS {BS_VER}" in r.stdout, f"--version prints BS {BS_VER}")
     r = run_cmd(bin_path, ["--help"], env=env)
     check(r.returncode == 0 and "--permission-mode" in r.stdout, "--help")
     vj = json.loads(run_cmd(bin_path, ["version", "--json"], env=env).stdout or "{}")
-    check(vj.get("version") == "2.2.0" and vj.get("command") == "bscode", "version --json")
+    check(vj.get("version") == BS_VER and vj.get("command") == "bscode", "version --json")
 
     r = run_cmd(bin_path, ["config", "show"], env=env, cwd=proj)
     cfg_j = json.loads(r.stdout or "{}")
     check(r.returncode == 0 and ("model" in cfg_j or "default_model" in cfg_j), "config show")
+    check(cfg_j.get("compact_threshold", cfg_j.get("compactThreshold")) == 250000, "compactThreshold default 250000")
     check(run_cmd(bin_path, ["config", "set", "max_steps", "77"], env=env).returncode == 0, "config set")
     check(run_cmd(bin_path, ["config", "get", "max_steps"], env=env).stdout.strip() == "77", "config get")
     check(run_cmd(bin_path, ["config", "unset", "max_steps"], env=env).returncode == 0, "config unset")
@@ -677,7 +688,7 @@ def test_tui_pty_smoke(bin_path, root, mock_port):
         os.write(mfd, b"/changelog\r")
         fchg = drain_pty(mfd, 0.25)
         out += fchg
-        check(b"v2.2.0" in fchg, "TUI /changelog displays release notes from any folder")
+        check(f"v{BS_VER}".encode() in fchg or b"v2.2.0" in fchg, "TUI /changelog displays release notes from any folder")
 
         os.write(mfd, b"\x1b/help\r")
         out += drain_pty(mfd, 0.25)

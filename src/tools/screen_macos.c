@@ -1,4 +1,4 @@
-#include "screen_int.h"
+#include "bs_agent.h"
 
 #ifdef __APPLE__
 
@@ -61,7 +61,7 @@ int screen_macos_cua_call(const char *tool, const Json *payload, const char *ss_
     argv[argc] = NULL;
 
     int code = -1;
-    int rc = screen_run_argv(argv, NULL, NULL, timeout_ms, raw_out, &code);
+    int rc = bs_run_argv(argv, NULL, NULL, timeout_ms, 4U * 1024U * 1024U, raw_out, &code);
     buf_free(&json_arg);
     if (rc != 0 || code != 0) {
         return screen_json_err(err_out, "cua-driver %s failed (exit %d): %s",
@@ -160,7 +160,7 @@ int screen_macos_create(ScreenSession *s, const Json *args, const char *cwd, Buf
 
 void screen_macos_teardown(ScreenSession *s) {
     for (size_t i = 0; i < s->n_owned_pids; i++) {
-        if (s->owned_pids[i] > 1) screen_kill_pid(s->owned_pids[i], false);
+        if (s->owned_pids[i] > 1) bs_kill_pid(s->owned_pids[i], false);
     }
     free(s->owned_pids);
     s->owned_pids = NULL;

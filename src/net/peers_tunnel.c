@@ -1,4 +1,4 @@
-#include "net_int.h"
+#include "bs_agent.h"
 #include <arpa/inet.h>
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -49,44 +49,28 @@ static void ssh_ctrl_opt(Buf *out) {
     buf_free(&d);
 }
 
-int peers_run_proc_io(char *const argv[], const void *in_d, size_t in_l,
-                      int to_ms, Buf *out, Buf *err_b) {
+int peers_run_proc_io(char *const argv[], const void *in_d, size_t in_l, int to_ms, Buf *out, Buf *err_b) {
     int p_in[2] = { -1, -1 }, p_out[2] = { -1, -1 }, p_err[2] = { -1, -1 };
     if ((in_d && pipe(p_in)) || pipe(p_out) || pipe(p_err)) {
-        for (int i = 0; i < 2; i++) {
-            if (p_in[i] >= 0) close(p_in[i]);
-            if (p_out[i] >= 0) close(p_out[i]);
-            if (p_err[i] >= 0) close(p_err[i]);
-        }
+        for (int i = 0; i < 2; i++) { if (p_in[i] >= 0) close(p_in[i]); if (p_out[i] >= 0) close(p_out[i]); if (p_err[i] >= 0) close(p_err[i]); }
         return -1;
     }
     pid_t pid = fork();
-    if (pid < 0) {
-        close(p_out[0]); close(p_out[1]); close(p_err[0]); close(p_err[1]);
-        if (in_d) { close(p_in[0]); close(p_in[1]); }
-        return -1;
-    }
+    if (pid < 0) { close(p_out[0]); close(p_out[1]); close(p_err[0]); close(p_err[1]); if (in_d) { close(p_in[0]); close(p_in[1]); } return -1; }
     if (!pid) {
         if (in_d) { dup2(p_in[0], 0); close(p_in[0]); close(p_in[1]); }
         else { int dn = open("/dev/null", O_RDONLY); if (dn >= 0) { dup2(dn, 0); if (dn > 2) close(dn); } }
-        dup2(p_out[1], 1); dup2(p_err[1], 2);
-        close(p_out[0]); close(p_out[1]); close(p_err[0]); close(p_err[1]);
-        execvp(argv[0], argv);
-        _exit(127);
+        dup2(p_out[1], 1); dup2(p_err[1], 2); close(p_out[0]); close(p_out[1]); close(p_err[0]); close(p_err[1]);
+        execvp(argv[0], argv); _exit(127);
     }
     if (in_d) { close(p_in[0]); fcntl(p_in[1], F_SETFL, O_NONBLOCK); }
-    close(p_out[1]); close(p_err[1]);
-    fcntl(p_out[0], F_SETFL, O_NONBLOCK); fcntl(p_err[0], F_SETFL, O_NONBLOCK);
+    close(p_out[1]); close(p_err[1]); fcntl(p_out[0], F_SETFL, O_NONBLOCK); fcntl(p_err[0], F_SETFL, O_NONBLOCK);
     size_t ioff = 0; int fds[3] = { in_d ? p_in[1] : -1, p_out[0], p_err[0] };
     for (uint64_t dl = now_ms() + (uint64_t)(to_ms > 0 ? to_ms : 8000); fds[0] >= 0 || fds[1] >= 0 || fds[2] >= 0;) {
         struct pollfd pf[3]; nfds_t nf = 0; int map[3];
-        for (int k = 0; k < 3; k++) if (fds[k] >= 0) {
-            pf[nf] = (struct pollfd){ fds[k], k ? POLLIN : POLLOUT, 0 };
-            map[nf++] = k;
-        }
+        for (int k = 0; k < 3; k++) if (fds[k] >= 0) { pf[nf] = (struct pollfd){ fds[k], k ? POLLIN : POLLOUT, 0 }; map[nf++] = k; }
         uint64_t t = now_ms(); if (t >= dl) { kill(pid, SIGKILL); break; }
-        int prc = poll(pf, nf, (int)(dl - t));
-        if (prc <= 0) { if (prc < 0 && errno == EINTR) continue; kill(pid, SIGKILL); break; }
+        int prc = poll(pf, nf, (int)(dl - t)); if (prc <= 0) { if (prc < 0 && errno == EINTR) continue; kill(pid, SIGKILL); break; }
         for (nfds_t i = 0; i < nf; i++) {
             int k = map[i];
             if (!k) {
@@ -350,36 +334,24 @@ int peers_pair_peerd(const char *peer_name, uint16_t port, Buf *msg) {
             }
         }
     }
-    PeerCred cred = {0};
-    snprintf(cred.token, sizeof(cred.token), "%s", tok);
-    snprintf(cred.fp, sizeof(cred.fp), "%s", fp);
+    PeerCred cred = {0}; snprintf(cred.token, sizeof(cred.token), "%s", tok); snprintf(cred.fp, sizeof(cred.fp), "%s", fp);
     snprintf(cred.url, sizeof(cred.url), "https://%s:%u", host_ip, (unsigned)port);
-    BsPaths bp; bs_paths_get(&bp);
-    Json *store = peers_read_json_obj(&a, bp.peer_tokens_file, 1024 * 1024);
+    BsPaths bp; bs_paths_get(&bp); Json *store = peers_read_json_obj(&a, bp.peer_tokens_file, 1024 * 1024);
     if (!store) store = json_new_obj(&a);
     Json *peers = json_get(store, "peers");
     if (!peers || peers->kind != J_OBJ) { peers = json_new_obj(&a); json_obj_set(&a, store, "peers", peers); }
     Json *ent = json_new_obj(&a);
-    json_obj_set(&a, ent, "token", json_new_str(&a, cred.token));
-    json_obj_set(&a, ent, "fingerprint", json_new_str(&a, cred.fp));
-    json_obj_set(&a, ent, "url", json_new_str(&a, cred.url));
-    json_obj_set(&a, peers, peer_name, ent);
-    buf_clear(&out); json_write(&out, store); buf_push_c(&out, '\n');
-    (void)write_atomic(bp.peer_tokens_file, out.data, out.len, 0600);
+    json_obj_set(&a, ent, "token", json_new_str(&a, cred.token)); json_obj_set(&a, ent, "fingerprint", json_new_str(&a, cred.fp));
+    json_obj_set(&a, ent, "url", json_new_str(&a, cred.url)); json_obj_set(&a, peers, peer_name, ent);
+    buf_clear(&out); json_write(&out, store); buf_push_c(&out, '\n'); (void)write_atomic(bp.peer_tokens_file, out.data, out.len, 0600);
     for (size_t i = 0; i < cfg.n_peers; i++) if (!strcmp(cfg.peers[i].name, peer_name)) {
         free(cfg.peers[i].peerd_url); free(cfg.peers[i].peerd_fingerprint);
-        cfg.peers[i].peerd_url = bs_strdup(cred.url);
-        cfg.peers[i].peerd_fingerprint = bs_strdup(cred.fp);
+        cfg.peers[i].peerd_url = bs_strdup(cred.url); cfg.peers[i].peerd_fingerprint = bs_strdup(cred.fp);
     }
     (void)config_save_user(&cfg);
-    if (peers_peerd_ok(&cred, "GET", "/v1/status", NULL, 0, 1500)) {
-        buf_printf(msg, "paired peerd %s: %s (%.16s...)", peer_name, cred.url, cred.fp); rc = 0;
-    } else {
-        buf_printf(msg, "paired credentials from SSH but direct TLS %s failed; SSH fallback stays active", cred.url);
-    }
-done:
-    arena_free(&a); buf_free(&cmd); buf_free(&out); buf_free(&err_b); config_free(&cfg);
-    return rc;
+    if (peers_peerd_ok(&cred, "GET", "/v1/status", NULL, 0, 1500)) { buf_printf(msg, "paired peerd %s: %s (%.16s...)", peer_name, cred.url, cred.fp); rc = 0; }
+    else buf_printf(msg, "paired credentials from SSH but direct TLS %s failed; SSH fallback stays active", cred.url);
+done: arena_free(&a); buf_free(&cmd); buf_free(&out); buf_free(&err_b); config_free(&cfg); return rc;
 }
 
 /* ---------- Tunnel Manager ---------- */
@@ -446,12 +418,9 @@ void *tunnel_mgr_open(const BsConfig *cfg, const char *provider, char *out_url, 
             int fd = socket(AF_INET, SOCK_STREAM, 0);
             struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(lport), .sin_addr = { htonl(INADDR_LOOPBACK) } };
             if (fd >= 0 && !connect(fd, (struct sockaddr *)&sa, sizeof(sa))) {
-                close(fd); buf_free(&cp);
-                TunnelMgr *m = calloc(1, sizeof(TunnelMgr));
-                m->items = calloc(1, sizeof(TunChild));
+                close(fd); buf_free(&cp); TunnelMgr *m = calloc(1, sizeof(TunnelMgr)); m->items = calloc(1, sizeof(TunChild));
                 m->items[0] = (TunChild){ pid, lport }; m->n = 1;
-                snprintf(out_url, ucap, "http://127.0.0.1:%u/v1", (unsigned)lport);
-                snprintf(out_via, vcap, "ssh");
+                snprintf(out_url, ucap, "http://127.0.0.1:%u/v1", (unsigned)lport); snprintf(out_via, vcap, "ssh");
                 return m;
             }
             if (fd >= 0) close(fd);
@@ -468,4 +437,48 @@ void tunnel_mgr_close(void *mgr_v) {
     if (!m) return;
     for (size_t i = 0; i < m->n; i++) { kill(m->items[i].pid, SIGTERM); (void)waitpid(m->items[i].pid, NULL, 0); }
     free(m->items); free(m);
+}
+
+int peerd_ensure_creds(char out_tok[65], char out_fp[65], Buf *cert_pem, Buf *key_pem) {
+    bs_ensure_home(); BsPaths p; bs_paths_get(&p); Arena a; arena_init(&a, 4096);
+    Json *store = peers_read_json_obj(&a, p.peer_tokens_file, 1024 * 1024); if (!store) store = json_new_obj(&a);
+    const char *cur_tok = json_str(store, "serverToken", ""); bool dirty = strlen(cur_tok) < 32;
+    if (dirty) { gen_random_hex(32, out_tok); json_obj_set(&a, store, "serverToken", json_new_str(&a, out_tok)); }
+    else snprintf(out_tok, 65, "%s", cur_tok);
+    buf_clear(cert_pem); buf_clear(key_pem);
+    if (read_file_buf(p.peerd_cert, 256*1024, cert_pem) || !cert_pem->len ||
+        read_file_buf(p.peerd_key, 256*1024, key_pem) || !key_pem->len || bs_tls_cert_fingerprint_pem(cert_pem->data, out_fp)) {
+        char hn[128] = "bscode-peer";
+        if (!gethostname(hn, sizeof(hn) - 1) && hn[0]) { hn[sizeof(hn)-1] = '\0'; for (char *c = hn; *c; c++) if (!isalnum((unsigned char)*c) && *c != '-' && *c != '.') *c = '-'; }
+        else snprintf(hn, sizeof(hn), "bscode-peer");
+        Buf san, ct, kt; buf_init(&san); buf_init(&ct); buf_init(&kt);
+        buf_printf(&san, "subjectAltName=DNS:localhost,IP:127.0.0.1,DNS:%s,DNS:%s.local", hn, hn);
+        buf_printf(&ct, "%s.tmp.%d", p.peerd_cert, (int)getpid()); buf_printf(&kt, "%s.tmp.%d", p.peerd_key, (int)getpid());
+        char *av[] = { "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                       "-nodes", "-days", "3650", "-subj", "/CN=bscode-peer", "-addext", san.data, "-keyout", kt.data, "-out", ct.data, NULL };
+        int ec = -1;
+        int ok = (!bs_run_argv(av, NULL, NULL, 10000, 16384, NULL, &ec) && ec == 0 &&
+                  !read_file_buf(ct.data, 256*1024, cert_pem) && !read_file_buf(kt.data, 256*1024, key_pem) &&
+                  !bs_tls_cert_fingerprint_pem(cert_pem->data, out_fp) &&
+                  !write_atomic(p.peerd_cert, cert_pem->data, cert_pem->len, 0600) &&
+                  !write_atomic(p.peerd_key, key_pem->data, key_pem->len, 0600)) ? 0 : -1;
+        unlink(ct.data); unlink(kt.data); buf_free(&san); buf_free(&ct); buf_free(&kt);
+        if (ok) { arena_free(&a); return -1; }
+    }
+    if (strcmp(json_str(store, "fingerprint", ""), out_fp)) { json_obj_set(&a, store, "fingerprint", json_new_str(&a, out_fp)); dirty = true; }
+    if (!json_get(store, "peers")) { json_obj_set(&a, store, "peers", json_new_obj(&a)); dirty = true; }
+    if (dirty) {
+        Buf out; buf_init(&out); json_write(&out, store); buf_push_c(&out, '\n');
+        int rc = write_atomic(p.peer_tokens_file, out.data, out.len, 0600); buf_free(&out);
+        if (rc) { arena_free(&a); return -1; }
+    }
+    arena_free(&a); return 0;
+}
+
+int peerd_print_cred(uint16_t port) {
+    char tok[65], fp[65]; Buf cert, key; buf_init(&cert); buf_init(&key);
+    int rc = peerd_ensure_creds(tok, fp, &cert, &key); buf_free(&cert); buf_free(&key);
+    if (rc) { fprintf(stderr, "%s peerd-cred: credential error\n", BS_COMMAND); return 1; }
+    printf("{\"token\":\"%s\",\"fingerprint\":\"%s\",\"version\":\"%s\",\"port\":%u}\n", tok, fp, BS_VERSION, (unsigned)(port ? port : BS_PEERD_DEFAULT_PORT));
+    return 0;
 }

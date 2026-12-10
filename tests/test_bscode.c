@@ -1,7 +1,4 @@
-#include "bs.h"
-#include "agent/agent_int.h"
-#include "screen.h"
-#include "tui_internal.h"
+#include "bs_agent.h"
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -1081,6 +1078,322 @@ static void test_v22_subagents_and_persistence(void) {
     tui_modal_clear(&ts.modal);
 }
 
+/* ---------- 9. Consolidated BgJobs, Screen, Markdown & v2.2.1 Tests ---------- */
+
+typedef struct { volatile sig_atomic_t *flag; int delay_ms; } TestCancelArgs;
+static void *test_cancel_thread_fn(void *arg) {
+    TestCancelArgs *ca = (TestCancelArgs *)arg;
+    bs_sleep_ms(ca->delay_ms);
+    *ca->flag = 1;
+    return NULL;
+}
+static Json *test_parse_buf(Arena *a, const Buf *b) {
+    char err[128] = "";
+    return (b && b->data) ? json_parse(a, b->data, b->len, err, sizeof(err)) : NULL;
+}
+
+static void test_bgjobs_suite(void) {
+    BgJobTable *tbl = bg_jobs_new();
+    CHECK(tbl != NULL && bg_active_count(tbl) == 0 && bg_active_count(NULL) == 0);
+    int pfd[2]; CHECK(pipe(pfd) == 0);
+    pid_t pid = fork(); CHECK(pid >= 0);
+    if (pid == 0) {
+        setpgid(0, 0); close(pfd[0]);
+        (void)write(pfd[1], "part1\n", 6); bs_sleep_ms(50); (void)write(pfd[1], "part2\n", 6);
+        close(pfd[1]); _exit(7);
+    }
+    setpgid(pid, pid); close(pfd[1]);
+    char id[32] = "";
+    CHECK(bg_adopt_running_child(tbl, pid, pid, pfd[0], "adopted-cmd", "part0\n", 6, id, sizeof(id)) == 0);
+    CHECK_STR(id, "bg_1");
+    char log_path[256]; snprintf(log_path, sizeof(log_path), "/tmp/bscode-bg-%ld-%s.log", (long)getpid(), id);
+    struct stat st; CHECK(stat(log_path, &st) == 0);
+    Buf out, err; buf_init(&out); buf_init(&err);
+    char req[128]; snprintf(req, sizeof(req), "{\"action\":\"wait\",\"id\":\"%s\",\"timeout_ms\":5000}", id);
+    CHECK(bg_job_tool_exec(tbl, req, NULL, &out) == 0);
+    Arena a; arena_init(&a, 4096);
+    Json *res = test_parse_buf(&a, &out);
+    CHECK(res && !json_bool(res, "running", true) && json_i64(res, "exit_code", -1) == 7);
+    CHECK(json_i64(res, "output_bytes", -1) == 18 && !json_bool(res, "timed_out", true));
+    CHECK_STR(json_str(res, "output", ""), "part0\npart1\npart2\n");
+    CHECK(bg_active_count(tbl) == 0);
+
+    setenv("BG_TEST_SECRET_TOKEN", "should_be_stripped", 1); setenv("BG_TEST_PLAIN", "visible_val", 1);
+    char id1[32] = "", id2[32] = "";
+    CHECK(bg_spawn_cmd(tbl, "printf 'ok=%s secret=%s\\n' \"$BG_TEST_PLAIN\" \"${BG_TEST_SECRET_TOKEN:-none}\"",
+                       "/tmp", SANDBOX_DANGER_FULL_ACCESS, false, NULL, id1, sizeof(id1), &err) == 0);
+    CHECK(bg_job_tool_exec(tbl, "{\"action\":\"wait\",\"id\":\"bg_2\",\"timeout_ms\":5000}", NULL, &out) == 0);
+    Json *j1 = test_parse_buf(&a, &out);
+    CHECK(j1 && json_i64(j1, "exit_code", -1) == 0);
+    CHECK_STR(json_str(j1, "output", ""), "ok=visible_val secret=none\n");
+
+    CHECK(bg_spawn_cmd(tbl, "i=0; while [ $i -lt 1000 ]; do printf 'line-%04d-abcdef\\n' $i; i=$((i+1)); done",
+                       "/tmp", SANDBOX_DANGER_FULL_ACCESS, false, NULL, id2, sizeof(id2), &err) == 0);
+    snprintf(req, sizeof(req), "{\"action\":\"wait\",\"id\":\"%s\",\"timeout_ms\":10000}", id2);
+    CHECK(bg_job_tool_exec(tbl, req, NULL, &out) == 0);
+    Json *j2 = test_parse_buf(&a, &out);
+    CHECK(j2 && json_i64(j2, "output_bytes", 0) == 17000 && json_bool(j2, "truncated", false));
+    CHECK(strlen(json_str(j2, "output", "")) == 8192);
+    snprintf(req, sizeof(req), "{\"action\":\"output\",\"id\":\"%s\",\"offset\":0,\"tail_bytes\":17}", id2);
+    CHECK(bg_job_tool_exec(tbl, req, NULL, &out) == 0);
+    Json *jo1 = test_parse_buf(&a, &out);
+    CHECK(jo1 && strcmp(json_str(jo1, "output", ""), "line-0000-abcdef\n") == 0 && json_i64(jo1, "next_offset", -1) == 17);
+    CHECK(bg_job_tool_exec(tbl, "{\"action\":\"status\",\"id\":\"bg_999\"}", NULL, &out) == -1);
+    unsetenv("BG_TEST_SECRET_TOKEN"); unsetenv("BG_TEST_PLAIN");
+
+    char id3[32] = "", id4[32] = "";
+    CHECK(bg_spawn_cmd(tbl, "sleep 30", "/tmp", SANDBOX_DANGER_FULL_ACCESS, false, NULL, id3, sizeof(id3), &err) == 0);
+    snprintf(req, sizeof(req), "{\"action\":\"wait\",\"id\":\"%s\",\"timeout_ms\":60}", id3);
+    CHECK(bg_job_tool_exec(tbl, req, NULL, &out) == 0);
+    Json *wt = test_parse_buf(&a, &out);
+    CHECK(wt && json_bool(wt, "running", false) && json_bool(wt, "timed_out", false));
+    volatile sig_atomic_t cflag = 0; TestCancelArgs ca = { &cflag, 60 }; pthread_t cthr;
+    CHECK(pthread_create(&cthr, NULL, test_cancel_thread_fn, &ca) == 0);
+    snprintf(req, sizeof(req), "{\"action\":\"wait\",\"id\":\"%s\",\"timeout_ms\":5000}", id3);
+    CHECK(bg_job_tool_exec(tbl, req, &cflag, &out) == 0);
+    pthread_join(cthr, NULL);
+    Json *wc = test_parse_buf(&a, &out);
+    CHECK(wc && json_bool(wc, "cancelled", false));
+    snprintf(req, sizeof(req), "{\"action\":\"kill\",\"id\":\"%s\"}", id3);
+    CHECK(bg_job_tool_exec(tbl, req, NULL, &out) == 0);
+    CHECK(bg_spawn_cmd(tbl, "trap '' TERM; while true; do sleep 1; done", "/tmp",
+                       SANDBOX_DANGER_FULL_ACCESS, false, NULL, id4, sizeof(id4), &err) == 0);
+    bs_sleep_ms(50);
+    snprintf(req, sizeof(req), "{\"action\":\"kill\",\"id\":\"%s\"}", id4);
+    CHECK(bg_job_tool_exec(tbl, req, NULL, &out) == 0);
+    Json *jk2 = test_parse_buf(&a, &out);
+    CHECK(jk2 && json_i64(jk2, "exit_code", 0) == 128 + SIGKILL);
+
+    CHECK(timer_tool_exec(tbl, "{\"seconds\":0.12,\"note\":\"ping\"}", NULL, &out) == 0);
+    Json *je = test_parse_buf(&a, &out);
+    CHECK(je && !strcmp(json_str(je, "reason", ""), "elapsed") && !strcmp(json_str(je, "note", ""), "ping"));
+    char id5[32] = "";
+    CHECK(bg_spawn_cmd(tbl, "sleep 0.12 && echo wake", "/tmp", SANDBOX_DANGER_FULL_ACCESS, false, NULL, id5, sizeof(id5), &err) == 0);
+    snprintf(req, sizeof(req), "{\"seconds\":10,\"until_job_id\":\"%s\"}", id5);
+    CHECK(timer_tool_exec(tbl, req, NULL, &out) == 0);
+    Json *jw = test_parse_buf(&a, &out);
+    CHECK(jw && !strcmp(json_str(jw, "reason", ""), "job_done"));
+    CHECK(timer_tool_exec(tbl, "{\"seconds\":1,\"until_job_id\":\"bg_999\"}", NULL, &out) == -1);
+    arena_free(&a); buf_free(&out); buf_free(&err); bg_jobs_free(tbl);
+    CHECK(stat(log_path, &st) != 0);
+}
+
+static bool test_dir_exists(const char *path) { struct stat st; return path && path[0] && stat(path, &st) == 0 && S_ISDIR(st.st_mode); }
+static bool test_has_screen_deps(void) {
+#ifdef __linux__
+    char bin[PATH_MAX]; return find_in_path("sway", bin, sizeof(bin));
+#else
+    return true;
+#endif
+}
+
+static void test_screen_and_tiles_suite(void) {
+    ScreenMgr *mgr = screen_mgr_new(); CHECK(mgr != NULL);
+    Buf out; buf_init(&out); char ss[PATH_MAX] = "stale";
+    CHECK(screen_tool_exec(NULL, "{\"action\":\"list\"}", NULL, &out, ss, sizeof(ss)) == -1 && ss[0] == '\0');
+    CHECK(screen_tool_exec(mgr, "{bad", NULL, &out, NULL, 0) == -1);
+    CHECK(screen_tool_exec(mgr, "{\"action\":\"create\",\"width\":10,\"height\":800}", NULL, &out, NULL, 0) == -1);
+    CHECK(screen_tool_exec(mgr, "{\"action\":\"create\",\"screen_id\":\"../evil\"}", NULL, &out, NULL, 0) == -1);
+    CHECK(screen_tool_exec(mgr, "{\"action\":\"click\",\"x\":10,\"y\":20}", NULL, &out, NULL, 0) == -1);
+
+    if (test_has_screen_deps()) {
+        CHECK(screen_tool_exec(mgr, "{\"action\":\"create\",\"width\":1024,\"height\":768}", NULL, &out, NULL, 0) == 0);
+        Arena a; arena_init(&a, 4096); Json *r1 = test_parse_buf(&a, &out);
+        CHECK(r1 && json_bool(r1, "ok", false) && !strcmp(json_str(r1, "screen_id", ""), "screen_1"));
+        const char *dir1 = json_str(r1, "state_dir", ""); CHECK(test_dir_exists(dir1));
+        CHECK(screen_tool_exec(mgr, "{\"action\":\"create\",\"screen_id\":\"screen_1\"}", NULL, &out, NULL, 0) == -1);
+        CHECK(screen_tool_exec(mgr, "{\"action\":\"close\",\"screen_id\":\"screen_1\"}", NULL, &out, NULL, 0) == 0);
+        CHECK(!test_dir_exists(dir1));
+        CHECK(screen_tool_exec(mgr, "{\"action\":\"create\",\"screen_id\":\"idle_test\",\"idle_timeout_sec\":1,\"max_lifetime_sec\":30}",
+                               NULL, &out, NULL, 0) == 0);
+        bs_sleep_ms(2200);
+        CHECK(screen_tool_exec(mgr, "{\"action\":\"list\"}", NULL, &out, NULL, 0) == 0);
+        Json *rl = test_parse_buf(&a, &out); CHECK(rl && json_i64(rl, "count", -1) == 0);
+        arena_free(&a);
+    }
+    screen_mgr_free(mgr);
+
+    CHECK(user_tiles_tool_exec("{bad", &out) == -1);
+    CHECK(user_tiles_tool_exec("{\"action\":\"focus_workspace\",\"workspace\":0}", &out) == -1);
+    CHECK(user_tiles_tool_exec("{\"action\":\"focus_workspace\",\"workspace\":6}", &out) == -1);
+    CHECK(user_tiles_tool_exec("{\"action\":\"set_layout\",\"layout\":\"dwindle;rm\"}", &out) == -1);
+    buf_free(&out);
+}
+
+static char *test_join_md_line(const MdLine *ln) {
+    Buf b; buf_init(&b);
+    for (size_t i = 0; i < ln->n_spans; i++) buf_push(&b, ln->spans[i].text, ln->spans[i].len);
+    return buf_take(&b, NULL);
+}
+static int test_md_line_cols(const MdLine *ln) {
+    int c = 0; for (size_t i = 0; i < ln->n_spans; i++) c += (int)md_utf8_cols(ln->spans[i].text, ln->spans[i].len);
+    return c;
+}
+static const MdSpan *test_find_span(const MdLine *ln, const char *sub) {
+    for (size_t i = 0; i < ln->n_spans; i++) if (strstr(ln->spans[i].text, sub)) return &ln->spans[i];
+    return NULL;
+}
+
+static void test_markdown_suite(void) {
+    MdLines ml = {0};
+    md_render("**hello**", 80, "", "", C_FG, C_FG, C_BG, false, false, &ml);
+    CHECK(ml.len == 1 && ml.lines[0].n_spans == 1 && ml.lines[0].spans[0].bold && !strcmp(ml.lines[0].spans[0].text, "hello"));
+    md_lines_free(&ml);
+
+    md_render("foo_bar_baz and 2 * 3 * 4", 80, "", "", C_FG, C_FG, C_BG, false, false, &ml);
+    CHECK(ml.len == 1 && !ml.lines[0].spans[0].italic && !strcmp(ml.lines[0].spans[0].text, "foo_bar_baz and 2 * 3 * 4"));
+    md_lines_free(&ml);
+
+    md_render("run `a*b_c` and [docs](https://en.wikipedia.org/wiki/Foo_(bar))!", 80, "", "", C_FG, C_FG, C_BG, false, false, &ml);
+    CHECK(ml.len == 1);
+    const MdSpan *sc = test_find_span(&ml.lines[0], "a*b_c"), *sl = test_find_span(&ml.lines[0], "docs");
+    CHECK(sc && sc->fg == C_CYAN && sc->has_bg && sc->bg == C_BG_HL);
+    CHECK(sl && sl->fg == C_TEAL && sl->underline);
+    char *jn = test_join_md_line(&ml.lines[0]); CHECK_STR(jn, "run a*b_c and docs (https://en.wikipedia.org/wiki/Foo_(bar))!"); free(jn);
+    md_lines_free(&ml);
+
+    md_render("# Top\n---\n> quoted *text*", 40, "", "", C_FG, C_FG, C_BG, false, false, &ml);
+    CHECK(ml.len == 3 && ml.lines[0].spans[0].bold && ml.lines[0].spans[0].fg == C_TEAL);
+    CHECK(strstr(ml.lines[1].spans[0].text, "\xe2\x94\x80") != NULL);
+    const MdSpan *sq = test_find_span(&ml.lines[2], "quoted"); CHECK(sq && sq->italic && sq->fg == C_FG_DARK);
+    md_lines_free(&ml);
+
+    md_render("```c\nint *p = a_b_c;\n```", 80, "", "", C_FG, C_FG, C_BG, false, false, &ml);
+    CHECK(ml.len == 3 && ml.lines[1].has_line_bg && ml.lines[1].line_bg == C_BG_HL);
+    md_lines_free(&ml);
+
+    md_render("| Name | Count |\n| :--- | ---: |\n| **Alice** | `42` |\n| Bob | 7 |", 60, "", "", C_FG, C_FG, C_BG, false, false, &ml);
+    CHECK(ml.len == 4);
+    char *r2 = test_join_md_line(&ml.lines[2]), *r3 = test_join_md_line(&ml.lines[3]);
+    CHECK(strstr(r2, "Alice") && strstr(r2, "42") && !strstr(r2, "**") && !strstr(r2, "`"));
+    CHECK(strstr(r3, "   7") != NULL);
+    free(r2); free(r3); md_lines_free(&ml);
+
+    md_render("caf\xc3\xa9 r\xc3\xa9sum\xc3\xa9 na\xc3\xafve", 14, "\xe2\x97\x8f ", "  ", C_TEAL, C_FG, C_BG, false, false, &ml);
+    CHECK(ml.len >= 2);
+    for (size_t i = 0; i < ml.len; i++) CHECK(test_md_line_cols(&ml.lines[i]) <= 14);
+    md_lines_free(&ml);
+}
+
+static void test_v221_perf_compaction_and_chat_search(void) {
+    /* 1. Default 250000 compact threshold & exact trigger behavior */
+    BsConfig cfg; config_init_defaults(&cfg);
+    CHECK(cfg.compact_threshold == 250000U);
+    AgentSession s = {0}; s.cfg = cfg;
+    CHECK(bs_agent_compact_trigger_tokens(&s, 262144) == 250000U);
+    CHECK(bs_agent_compact_trigger_tokens(&s, 131072) == 131072U - 8192U);
+    s.cfg.compact_threshold = 80;
+    CHECK(bs_agent_compact_trigger_tokens(&s, 200000) == 160000U);
+    s.cfg.compact_threshold = 250000U;
+
+    /* 2. Fast JSON escape / bucket lookup / BMH memmem_ci */
+    Buf jb; buf_init(&jb);
+    json_escape_append(&jb, "plain_ascii_123/path.c", 22);
+    CHECK_STR(jb.data, "plain_ascii_123/path.c");
+    buf_clear(&jb);
+    json_escape_append(&jb, "a\"b\nc\x01" "d", 7);
+    CHECK_STR(jb.data, "a\\\"b\\nc\\u0001d");
+    buf_free(&jb);
+
+    Arena ja; arena_init(&ja, 4096);
+    Json *obj = json_new_obj(&ja);
+    for (int i = 0; i < 40; i++) {
+        char k[32]; snprintf(k, sizeof(k), "key_%d", i);
+        json_obj_set(&ja, obj, k, json_new_num(&ja, i * 10));
+    }
+    CHECK(json_i64(obj, "key_0", -1) == 0 && json_i64(obj, "key_39", -1) == 390);
+    json_obj_del(obj, "key_17");
+    CHECK(json_get(obj, "key_17") == NULL && json_i64(obj, "key_18", -1) == 180);
+    arena_free(&ja);
+
+    CHECK(bs_fast_memmem_ci("Hello Quantum-Anchor-XYZ!", 25, "quantum-anchor-xyz", 18) == true);
+    CHECK(bs_fast_memmem_ci("Hello World", 11, "missing", 7) == false);
+
+    /* 3. Thorough hybrid compaction + tool_call/tool pair safety + chat_search */
+    char workdir[256]; snprintf(workdir, sizeof(workdir), "%s/v221_proj", g_root);
+    ensure_dir_p(workdir, 0700);
+    cfg.compact_threshold = 250000U;
+    free(cfg.provider); cfg.provider = bs_strdup("local_closed");
+    AgentSession cs;
+    CHECK(agent_start(&cs, &cfg, workdir, NULL, false, false) == 0);
+    free(cs.active_base_url[0] ? NULL : NULL);
+    snprintf(cs.active_base_url, sizeof(cs.active_base_url), "http://127.0.0.1:9/v1");
+
+    const char *hist_msgs[12] = {
+        "{\"role\":\"user\",\"content\":\"Fix the QUANTUM_MARKER_ALPHA scheduler latency and keep all APIs clean.\"}",
+        "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c0\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"make test\\\"}\"}}]}",
+        "{\"role\":\"tool\",\"tool_call_id\":\"c0\",\"content\":\"error: assertion failed in test_sched\"}",
+        "{\"role\":\"assistant\",\"content\":\"Inspecting\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"file_path\\\":\\\"src/sched.c\\\"}\"}}]}",
+        "{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"int sched_tick(void) { /* UNIQUE_JSONL_NEEDLE_77 */ return 0; }\"}",
+        "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo ok\\\"}\"}}]}",
+        "{\"role\":\"tool\",\"tool_call_id\":\"c2\",\"content\":\"ok\"}",
+        "{\"role\":\"user\",\"content\":\"Now optimize JSON and finish cleanly.\"}",
+        "{\"role\":\"assistant\",\"content\":\"Editing\",\"tool_calls\":[{\"id\":\"c3\",\"type\":\"function\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"file_path\\\":\\\"src/core/json.c\\\"}\"}}]}",
+        "{\"role\":\"tool\",\"tool_call_id\":\"c3\",\"content\":\"edited src/core/json.c ok\"}",
+        "{\"role\":\"user\",\"content\":\"Run final checks.\"}",
+        "{\"role\":\"assistant\",\"content\":\"All checks green.\"}"
+    };
+    const char *ev_types[12] = { "user/message", "assistant/message", "tool/result", "assistant/message", "tool/result",
+                                 "assistant/message", "tool/result", "user/message", "assistant/message", "tool/result",
+                                 "user/message", "assistant/message" };
+    for (int i = 0; i < 12; i++) {
+        bs_agent_history_push(&cs, hist_msgs[i]);
+        bs_agent_append_session_str(&cs, ev_types[i], hist_msgs[i]);
+    }
+    CHECK(cs.n_history == 12);
+    size_t pre_bytes = cs.history_bytes;
+    CHECK(pre_bytes > 400);
+
+    CHECK(agent_compact(&cs) == 0);
+    /* cut = 12 - 6 = 6, history[6] is role=tool(c2) so cut steps back to 5 -> keeps assistant+tool pair! */
+    CHECK(cs.n_history == 8);
+    CHECK(strstr(cs.history[0], "QUANTUM_MARKER_ALPHA") != NULL);
+    CHECK(strstr(cs.history[0], "src/sched.c") != NULL);
+    CHECK(strstr(cs.history[0], "make test") != NULL);
+    CHECK(strstr(cs.history[0], "error: assertion failed") != NULL);
+    CHECK(strstr(cs.history[0], "chat_search(scope=\\\"current\\\")") != NULL);
+    CHECK(strstr(cs.history[1], "tool_calls") != NULL && strstr(cs.history[2], "\"role\":\"tool\"") != NULL);
+
+    /* chat_search finds pre-compaction UNIQUE_JSONL_NEEDLE_77 from disk + IN_MEMORY_TAIL_NEEDLE in memory */
+    bs_agent_history_push(&cs, "{\"role\":\"assistant\",\"content\":\"Observed IN_MEMORY_TAIL_NEEDLE_88 after compact\"}");
+    cs.tctx.history = cs.history; cs.tctx.n_history = cs.n_history; cs.tctx.session_file = cs.session_file;
+    Buf sr; buf_init(&sr);
+    CHECK(run_builtin_tool(&cs.tctx, "chat_search", "{\"scope\":\"current\",\"query\":\"UNIQUE_JSONL_NEEDLE_77\"}", &sr, NULL) == 0);
+    CHECK(strstr(sr.data, "UNIQUE_JSONL_NEEDLE_77") != NULL);
+    CHECK(run_builtin_tool(&cs.tctx, "chat_search", "{\"scope\":\"current\",\"query\":\"IN_MEMORY_TAIL_NEEDLE_88\"}", &sr, NULL) == 0);
+    CHECK(strstr(sr.data, "IN_MEMORY_TAIL_NEEDLE_88") != NULL);
+
+    /* Test scope="all" finds another saved session and PTC calls chat_search */
+    AgentSession prevs;
+    CHECK(agent_start(&prevs, &cfg, workdir, NULL, false, false) == 0);
+    bs_agent_append_session_str(&prevs, "user/message", "{\"role\":\"user\",\"content\":\"PAST_SESSION_TOKEN_99\"}");
+    agent_shutdown(&prevs);
+    CHECK(run_builtin_tool(&cs.tctx, "chat_search", "{\"scope\":\"previous\",\"query\":\"PAST_SESSION_TOKEN_99\"}", &sr, NULL) == 0);
+    CHECK(strstr(sr.data, "PAST_SESSION_TOKEN_99") != NULL);
+
+    /* TUI Entry cached_md reuse + invalidation check */
+    TuiState ts = {0}; ts.cols = 80; ts.rows = 24;
+    Entry *e = tui_push_entry(&ts, ENT_ASST);
+    buf_puts(&e->text, "Hello **cached** markdown!");
+    TuiRLines rl = {0};
+    tui_build_transcript(&ts, 60, &rl);
+    CHECK(e->cached_valid && e->cached_md.len >= 1 && rl.len >= 1);
+    size_t old_len = e->cached_len;
+    tui_rlines_free(&rl);
+    tui_build_transcript(&ts, 60, &rl);
+    CHECK(e->cached_valid && e->cached_len == old_len);
+    buf_puts(&e->text, "\nMore lines");
+    tui_rlines_free(&rl);
+    tui_build_transcript(&ts, 60, &rl);
+    CHECK(e->cached_valid && e->cached_len > old_len);
+    tui_rlines_free(&rl);
+    tui_entries_clear(&ts); free(ts.entries);
+
+    buf_free(&sr);
+    agent_shutdown(&cs);
+    config_free(&cfg);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     setup_env_root();
@@ -1092,6 +1405,10 @@ int main(void) {
     test_tools_and_skills();
     test_critic_regressions();
     test_v22_subagents_and_persistence();
+    test_bgjobs_suite();
+    test_screen_and_tiles_suite();
+    test_markdown_suite();
+    test_v221_perf_compaction_and_chat_search();
     http_pool_clear();
     rm_tree(g_root);
     printf("PASS: %d, FAIL: %d\n", g_pass, g_fail);
