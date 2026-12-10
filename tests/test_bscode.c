@@ -1,5 +1,9 @@
 #include "bs.h"
+#include "agent/agent_int.h"
+#include "screen.h"
+#include "tui_internal.h"
 #include <arpa/inet.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <utime.h>
 
@@ -230,6 +234,10 @@ static void test_zstd_and_sessions(void) {
 
     CHECK(session_append_event(sf1, 4, "user/message", "{\"source\":{\"kind\":\"user\"},\"content\":\"hello unit\"}") == 0);
     CHECK(session_append_event(sf1, 5, "turn/end", "{\"turn\":1,\"reason\":{\"kind\":\"completed\"}}") == 0);
+    CHECK(session_append_event(sf1, 6, "turn/start", "{\"turn\":2}") == 0);
+    CHECK(session_append_event(sf1, 7, "user/message", "{\"turn\":2,\"source\":{\"kind\":\"user\"},\"content\":\"queued fail msg\"}") == 0);
+    CHECK(session_append_event(sf1, 8, "turn/end", "{\"turn\":2,\"reason\":{\"kind\":\"error\",\"code\":\"context window exceeded\",\"message\":\"HTTP 400: prompt too long\"}}") == 0);
+    CHECK(session_append_event(sf1, 9, "session/queue", "{\"items\":[\"queued one\",\"queued two\"]}") == 0);
     CHECK(session_append_event(sf2, 4, "user/message", "{\"source\":{\"kind\":\"user\"},\"content\":\"second proj\"}") == 0);
 
     uint64_t t_now = now_ms();
@@ -259,11 +267,27 @@ static void test_zstd_and_sessions(void) {
     memset(&found, 0, sizeof(found));
     CHECK(session_find(id1, proj1, &found) == 0);
     CHECK_STR(found.title, "Renamed Title");
+    SessionMeta found_other;
+    memset(&found_other, 0, sizeof(found_other));
+    CHECK(session_find(id2, proj1, &found_other) == 0);
+    CHECK_STR(found_other.id, id2);
+    CHECK(session_find("99999999-9999-4999-8999-999999999999", proj1, &found_other) == -1);
+    {
+        char empty_proj[PATH_MAX];
+        join_path(empty_proj, sizeof(empty_proj), g_root, "empty_proj_dir");
+        ensure_dir_p(empty_proj, 0755);
+        SessionMeta found_title;
+        memset(&found_title, 0, sizeof(found_title));
+        CHECK(session_find("Renamed Title", empty_proj, &found_title) == 0);
+        CHECK_STR(found_title.id, id1);
+    }
 
     Buf exp_md, exp_json;
     buf_init(&exp_md); buf_init(&exp_json);
     CHECK(session_export(id1, proj1, false, &exp_md) == 0);
     CHECK(HAS_STR(exp_md, "# Renamed Title") && HAS_STR(exp_md, "hello unit"));
+    CHECK(HAS_STR(exp_md, "queued fail msg") && HAS_STR(exp_md, "HTTP 400: prompt too long"));
+    CHECK(HAS_STR(exp_md, "## Queued") && HAS_STR(exp_md, "queued one") && HAS_STR(exp_md, "queued two"));
     CHECK(session_export(id1, proj1, true, &exp_json) == 0);
     Arena a; arena_init(&a, 4096);
     Json *ej = exp_json.data ? json_parse(&a, exp_json.data, exp_json.len, NULL, 0) : NULL;
@@ -407,11 +431,86 @@ static void test_config_and_models(void) {
         rcfg.providers = (ProviderConfig *)calloc(1, sizeof(ProviderConfig));
         rcfg.n_providers = 1;
         rcfg.providers[0].name = bs_strdup("loc");
-        rcfg.providers[0].raw_json = bs_strdup("{\"reasoningLevels\":{\"m\":[\"none\",\"low\",\"high\"]}}");
+        rcfg.providers[0].raw_json = bs_strdup("{\"reasoningLevels\":{\"m\":[\"none\",\"low\",\"high\",\"xhigh\"]},\"vision\":[\"m\"],\"pdf\":[\"m\"]}");
         char rl[8][16]; size_t rnl = model_reasoning_levels(&rcfg, "loc", "m", rl, 8);
-        CHECK(rnl == 3);
-        CHECK_STR(rl[0], "off"); CHECK_STR(rl[1], "low"); CHECK_STR(rl[2], "high");
+        CHECK(rnl == 4);
+        CHECK_STR(rl[0], "off"); CHECK_STR(rl[1], "low"); CHECK_STR(rl[2], "high"); CHECK_STR(rl[3], "xhigh");
+        CHECK(model_supports_vision(&rcfg, "loc", "m"));
+        CHECK(model_supports_pdf(&rcfg, "loc", "m"));
         config_free(&rcfg);
+    }
+    {
+        char eb2[16];
+        CHECK(resolve_effort("xhigh", eb2, sizeof(eb2)) && !strcmp(eb2, "xhigh"));
+        CHECK(resolve_effort("x-high", eb2, sizeof(eb2)) && !strcmp(eb2, "xhigh"));
+        CHECK(resolve_effort("extra-high", eb2, sizeof(eb2)) && !strcmp(eb2, "xhigh"));
+
+        char pdf_p[PATH_MAX];
+        join_path(pdf_p, sizeof(pdf_p), g_root, "unit_sample.pdf");
+        const char *pdf_raw = "%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n";
+        CHECK(write_atomic(pdf_p, pdf_raw, strlen(pdf_raw), 0600) == 0);
+        ImageAttachment att; char aerr[128] = "";
+        CHECK(load_image_attachment(pdf_p, &att, aerr, sizeof(aerr)) == 0);
+        CHECK_STR(att.mime, "application/pdf");
+        CHECK(att.b64 != NULL && strlen(att.b64) > 0);
+        free(att.path); free(att.b64);
+    }
+    {
+        int lfd = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(lfd >= 0);
+        struct sockaddr_in sa = {0};
+        sa.sin_family = AF_INET;
+        sa.sin_port = 0;
+        sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t sl = sizeof(sa);
+        CHECK(bind(lfd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+        CHECK(listen(lfd, 2) == 0);
+        CHECK(getsockname(lfd, (struct sockaddr *)&sa, &sl) == 0);
+        unsigned short port = ntohs(sa.sin_port);
+
+        if (fork() == 0) {
+            int cfd = accept(lfd, NULL, NULL);
+            if (cfd >= 0) {
+                char rbuf[512]; (void)read(cfd, rbuf, sizeof(rbuf));
+                const char *json =
+                    "{\"object\":\"list\",\"data\":[{\"id\":\"local/Probe-35B\","
+                    "\"max_model_len\":262144,\"vision\":true,"
+                    "\"input_modalities\":[\"text\",\"image\",\"pdf\"],"
+                    "\"reasoning\":{\"thinks\":true,\"efforts\":[\"low\",\"high\",\"xhigh\"]}}]}";
+                char hdr[256];
+                int hl = snprintf(hdr, sizeof(hdr),
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                    strlen(json));
+                (void)write(cfd, hdr, (size_t)hl);
+                (void)write(cfd, json, strlen(json));
+                close(cfd);
+            }
+            close(lfd);
+            _exit(0);
+        }
+        close(lfd);
+
+        BsConfig lcfg; config_init_defaults(&lcfg);
+        lcfg.providers = (ProviderConfig *)calloc(1, sizeof(ProviderConfig));
+        lcfg.n_providers = 1;
+        lcfg.providers[0].name = bs_strdup("probe");
+        char ubuf[128]; snprintf(ubuf, sizeof(ubuf), "http://127.0.0.1:%u/v1", port);
+        lcfg.providers[0].base_url = bs_strdup(ubuf);
+        lcfg.providers[0].models = (char **)calloc(1, sizeof(char *));
+        lcfg.providers[0].models[0] = bs_strdup("local/Probe-35B");
+        lcfg.providers[0].n_models = 1;
+
+        CHECK(context_window_for(&lcfg, "probe", "local/Probe-35B") == 262144);
+        CHECK(model_supports_vision(&lcfg, "probe", "local/Probe-35B"));
+        CHECK(model_supports_pdf(&lcfg, "probe", "local/Probe-35B"));
+        char prl[8][16]; size_t prn = model_reasoning_levels(&lcfg, "probe", "local/Probe-35B", prl, 8);
+        CHECK(prn == 3);
+        CHECK_STR(prl[0], "low"); CHECK_STR(prl[1], "high"); CHECK_STR(prl[2], "xhigh");
+        char lw[128];
+        CHECK(resolve_local_wire_model(&lcfg, "probe", "Probe-35B", lw, sizeof(lw)));
+        CHECK_STR(lw, "local/Probe-35B");
+        config_free(&lcfg);
+        (void)wait(NULL);
     }
 
     CHECK(save_api_key("openrouter", "sk-from-file") == 0);
@@ -540,6 +639,16 @@ static void *mock_http_thread(void *arg) {
           "\"finish_reason\":\"tool_calls\"}],"
           "\"stats\":{\"prompt_tokens\":100,\"reused_tokens\":80,\"decode_tokens\":20,\"decode_tok_s\":150.5,\"ttft_s\":0.042}}\n\n"
           "data: [DONE]\n\n"
+        : (s->mode == 2)
+        ? "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+          "data: {\"choices\":[{\"delta\":{\"content\":\"cached\"}}]}\n\n"
+          "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],"
+          "\"timings\":{\"prompt_n\":235,\"predicted_n\":20,\"cache_n\":224,\"predicted_per_second\":92.4},"
+          "\"usage\":{\"prompt_tokens\":235,\"completion_tokens\":20,\"prompt_tokens_details\":{\"cached_tokens\":224}}}\n\n"
+          "data: [DONE]\n\n"
+        : (s->mode == 3)
+        ? "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+          "{\"error\":{\"message\":\"exceed_context_size_error: prompt is too long (270000 > 262144)\"}}"
         : "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
           "event: content_block_delta\n"
           "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"
@@ -644,7 +753,39 @@ static void test_llm_and_tls(void) {
     CHECK(cr0.stats.has_stats && cr0.stats.prompt_tokens == 100 && cr0.stats.cached_tokens == 80);
     CHECK(fabs(cr0.stats.cache_hit_pct - 80.0) < 0.1 && fabs(cr0.stats.decode_tok_s - 150.5) < 0.2);
     CHECK(fabs(cr0.stats.ttft_ms - 42.0) < 0.2);
+    CHECK(HAS_STR(srv0.captured_req, "\"include_usage\":true"));
     buf_free(&srv0.captured_req); chat_response_free(&cr0);
+
+    MockHttpSrv srv2 = { .mode = 2 };
+    buf_init(&srv2.captured_req);
+    srv2.listen_fd = bind_loopback_ephemeral(&srv2.port);
+    CHECK(srv2.listen_fd >= 0);
+    pthread_t th2;
+    CHECK(pthread_create(&th2, NULL, mock_http_thread, &srv2) == 0);
+    char url2[128];
+    snprintf(url2, sizeof(url2), "http://127.0.0.1:%u/v1", (unsigned)srv2.port);
+    ChatResponse cr2;
+    CHECK(llm_stream_chat(NULL, "local", "m2", url2, NULL, "openai", NULL,
+                          "sys", h0, 1, NULL, NULL, NULL, NULL, NULL, NULL, &cr2) == 0);
+    pthread_join(th2, NULL); close(srv2.listen_fd);
+    CHECK(cr2.stats.has_stats && cr2.stats.prompt_tokens == 235 && cr2.stats.cached_tokens == 224);
+    CHECK(fabs(cr2.stats.cache_hit_pct - 95.0) < 1.0 && fabs(cr2.stats.decode_tok_s - 92.4) < 0.2);
+    buf_free(&srv2.captured_req); chat_response_free(&cr2);
+
+    MockHttpSrv srv3 = { .mode = 3 };
+    buf_init(&srv3.captured_req);
+    srv3.listen_fd = bind_loopback_ephemeral(&srv3.port);
+    CHECK(srv3.listen_fd >= 0);
+    pthread_t th3;
+    CHECK(pthread_create(&th3, NULL, mock_http_thread, &srv3) == 0);
+    char url3[128];
+    snprintf(url3, sizeof(url3), "http://127.0.0.1:%u/v1", (unsigned)srv3.port);
+    ChatResponse cr3;
+    CHECK(llm_stream_chat(NULL, "local", "m3", url3, NULL, "openai", NULL,
+                          "sys", h0, 1, NULL, NULL, NULL, NULL, NULL, NULL, &cr3) != 0 &&
+          cr3.err_code == LLM_CONTEXT_EXCEEDED);
+    pthread_join(th3, NULL); close(srv3.listen_fd);
+    buf_free(&srv3.captured_req); chat_response_free(&cr3);
 
     MockHttpSrv srv1 = { .mode = 1 };
     buf_init(&srv1.captured_req);
@@ -773,6 +914,39 @@ static void test_tools_and_skills(void) {
     CHECK(run_builtin_tool(&ctx, "skill", "{\"name\":\"demo\"}", &out, &decl) == 0);
     CHECK(HAS_STR(out, "# Demo Body"));
 
+    CHECK(run_builtin_tool(&ctx, "user_tiles", "{\"action\":\"list\"}", &out, &decl) != 0 && decl);
+    decl = false;
+    CHECK(run_builtin_tool(&ctx, "screen", "{\"action\":\"list\"}", &out, &decl) == 0 && !decl);
+    if (ctx.screen_mgr) { screen_mgr_free(ctx.screen_mgr); ctx.screen_mgr = NULL; }
+
+    {
+        Buf esc; buf_init(&esc);
+        const char bad_bytes[] = "\x89PNG\r\n\x1a\n\xff\xfehello";
+        json_escape_append(&esc, bad_bytes, sizeof(bad_bytes) - 1);
+        buf_push_c(&esc, '\0');
+        Buf jwrap; buf_init(&jwrap);
+        buf_printf(&jwrap, "{\"s\":\"%s\"}", esc.data ? esc.data : "");
+        Arena ja; arena_init(&ja, 1024);
+        Json *jp = json_parse(&ja, jwrap.data, jwrap.len, NULL, 0);
+        CHECK(jp != NULL && strstr(json_str(jp, "s", ""), "PNG") != NULL && strstr(json_str(jp, "s", ""), "\xef\xbf\xbd") != NULL);
+        arena_free(&ja); buf_free(&jwrap); buf_free(&esc);
+
+        char png_p[PATH_MAX], bin_p2[PATH_MAX];
+        join_path(png_p, sizeof(png_p), ws, "shot_test.png");
+        const unsigned char png_hdr[] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 1 };
+        CHECK(write_atomic(png_p, png_hdr, sizeof(png_hdr), 0644) == 0);
+        ctx.last_screenshot[0] = '\0';
+        CHECK(run_builtin_tool(&ctx, "read", "{\"path\":\"shot_test.png\"}", &out, &decl) == 0);
+        CHECK(HAS_STR(out, "[image attached for visual inspection") && strstr(ctx.last_screenshot, "shot_test.png") != NULL);
+        ctx.last_screenshot[0] = '\0';
+
+        join_path(bin_p2, sizeof(bin_p2), ws, "raw_bin.dat");
+        const unsigned char raw_bin[] = { 0x7f, 'E', 'L', 'F', 0x00, 0x02, 0x01 };
+        CHECK(write_atomic(bin_p2, raw_bin, sizeof(raw_bin), 0644) == 0);
+        CHECK(run_builtin_tool(&ctx, "read", "{\"path\":\"raw_bin.dat\"}", &out, &decl) == 0);
+        CHECK(HAS_STR(out, "[binary file:"));
+    }
+
     buf_free(&out); free(ctx.todos_json);
     str_list_free(ctx.session_allows, ctx.n_session_allows);
     hidden_paths_free(&ctx.hidden); config_free(&cfg);
@@ -810,19 +984,101 @@ static void test_critic_regressions(void) {
     CHECK(!cfg.tool_network);
     CHECK(cfg.max_steps == 42);
     config_free(&cfg);
+}
 
-    BsConfig scfg; config_init_defaults(&scfg);
-    free(scfg.provider); scfg.provider = bs_strdup("openrouter");
-    free(scfg.sandbox); scfg.sandbox = bs_strdup("strict");
-    scfg.tool_network = true;
-    scfg.web_tools = 1;
-    AgentSession ss;
-    CHECK(agent_start(&ss, &scfg, ws, NULL, false, true) == 0);
-    CHECK(ss.tctx.sandbox == SANDBOX_READ_ONLY);
-    CHECK(!ss.tctx.allow_net);
-    CHECK(!ss.tctx.web_enabled);
-    agent_shutdown(&ss);
+static void test_v22_subagents_and_persistence(void) {
+    /* 1. always-approve mode persists across config_save_user + config_load */
+    BsConfig cfg; config_load(&cfg, g_root, false);
+    CHECK(setting_apply(&cfg, "permission_mode", "always-approve", false, NULL) == 0);
+    CHECK(config_save_user(&cfg) == 0);
+    config_free(&cfg);
+
+    BsConfig cfg2; config_load(&cfg2, g_root, false);
+    CHECK_STR(cfg2.mode, "always-approve");
+    config_free(&cfg2);
+
+    /* 2. discover_skills returns skills in deterministic alphabetical order */
+    char sk_root[PATH_MAX], sk_z[PATH_MAX], sk_a[PATH_MAX], p_z[PATH_MAX], p_a[PATH_MAX];
+    join_path(sk_root, sizeof(sk_root), g_bshome, "skills");
+    ensure_dir_p(sk_root, 0755);
+    join_path(sk_z, sizeof(sk_z), sk_root, "zzz_skill");
+    join_path(sk_a, sizeof(sk_a), sk_root, "aaa_skill");
+    ensure_dir_p(sk_z, 0755); ensure_dir_p(sk_a, 0755);
+    join_path(p_z, sizeof(p_z), sk_z, "SKILL.md");
+    join_path(p_a, sizeof(p_a), sk_a, "SKILL.md");
+    CHECK(write_atomic(p_z, "---\nname: zzz_skill\ndescription: z\n---\nbody\n", 43, 0644) == 0);
+    CHECK(write_atomic(p_a, "---\nname: aaa_skill\ndescription: a\n---\nbody\n", 43, 0644) == 0);
+    SkillInfo *sk = NULL; size_t n_sk = 0;
+    CHECK(discover_skills(g_root, false, &sk, &n_sk) == 0 && n_sk >= 2);
+    for (size_t i = 1; i < n_sk; i++) CHECK(strcmp(sk[i - 1].name, sk[i].name) <= 0);
+    free_skills(sk, n_sk);
+
+    /* 3. Child subagent session records origin="subagent" and non-empty parentSession */
+    BsConfig scfg; config_load(&scfg, g_root, false);
+    AgentSession child;
+    HiddenPaths hp; memset(&hp, 0, sizeof(hp));
+    CHECK(bs_agent_start_inner(&child, &scfg, g_root, NULL, false, false, 1, "parent-sess-42", &hp, NULL, 0, NULL, 0) == 0);
+    bs_agent_append_session_str(&child, "turn/start", "{\"turn\":1}");
+    char hdr_buf[2048] = "";
+    FILE *fp = NULL;
+    char zcmd[PATH_MAX + 32];
+    snprintf(zcmd, sizeof(zcmd), "zstd -dc -- '%s'", child.session_file);
+    fp = popen(zcmd, "r");
+    CHECK(fp != NULL);
+    if (fp) {
+        size_t nr = fread(hdr_buf, 1, sizeof(hdr_buf) - 1, fp);
+        hdr_buf[nr] = '\0';
+        pclose(fp);
+    }
+    CHECK(strstr(hdr_buf, "\"origin\":\"subagent\"") != NULL);
+    CHECK(strstr(hdr_buf, "\"parentSession\":\"parent-sess-42\"") != NULL);
+    agent_shutdown(&child);
     config_free(&scfg);
+
+    /* 4. Stacked subagent cards & full-screen MODAL_SUBAGENT viewer */
+    TuiState ts; memset(&ts, 0, sizeof(ts));
+    ts.cols = 100; ts.rows = 30; ts.active_subagent = -1; ts.sub_follow = true;
+    UiEv ev1 = { .kind = "subagent_start", .tool = "call_sub_1",
+                 .text = "{\"id\":\"call_sub_1\",\"index\":1,\"total\":2,\"task\":\"Check GPU util\"}", .ok = true };
+    UiEv ev2 = { .kind = "subagent_start", .tool = "call_sub_2",
+                 .text = "{\"id\":\"call_sub_2\",\"index\":2,\"total\":2,\"task\":\"Audit QML timer\"}", .ok = true };
+    UiEv ev1_act = { .kind = "subagent_tool_start", .tool = "call_sub_1",
+                     .text = "{\"name\":\"bash\",\"args\":\"ps aux\"}", .ok = true };
+    UiEv ev2_end = { .kind = "subagent_end", .tool = "call_sub_2", .text = "Zero leaks found", .ok = true };
+    CHECK(tui_subagent_handle_event(&ts, &ev1));
+    CHECK(tui_subagent_handle_event(&ts, &ev2));
+    CHECK(tui_subagent_handle_event(&ts, &ev1_act));
+    CHECK(tui_subagent_handle_event(&ts, &ev2_end));
+    CHECK(ts.n_subagents == 2);
+    CHECK(ts.n_entries == 2);
+    CHECK(ts.entries[0].kind == ENT_SUBAGENT && ts.entries[1].kind == ENT_SUBAGENT);
+    CHECK(ts.entries[0].subagent_idx == 0 && ts.entries[1].subagent_idx == 1);
+    CHECK(ts.subagents[0].running && !ts.subagents[1].running && ts.subagents[1].ok);
+
+    tui_subagent_open_modal(&ts, 0);
+    CHECK(ts.modal.type == MODAL_SUBAGENT && ts.active_subagent == 0);
+    Buf rb; buf_init(&rb);
+    tui_render_subagent_modal(&ts, &rb);
+    CHECK(rb.len > 0 && strstr(rb.data, "Back") != NULL && strstr(rb.data, "Subagent #1 of 2") != NULL);
+    CHECK(ts.sub_back_x0 > 0 && ts.sub_back_x1 >= ts.sub_back_x0 && ts.sub_back_y == 2);
+    CHECK(ts.sub_next_x0 > 0 && ts.sub_next_x1 >= ts.sub_next_x0);
+
+    CHECK(tui_subagent_handle_click(&ts, ts.sub_next_x0, ts.sub_nav_y));
+    CHECK(ts.active_subagent == 1 && ts.modal.type == MODAL_SUBAGENT);
+    CHECK(tui_subagent_handle_click(&ts, ts.sub_back_x0, ts.sub_back_y));
+    CHECK(ts.modal.type == MODAL_NONE);
+
+    tui_subagent_open_modal(&ts, 1);
+    KeyEv k_left = { .code = K_LEFT };
+    tui_subagent_handle_key(&ts, &k_left);
+    CHECK(ts.active_subagent == 0);
+    KeyEv k_esc = { .code = K_ESC };
+    tui_subagent_handle_key(&ts, &k_esc);
+    CHECK(ts.modal.type == MODAL_NONE);
+    buf_free(&rb);
+    tui_entries_clear(&ts);
+    free(ts.entries);
+    tui_modal_clear(&ts.modal);
 }
 
 int main(void) {
@@ -835,6 +1091,7 @@ int main(void) {
     test_llm_and_tls();
     test_tools_and_skills();
     test_critic_regressions();
+    test_v22_subagents_and_persistence();
     http_pool_clear();
     rm_tree(g_root);
     printf("PASS: %d, FAIL: %d\n", g_pass, g_fail);

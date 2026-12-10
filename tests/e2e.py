@@ -15,10 +15,12 @@ import socket
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import threading
 import time
+import urllib.request
 
 PASS = 0
 FAIL = 0
@@ -58,13 +60,41 @@ class MockLlmServer:
 
     def __init__(self):
         self.calls = 0
+        self.last_req = None
         self.lock = threading.Lock()
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
+                if self.path == "/v1/last-req":
+                    with outer.lock:
+                        body = json.dumps(outer.last_req or {}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if self.path == "/v1/models":
-                    body = json.dumps({"object": "list", "data": [{"id": "mock-1"}]}).encode()
+                    body = json.dumps({
+                        "object": "list",
+                        "data": [
+                            {
+                                "id": "mock-1",
+                                "context_length": 262144,
+                                "vision": True,
+                                "input_modalities": ["text", "image", "pdf"],
+                                "reasoning": {"thinks": True, "efforts": ["low", "high", "xhigh"]},
+                            },
+                            {
+                                "id": "Demo-35B",
+                                "context_length": 262144,
+                                "vision": True,
+                                "input_modalities": ["text", "image", "pdf"],
+                                "reasoning": {"thinks": True, "efforts": ["low", "high"]},
+                            },
+                        ],
+                    }).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
@@ -82,6 +112,7 @@ class MockLlmServer:
                 user_txt = " ".join(str(m.get("content", "")) for m in msgs if m.get("role") == "user")
                 with outer.lock:
                     outer.calls += 1
+                    outer.last_req = req
 
                 def tc_delta(cid, name, args):
                     return {"tool_calls": [{"index": 0, "id": cid, "type": "function",
@@ -129,11 +160,11 @@ def test_cli_parity(bin_path, root, mock_port):
     env = make_env(home)
 
     r = run_cmd(bin_path, ["--version"], env=env)
-    check(r.returncode == 0 and "BS 2.1.1" in r.stdout, "--version prints BS 2.1.1")
+    check(r.returncode == 0 and "BS 2.2.0" in r.stdout, "--version prints BS 2.2.0")
     r = run_cmd(bin_path, ["--help"], env=env)
     check(r.returncode == 0 and "--permission-mode" in r.stdout, "--help")
     vj = json.loads(run_cmd(bin_path, ["version", "--json"], env=env).stdout or "{}")
-    check(vj.get("version") == "2.1.1" and vj.get("command") == "bscode", "version --json")
+    check(vj.get("version") == "2.2.0" and vj.get("command") == "bscode", "version --json")
 
     r = run_cmd(bin_path, ["config", "show"], env=env, cwd=proj)
     cfg_j = json.loads(r.stdout or "{}")
@@ -174,9 +205,9 @@ def test_cli_parity(bin_path, root, mock_port):
     cred = json.loads(run_cmd(bin_path, ["peerd-cred"], env=env).stdout or "{}")
     check(len(cred.get("token", "")) == 64 and len(cred.get("fingerprint", "")) == 64, "peerd-cred")
 
-    json.dump([{"tag_name": "v2.2.0", "assets": []}], open(os.path.join(assets, "releases.json"), "w"))
+    json.dump([{"tag_name": "v2.3.0", "assets": []}], open(os.path.join(assets, "releases.json"), "w"))
     uj = json.loads(run_cmd(bin_path, ["update", "--check", "--json"], env=dict(env, BSCODE_ASSETS=assets)).stdout or "{}")
-    check(uj.get("update_available") is True and uj.get("latest_version") == "2.2.0", "update --check")
+    check(uj.get("update_available") is True and uj.get("latest_version") == "2.3.0", "update --check")
 
     check(run_cmd(bin_path, ["--no-such-flag-xyz"], env=env).returncode == 2, "exit 2 unknown flag")
     run_cmd(bin_path, ["providers", "add", "mock", "--base-url", f"http://127.0.0.1:{mock_port}/v1", "--models", "mock-1", "--no-key"], env=env)
@@ -218,6 +249,19 @@ def test_headless_and_interop(bin_path, baseline, root, mock_port):
     check(r_cont.returncode == 0 and json.loads(r_cont.stdout or "{}").get("sessionId") == eff_sid, "-c resumes latest session")
     r_res0 = run_cmd(bin_path, ["-p", "decline-test", "-r", "--provider", "mock", "-m", "mock-1", "--allow-declines", "--output-format", "json"], env=env, cwd=ws)
     check(r_res0.returncode == 0 and json.loads(r_res0.stdout or "{}").get("sessionId") == eff_sid, "-r without arg resumes latest")
+
+    pdf_p = os.path.join(root, "sample.pdf")
+    img_p = os.path.join(root, "sample.png")
+    open(pdf_p, "wb").write(b"%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+    open(img_p, "wb").write(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="))
+    r_pdf = run_cmd(bin_path, ["-p", "decline-test", "--provider", "mock", "-m", "mock-1", "-e", "x-high", "--pdf", pdf_p, "-i", img_p, "--permission-mode=ask", "--allow-declines", "--no-session", "--output-format", "json"], env=env, cwd=ws)
+    check(r_pdf.returncode == 0 and json.loads(r_pdf.stdout or "{}").get("ok") is True, "headless -e x-high --pdf --image succeeds")
+    last_req = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{mock_port}/v1/last-req", timeout=3).read().decode())
+    check(last_req.get("reasoning_effort") == "xhigh", "request payload carries reasoning_effort=xhigh")
+    user_parts = next((m.get("content") for m in last_req.get("messages", []) if m.get("role") == "user" and isinstance(m.get("content"), list)), [])
+    check(any(p.get("type") == "file" and str(p.get("file", {}).get("file_data", "")).startswith("data:application/pdf;base64,") for p in user_parts),
+          "request payload carries base64 PDF file part")
+    check(any(p.get("type") == "image_url" for p in user_parts), "request payload carries image_url part")
 
     if os.path.exists(baseline):
         b_items = json.loads(run_cmd(baseline, ["sessions", "list", "--json"], env=env, cwd=ws).stdout or "[]")
@@ -309,6 +353,22 @@ def test_peerd_e2e(bin_path, root, mock_port):
         check(st == 200 and "mock" in json.loads(ibody.decode()).get("providers", {}), "peerd POST /v1/import")
         st, xbody = tls_https_req(port, "GET", f"/v1/proxy/{mock_port}/v1/models", token=tok, expected_fp=fp)
         check(st == 200 and "mock-1" in xbody.decode(), "peerd /v1/proxy/<port>/v1/models")
+
+        with open(os.path.join(home, "peer-tokens.json"), "w") as f:
+            json.dump({"token": tok, "fingerprint": fp, "peers": {"p1": {"token": tok, "fingerprint": fp, "url": f"https://127.0.0.1:{port}"}}}, f)
+        with open(os.path.join(home, "config.json"), "r") as f:
+            pcfg = json.load(f)
+        pcfg["peers"] = {"p1": {"ssh": "127.0.0.1", "peerdUrl": f"https://127.0.0.1:{port}", "peerdFingerprint": fp}}
+        pcfg.setdefault("providers", {})["p1-mock"] = {
+            "baseURL": f"http://127.0.0.1:{mock_port}/v1",
+            "models": ["mock-1"],
+            "noKey": True,
+            "sshTunnel": {"host": "p1", "remoteHost": "127.0.0.1", "remotePort": mock_port},
+        }
+        with open(os.path.join(home, "config.json"), "w") as f:
+            json.dump(pcfg, f)
+        r_ptun = run_cmd(bin_path, ["-p", "decline-test", "--provider", "p1-mock", "-m", "mock-1", "--permission-mode=ask", "--allow-declines", "--no-session", "--output-format", "json"], env=env, cwd=ws)
+        check(r_ptun.returncode == 0 and json.loads(r_ptun.stdout or "{}").get("ok") is True, "headless turn routed over peerd-tls proxy with Bearer auth succeeds")
     finally:
         proc.terminate()
         proc.wait(timeout=5)
@@ -316,6 +376,20 @@ def test_peerd_e2e(bin_path, root, mock_port):
 
 def read_proc_metrics(pid):
     m = {"threads": 0, "rss_anon_kb": 0, "vm_data_kb": 0, "pss_kb": 0}
+    if sys.platform == "darwin":
+        try:
+            r_thr = subprocess.run(["ps", "-M", "-p", str(pid)], capture_output=True, text=True, timeout=3)
+            lines = [ln for ln in r_thr.stdout.splitlines() if ln.strip()]
+            if len(lines) > 1:
+                m["threads"] = len(lines) - 1
+            r_rss = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True, timeout=3)
+            rss_s = r_rss.stdout.strip()
+            if rss_s.isdigit():
+                m["pss_kb"] = int(rss_s)
+                m["rss_anon_kb"] = int(rss_s)
+        except Exception:
+            pass
+        return m
     for path, cmap in ((f"/proc/{pid}/status", {"Threads:": "threads", "RssAnon:": "rss_anon_kb", "VmData:": "vm_data_kb"}),
                        (f"/proc/{pid}/smaps_rollup", {"Pss:": "pss_kb"})):
         try:
@@ -353,17 +427,32 @@ def drain_pty(mfd, wait_s=0.2):
     return buf
 
 
-def test_tui_pty_smoke(bin_path, root):
+def test_tui_pty_smoke(bin_path, root, mock_port):
     print("[4/5] TUI PTY Smoke...")
-    home, ws = os.path.join(root, "tui_home"), os.path.join(root, "tui_ws")
+    home, ws, other_ws = os.path.join(root, "tui_home"), os.path.join(root, "tui_ws"), os.path.join(root, "tui_other_ws")
+    img_dir = os.path.join(root, "img_tmp_dir")
     os.makedirs(os.path.join(home, "cache"), exist_ok=True)
     os.makedirs(ws, exist_ok=True)
+    os.makedirs(other_ws, exist_ok=True)
+    os.makedirs(img_dir, exist_ok=True)
+    png_1x1 = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+    )
+    img_path = os.path.join(img_dir, "shot 1.png")
+    with open(img_path, "wb") as f:
+        f.write(png_1x1)
+    esc_img_path = img_path.replace(" ", "\\ ")
+    pdf_path = os.path.join(img_dir, "doc 1.pdf")
+    with open(pdf_path, "wb") as f:
+        f.write(b"%PDF-1.4\n1 0 obj<</Type/Catalog>>endobj\n%%EOF\n")
+    esc_pdf_path = pdf_path.replace(" ", "\\ ")
     with open(os.path.join(home, "config.json"), "w") as f:
         json.dump({
             "providers": {
                 "loc": {
-                    "baseURL": "http://127.0.0.1:19999/v1",
+                    "baseURL": f"http://127.0.0.1:{mock_port}/v1",
                     "models": ["Demo-35B"],
+                    "vision": ["Demo-35B"],
                     "noKey": True,
                     "reasoningLevels": {"Demo-35B": ["low", "high"]},
                 }
@@ -377,7 +466,11 @@ def test_tui_pty_smoke(bin_path, root):
                 {"id": "qwen/qwen4-35b-a3b", "context": 1048576, "vision": True, "tools": True, "free": False}
             ],
         }, f)
-    proc, mfd = spawn_tui_pty(bin_path, dict(make_env(home), TERM="xterm-256color"), ws, rows=30, cols=100)
+    env = make_env(home)
+    r_seed = run_cmd(bin_path, ["-p", "decline-test", "--provider", "loc", "-m", "Demo-35B", "--permission-mode", "ask", "--allow-declines"], env=env, cwd=other_ws)
+    check(r_seed.returncode == 0, "seed cross-project session for dashboard resume")
+
+    proc, mfd = spawn_tui_pty(bin_path, dict(env, TERM="xterm-256color"), ws, rows=30, cols=100)
     out = b""
     try:
         out += drain_pty(mfd, 0.5)
@@ -398,7 +491,8 @@ def test_tui_pty_smoke(bin_path, root):
               and b"mode -> always-approve" in modes_seen[2] and b"mode -> ask" in modes_seen[3],
               "TUI Shift+Tab cycles plan -> auto -> always-approve -> ask")
 
-        # 1. Localhost model displayed as balllvin/Demo-35B & selectable
+        # 1. Localhost model displayed as balllvin/Demo-35B & selectable (no provider: prefix, no [via direct])
+        check(b"DASHBOARD" in out and b"[via direct]" not in out, "TUI top bar shows DASHBOARD and omits [via direct]")
         os.write(mfd, b"/model balllvin")
         floc = drain_pty(mfd, 0.25)
         out += floc
@@ -406,7 +500,8 @@ def test_tui_pty_smoke(bin_path, root):
         os.write(mfd, b"\r")
         floc2 = drain_pty(mfd, 0.25)
         out += floc2
-        check(b"model -> loc:balllvin/Demo-35B" in floc2, "TUI /model Enter selects localhost model")
+        check(b"model -> balllvin/Demo-35B" in floc2 and b"loc:balllvin" not in floc2,
+              "TUI /model Enter selects localhost model without loc: prefix")
 
         # 1b. Subagent effort checks available levels on target model
         os.write(mfd, b"/subagent-effort ")
@@ -470,7 +565,121 @@ def test_tui_pty_smoke(bin_path, root):
         os.write(mfd, b"\x1b")
         out += drain_pty(mfd, 0.15)
 
-        os.write(mfd, b"/help\r")
+        # 4. Top-right DASHBOARD button toggle & cross-project resume (even in empty cwd)
+        os.write(mfd, b"\x1b[<0;95;1M\x1b[<0;95;1m")
+        fdash = drain_pty(mfd, 0.3)
+        out += fdash
+        check(b"Dashboard" in fdash and b"decline-test" in fdash and b"No chats in this folder" in fdash and b"Resume in current folder" not in fdash,
+              "TUI top-right DASHBOARD click opens Dashboard in empty folder with cross-project sessions")
+        os.write(mfd, b"\x1b[<0;95;1M\x1b[<0;95;1m")
+        fdash_off = drain_pty(mfd, 0.2)
+        out += fdash_off
+        check(b"Search:" not in fdash_off, "TUI second DASHBOARD click toggles Dashboard off")
+        os.write(mfd, b"/resume\r")
+        fres_fb = drain_pty(mfd, 0.3)
+        out += fres_fb
+        check(b"No chats in this folder" in fres_fb and b"decline-test" in fres_fb,
+              "TUI /resume falls back to all folders when cwd has no chats")
+        os.write(mfd, b"\x1b")
+        out += drain_pty(mfd, 0.15)
+        os.write(mfd, b"\x1bOR")
+        fdash_f3 = drain_pty(mfd, 0.25)
+        out += fdash_f3
+        check(b"Dashboard" in fdash_f3, "TUI F3 opens Dashboard")
+        os.write(mfd, b"decline-test\r")
+        fres = drain_pty(mfd, 0.4)
+        out += fres
+        check(b"resumed session" in fres and b"resume failed" not in fres, "TUI Dashboard resumes session from another folder cleanly")
+
+        # Reset to fresh session on vision-capable localhost model in always-approve mode
+        os.write(mfd, b"/new\r")
+        out += drain_pty(mfd, 0.2)
+        os.write(mfd, b"/model balllvin\r")
+        out += drain_pty(mfd, 0.2)
+        os.write(mfd, b"/mode always-approve\r")
+        out += drain_pty(mfd, 0.2)
+
+        # 5. Image attachment via bracketed paste, unbracketed drag-drop, and typed path
+        os.write(mfd, f"\x1b[200~{esc_img_path}\x1b[201~".encode())
+        fimg1 = drain_pty(mfd, 0.25)
+        out += fimg1
+        check(b"attached image" in fimg1 and b"1 image attached" in fimg1 and b"img_tmp_dir" not in fimg1,
+              "TUI bracketed paste attaches image cleanly without leaking temp path")
+        os.write(mfd, f"{esc_img_path} ".encode())
+        fimg2 = drain_pty(mfd, 0.25)
+        out += fimg2
+        check(b"2 images attached" in fimg2, "TUI unbracketed drag-drop attaches second image")
+        os.write(mfd, b"/image clear\r")
+        fimg_clr = drain_pty(mfd, 0.2)
+        out += fimg_clr
+        check(b"attachments cleared" in fimg_clr, "TUI /image clear removes pending images")
+
+        # Slow-typed bare image path submit (must not trigger unknown command)
+        for ch in (esc_img_path + "\r").encode():
+            os.write(mfd, bytes([ch]))
+            time.sleep(0.002)
+        fimg3 = drain_pty(mfd, 0.6)
+        out += fimg3
+        check(b"unknown command" not in fimg3 and b"[attached image]" in fimg3,
+              "TUI bare image path submit attaches image instead of unknown command")
+
+        # 5b. PDF attachment via bracketed paste, /image clear, and bare submit
+        os.write(mfd, f"\x1b[200~{esc_pdf_path}\x1b[201~".encode())
+        fpdf1 = drain_pty(mfd, 0.25)
+        out += fpdf1
+        check(b"attached PDF" in fpdf1 and b"1 PDF attached" in fpdf1 and b"img_tmp_dir" not in fpdf1,
+              "TUI bracketed paste attaches PDF cleanly")
+        os.write(mfd, b"/image clear\r")
+        out += drain_pty(mfd, 0.2)
+        for ch in (esc_pdf_path + "\r").encode():
+            os.write(mfd, bytes([ch]))
+            time.sleep(0.002)
+        fpdf2 = drain_pty(mfd, 0.6)
+        out += fpdf2
+        check(b"unknown command" not in fpdf2 and b"[attached PDF]" in fpdf2,
+              "TUI bare PDF path submit attaches PDF instead of unknown command")
+
+        # 6. Prompt box cursor, Ctrl+A/End, Ctrl+E thinking toggle, Up/Down multiline + bottom, Option word edit, SGR click
+        os.write(mfd, b"alpha beta\x01X \x1b[F Z\r")
+        fcur1 = drain_pty(mfd, 0.6)
+        out += fcur1
+        check(b"X alpha beta Z" in fcur1 and b"expanded blocks" not in fcur1 and b"collapsed blocks" not in fcur1,
+              "TUI Ctrl+A and End edit line without toggling blocks")
+        os.write(mfd, b"\x05")
+        fce1 = drain_pty(mfd, 0.2)
+        os.write(mfd, b"\x05")
+        fce2 = drain_pty(mfd, 0.2)
+        out += fce1 + fce2
+        check(b"thinking collapsed" in fce1 and b"thinking expanded" in fce2,
+              "TUI Ctrl+E toggles thinking expanded/collapsed")
+
+        os.write(mfd, b"line1\x1b\rline2\x1b\rline3")
+        out += drain_pty(mfd, 0.15)
+        os.write(mfd, b"\x1b[A\x1b[A\x1b[B\x1b[B\x1b[B!\r")
+        fcur2 = drain_pty(mfd, 0.6)
+        out += fcur2
+        check(b"line3!" in fcur2, "TUI Up/Down navigates prompt lines and Down reaches bottom")
+
+        os.write(mfd, b"hello world\x1bbmy \x1bf\x1b\x7f\x15")
+        fword = drain_pty(mfd, 0.2)
+        out += fword
+        check(b"stashed draft" not in fword, "TUI Option+Left/Right/Backspace does not trigger Esc stash")
+
+        os.write(mfd, b"abcdef")
+        out += drain_pty(mfd, 0.15)
+        # Click column 7 on prompt input row (row 28 for 1-line prompt in 30-row terminal)
+        os.write(mfd, b"\x1b[<0;7;28M\x1b[<0;7;28m*\r")
+        fclk = drain_pty(mfd, 0.6)
+        out += fclk
+        check(b"ab*cdef" in fclk, "TUI SGR mouse click in prompt box positions cursor accurately")
+
+        # 7. /changelog works from workspace lacking CHANGELOG.md
+        os.write(mfd, b"/changelog\r")
+        fchg = drain_pty(mfd, 0.25)
+        out += fchg
+        check(b"v2.2.0" in fchg, "TUI /changelog displays release notes from any folder")
+
+        os.write(mfd, b"\x1b/help\r")
         out += drain_pty(mfd, 0.25)
         os.write(mfd, b"\x1b/quit\r")
         dl = time.time() + 4.0
@@ -489,6 +698,64 @@ def test_tui_pty_smoke(bin_path, root):
         os.close(mfd)
         rc = proc.wait(timeout=3)
     check(rc == 0 and len(out) > 100 and (b"\x1b[?1049l" in out or b"\x1b[?25h" in out), "TUI clean exit 0 & restore")
+
+    # 8. Dashboard works with zero saved sessions globally
+    empty_home, empty_ws = os.path.join(root, "tui_empty_home"), os.path.join(root, "tui_empty_ws")
+    os.makedirs(empty_home, exist_ok=True)
+    os.makedirs(empty_ws, exist_ok=True)
+    proc_e, mfd_e = spawn_tui_pty(bin_path, dict(make_env(empty_home), TERM="xterm-256color"), empty_ws, rows=30, cols=100)
+    try:
+        drain_pty(mfd_e, 0.4)
+        os.write(mfd_e, b"\x1bOR")
+        f_empty = drain_pty(mfd_e, 0.3)
+        check(b"Dashboard" in f_empty and b"No saved sessions yet" in f_empty and b"+ New session" in f_empty,
+              "TUI Dashboard works when zero sessions exist globally")
+        os.write(mfd_e, b"\r")
+        drain_pty(mfd_e, 0.15)
+        os.write(mfd_e, b"/quit\r")
+        drain_pty(mfd_e, 0.4)
+    finally:
+        os.close(mfd_e)
+        rc_e = proc_e.wait(timeout=3)
+    check(rc_e == 0, "TUI empty-global-sessions clean exit 0")
+
+    # 9. /resume restores failed-turn error notice + queued prompts in UI
+    q_ws = os.path.join(root, "tui_q_ws")
+    q_store = os.path.join(root, "tui_q_store")
+    os.makedirs(q_ws, exist_ok=True)
+    os.makedirs(q_store, exist_ok=True)
+    q_env = dict(make_env(home), TERM="xterm-256color", BS_SESSION_STORE=q_store)
+    r_qs = run_cmd(bin_path, ["-p", "decline-test", "--provider", "loc", "-m", "Demo-35B",
+                              "--permission-mode", "ask", "--output-format", "json"], env=q_env, cwd=q_ws)
+    q_sid = json.loads(r_qs.stdout or "{}").get("sessionId", "")
+    sfile = None
+    for dp, _, fns in os.walk(q_store):
+        if os.path.basename(dp) == q_sid and "session.v4.jsonl.zstd" in fns:
+            sfile = os.path.join(dp, "session.v4.jsonl.zstd")
+            break
+    if sfile and shutil.which("zstd"):
+        ev1 = json.dumps({"type": "turn/end", "seq": 99, "time": 1, "data": {"turn": 9, "reason": {"kind": "error", "code": "PROVIDER_ERROR", "message": "e2e resumed error"}}})
+        ev2 = json.dumps({"type": "session/queue", "seq": 100, "time": 2, "data": {"items": ["resumed queued task"]}})
+        z1 = subprocess.run(["zstd", "-q", "-c"], input=(ev1 + "\n").encode(), capture_output=True).stdout
+        z2 = subprocess.run(["zstd", "-q", "-c"], input=(ev2 + "\n").encode(), capture_output=True).stdout
+        with open(sfile, "ab") as sf:
+            sf.write(z1 + z2)
+        proc_q, mfd_q = spawn_tui_pty(bin_path, q_env, q_ws, rows=24, cols=100)
+        try:
+            fq = drain_pty(mfd_q, 0.5)
+            os.write(mfd_q, b"/resume\r")
+            fq += drain_pty(mfd_q, 0.3)
+            os.write(mfd_q, b"\r")
+            fq += drain_pty(mfd_q, 0.4)
+            check(b"e2e resumed error" in fq and b"resumed queued task" in fq,
+                  "TUI /resume restores error notice and queued prompt bar")
+            os.write(mfd_q, b"/quit\r")
+            drain_pty(mfd_q, 0.3)
+        finally:
+            os.close(mfd_q)
+            proc_q.wait(timeout=3)
+    else:
+        check(bool(sfile), "TUI /resume locates seeded session store file")
 
 
 BENCH_HELPER_C = r"""
@@ -594,7 +861,7 @@ def main():
         test_cli_parity(args.bin, root, mock.port)
         test_headless_and_interop(args.bin, args.baseline, root, mock.port)
         test_peerd_e2e(args.bin, root, mock.port)
-        test_tui_pty_smoke(args.bin, root)
+        test_tui_pty_smoke(args.bin, root, mock.port)
         test_benchmark(args.bin, args.baseline, root, mock.port)
     finally:
         mock.close()

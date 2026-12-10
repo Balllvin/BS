@@ -16,10 +16,8 @@ remote listeners are disabled. Outbound connections occur only to:
 3. **GitHub (`api.github.com` / `github.com`)** when checking for or downloading
    `bscode` releases (`bscode update`, or the optional daily notice). Disable the
    daily check with `auto_update = false` or `BSCODE_NO_UPDATE_CHECK=1`.
-4. **User-configured peers (`bscode peers` / `peerd`)** when explicitly paired or
-   invoked: `peerd` serves HTTPS (TLS) with SHA-256 certificate pinning,
-   constant-time bearer authentication, and a strict allowlist of local
-   loopback model server ports (falling back to user-configured SSH targets).
+4. **npm registry (`registry.npmjs.org`)** during `install.sh` or `bscode update`
+   when installing dependencies from `npm-shrinkwrap.json`.
 
 Run `/privacy` in the TUI at any time to inspect active endpoints and storage
 paths.
@@ -29,16 +27,14 @@ paths.
 - Saved keys live in `~/.bs/keys.json` with `0600` permissions inside `~/.bs`
   (`0700`). BS never silently reads `.env` files (use `bscode login --import-env`
   to import explicitly).
-- API keys are read in-process from `~/.bs/keys.json` and stripped from child
-  tool, shell, Python `run_code` (PTC), and MCP server environments via
-  `build_sanitized_env()`, so tool subprocesses cannot inspect them via `env`.
-- Provider custom headers are masked (`••••`) in `bscode config show` and peer
-  config exports; API keys live in `~/.bs/keys.json` (`0600`) and are excluded
-  from config output and child environments.
-- Sensitive paths (`~/.bs/keys.json`, `~/.bs/config.json`, `~/.bs/logs`,
-  `~/.bs/peerd-key.pem`, `~/.bs/peer-tokens.json`, `~/.bs/peer-sync-state.json`,
-  `~/.ssh`, `~/.aws`, browser profiles, `.env` files, and similar credential
-  locations) are hidden from the shell sandbox and refused by file tools.
+- API keys are passed to the harness over a private bridge pipe rather than
+  process environment variables, so tool subprocesses (`bash`, skills, MCP)
+  cannot inspect them via `env`.
+- Logs, stderr, and session transcripts redact bearer tokens and known key
+  prefixes.
+- Sensitive paths (`~/.bs/keys.json`, `~/.bs/logs`, `~/.ssh`, `~/.aws`, browser
+  profiles, `.env` files, and similar credential locations) are hidden from the
+  shell sandbox and refused by file tools.
 
 ## Sandbox & destructive command guard
 
@@ -54,16 +50,18 @@ paths.
   `eval`, `env`, `xargs`, `sudo`/`doas`, `nohup`, `timeout`, `nice`,
   `command`/`exec`/`builtin`, `find -exec`, `$(...)`, backticks, subshells,
   pipelines, and shell heredocs). Unparseable lines prompt for approval.
-- `/always-approve` prompts for confirmation with No preselected; `Shift+Tab`
-  cycles directly through `ask → plan → auto → always-approve`. Headless runs
-  refuse a saved `always-approve` setting unless explicitly passed via `--yolo` /
-  `--always-approve` / `--dangerously-skip-permissions`.
+- Every TUI transition into `always-approve` prompts for confirmation with No
+  preselected. Headless runs refuse a saved `always-approve` setting unless
+  explicitly passed via `--yolo` / `--always-approve` / `--dangerously-skip-permissions`.
 
 ## Reproducible installs & updates
 
-- `install.sh` and `bscode update` download the platform native binary, verify
-  `SHA256SUMS` before staging, smoke-test the binary, and atomically replace
-  the active installation.
+- `install.sh` and `bscode update` verify `SHA256SUMS` before unpacking, stage
+  into a temporary directory, and run `npm ci --omit=dev --ignore-scripts`
+  against the shipped `npm-shrinkwrap.json` so exact versions and integrity
+  hashes are enforced and no dependency lifecycle scripts run.
+- Every staged file is verified against the release manifest and smoke-tested
+  before replacing the active installation.
 - Audit any installed copy anytime with `bscode update --verify`.
 
 ## Known limitations
@@ -71,5 +69,12 @@ paths.
 - `always-approve`, `--sandbox off`, `sandbox_mode off`, and `!cmd` in the TUI
   are unsandboxed by design.
 - `auto` mode auto-approves destructive commands within the workspace sandbox.
+- On Linux Landlock, sensitive files created after a command starts inside an
+  already-granted folder are not retroactively hidden (bubblewrap does not have
+  this limitation).
+- Running with `BS_NO_BRIDGE=1` disables bridge-enforced network blocking and
+  path hiding (env scrubbing and file-tool checks remain active).
 - MCP servers run outside the shell sandbox with a scrubbed environment; only
   configure trusted servers.
+- The bridge plugin hooks internals of `@deepseek-ai/dsh` `0.2.2-rc.5`; run
+  `bscode doctor` after any backend change to verify bridge health.

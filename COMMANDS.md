@@ -16,8 +16,8 @@ keybindings, configuration keys, and environment variables.
 `Shift+Tab` cycles `ask` → `plan` → `auto` → `always-approve`. `dont-ask` is
 outside the ring and can be selected with `/dont-ask`, `/mode dont-ask`,
 `--permission-mode dont-ask`, or `bscode config set permission_mode dont-ask`.
-`/always-approve` asks for confirmation with No preselected; `Shift+Tab` cycles
-directly across the four modes.
+Leaving `plan` mode or entering `always-approve` in the TUI always asks for
+confirmation first with No preselected.
 
 In an approval dialog, typing goes into the prompt box and `Enter` queues it.
 Only a single `y`/`a`/`n` with no follow-up key within `approval_key_window_ms`
@@ -130,6 +130,7 @@ Headless JSON errors carry structured `code` values (`PAYMENT_REQUIRED`,
 - `/fallback [a,b|none|default] [--project]` — configure fallback chain
 - `/subagents [inherit|<model>|options ...] [--project|--session]` — configure subagent models
 - `/subagent-effort [inherit|<level>|options ...] [--project|--session]` — configure subagent reasoning effort
+- `/subagent-view` (shortcut `Ctrl+G`) — open full-screen subagent viewer (`[ <- Back ]`, `[ < Prev ]`/`[ Next > ]`)
 - `/max-agents [<n>|off] [--project|--session]` (aliases `/maxagents`, `/concurrency`, `/parallel`) — cap total live agents
 - `/resume` — resume a saved session
 - `/new` (aliases `/clear`, `/home`, `/welcome`) — start a fresh session
@@ -155,7 +156,9 @@ Headless JSON errors carry structured `code` values (`PAYMENT_REQUIRED`,
 - `/skills` — list bundled, user, and project skills
 - `/transcript` (alias `/log`) — open full conversation viewer
 - `/find <text>` — search the transcript
-- `/queue` — inspect queued prompts
+- `/bg` (aliases `/jobs`, `/bg-jobs`) — inspect running or finished background commands and timers
+- `/thinking` — toggle thinking block expansion (`Ctrl+E`)
+- `/queue [send|edit <N>|cancel <N>|clear]` — inspect, edit, cancel, clear, or manually resume queued prompts
 - `/privacy` — show data egress and storage summary
 - `/docs [readme|commands|security|changelog|credits]` — view bundled documentation
 - `/tutorial` — show quick tips
@@ -194,10 +197,10 @@ or `--project` to write project-scoped overrides to `.bs/config.json`.
 | `subagent_effort`, `subagent_effort_options` | Subagent effort routing (`--project`) |
 | `max_subagents` | Max concurrent child subagents (default `40`) |
 | `max_agents` | Cap total live agents including main (`0` = off, `1` = no delegation, `--project`) |
-| `max_steps` | Max tool calls per turn (default `200`, `0` = unlimited) |
+| `max_steps` | Max tool calls per turn (default `200`, auto-extends on active recovery) |
 | `max_repeat_tool_calls` | Loop guard on identical tool calls (default `5`, `0` = off) |
-| `compact_threshold` | Context fill percent triggering compaction (`0` = disabled) |
-| `kv_cache_ttl` | Hours before expiring saved KV-cache slot files in `~/.bs/kv-cache` (default `24`, `0` = keep) |
+| `compact_threshold` | Context fill percent triggering compaction (default `85`) |
+| `kv_cache_ttl` | Hours before expiring saved KV-cache slot files in `~/.bs/kv-cache` (default `12`, `0` = keep) |
 | `agents_skills` | Load `~/.agents/skills` and `.agents/skills` (default `false`) |
 | `rules` | Extra system-prompt instructions |
 | `show_thinking_blocks` | Show thinking blocks in the TUI (default `true`) |

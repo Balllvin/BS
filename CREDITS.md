@@ -9,23 +9,23 @@ BS stands on other people's work. Thank you.
 - What BS inspired: the look and layout of the Grok Build TUI — the night
   color palette ("bsnight"), the welcome card, the prompt box, the top and
   status bars, mode badge colors, and transcript glyphs.
-- Implementation: BS does not ship any upstream Grok Build source code;
-  `src/tui.c` is a from-scratch C11 ANSI/VT100 implementation.
+- Implementation: BS does not ship any upstream Rust source code; `src/tui/` is
+  a TypeScript/Ink implementation built from scratch.
 
-## Session format & agent harness design: DeepSeek Harness
+## Agent backend: DeepSeek Harness
 
 - Source: https://github.com/deepseek-ai/deepseek-harness
+- Package: `@deepseek-ai/dsh` (used as an unmodified npm dependency)
 - License: MIT, Copyright (c) 2026 DeepSeek
-- What BS uses: compatibility with the DeepSeek Harness v4 multi-frame zstd
-  session log format and tool/subagent conventions. BS is not affiliated with or
-  endorsed by DeepSeek.
+- What BS uses: the agent loop, tools (shell, read, edit, write, grep, glob,
+  web search and fetch, todos, subagents, skills), the sandbox and approval
+  policy, session storage, and the Agent Client Protocol (ACP) server. BS is
+  built on DeepSeek Harness and is not affiliated with or endorsed by DeepSeek.
 
 ## Libraries
 
-Pure C11 standard library (`libc`, `libm`, `libpthread`, `libdl`) with zero
-build-time third-party dependencies; OpenSSL 3 (`libssl` / `libcrypto`) and
-`libzstd` are loaded lazily via `dlopen` only when TLS/HTTPS or compressed
-sessions are used.
+Ink and React (MIT), the Agent Client Protocol TypeScript SDK (Apache-2.0),
+js-yaml (MIT), string-width (MIT), TypeScript (Apache-2.0).
 
 ## License texts
 

@@ -14,9 +14,9 @@ const dry = args.includes('--dry-run');
 const pre = args.includes('--prerelease');
 const repo = args.includes('--repo') ? args[args.indexOf('--repo') + 1] : 'Balllvin/BS';
 
-const bsHeader = readFileSync(join(root, 'src', 'bs.h'), 'utf8');
+const bsHeader = readFileSync(join(root, 'src', 'bs_types.h'), 'utf8');
 const vm = /^#define\s+BS_VERSION\s+"([^"]+)"/m.exec(bsHeader);
-if (!vm) throw new Error('BS_VERSION not found in src/bs.h');
+if (!vm) throw new Error('BS_VERSION not found in src/bs_types.h');
 const v = vm[1];
 const tag = `v${v}`;
 

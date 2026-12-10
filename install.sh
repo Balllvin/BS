@@ -52,6 +52,10 @@ if [ "$LOCAL_INSTALL" = 1 ]; then
   GOT_V="$(BSCODE_NO_UPDATE_CHECK=1 "$tmp_bin" --version)" || { rm -f "$tmp_bin"; die "smoke test failed"; }
   rm -f "$BIN_DIR/bscode"
   mv -f "$tmp_bin" "$BIN_DIR/bscode"
+  mkdir -p "$HOME/.bs/docs"
+  for doc in CHANGELOG.md COMMANDS.md README.md SECURITY.md CREDITS.md; do
+    [ -f "$here/$doc" ] && cp "$here/$doc" "$HOME/.bs/docs/$doc"
+  done
   cleanup_legacy_node
   say "installed local build: $GOT_V ($(ls -lh "$BIN_DIR/bscode" | awk '{print $5}'))"
   exit 0

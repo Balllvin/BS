@@ -2,13 +2,11 @@ CC ?= cc
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
-SRCS := src/cli.c src/agent.c src/util.c src/zstd_wrap.c src/tls_http.c \
-        src/config.c src/guard.c src/sandbox.c src/sessions.c \
-        src/tools.c src/mcp.c src/llm.c src/update.c \
-        src/peerd.c src/peers.c src/tui.c
+SRCS := $(sort $(wildcard src/core/*.c src/net/*.c src/agent/*.c src/tools/*.c src/tui/*.c src/cli/*.c))
 OBJS := $(SRCS:src/%.c=build/%.o)
-LIB_SRCS := $(filter-out src/cli.c,$(SRCS))
+LIB_SRCS := $(filter-out src/cli/cli_main.c,$(SRCS))
 LIB_OBJS := $(LIB_SRCS:src/%.c=build/%.o)
+HEADERS := $(wildcard src/*.h src/*/*.h)
 
 ifeq ($(UNAME_S),Darwin)
   LTO_FLAG    := -flto
@@ -22,18 +20,20 @@ else
   POST_LINK   := true
 endif
 
-CFLAGS_BASE := -std=c11 -Wall -Wextra -Wshadow -Wno-unused-parameter -Isrc
+CFLAGS_BASE := -std=c11 -Wall -Wextra -Wshadow -Wno-unused-parameter -Isrc -Isrc/tools -Isrc/tui
 CFLAGS_REL  := $(CFLAGS_BASE) -Os $(LTO_FLAG) -ffunction-sections -fdata-sections -fomit-frame-pointer
 CFLAGS_DBG  := $(CFLAGS_BASE) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+TEST_LIBS   := -lm $(if $(filter Linux,$(UNAME_S)),-ldl -lpthread,-lpthread)
 
-.PHONY: all clean test asan bench brand-check
+.PHONY: all clean test asan check-structure bench brand-check
 
 all: build/bscode
 
 build:
-	mkdir -p build
+	mkdir -p build build/core build/net build/agent build/tools build/tui build/cli
 
-build/%.o: src/%.c src/bs.h | build
+build/%.o: src/%.c $(HEADERS) | build
+	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_REL) -c $< -o $@
 
 build/bscode: $(OBJS) | build
@@ -41,11 +41,20 @@ build/bscode: $(OBJS) | build
 	@$(POST_LINK)
 	@ls -lh build/bscode
 
-test: $(LIB_SRCS) tests/test_bscode.c src/bs.h | build
-	$(CC) $(CFLAGS_BASE) -O2 -DBSCODE_TEST $(LIB_SRCS) tests/test_bscode.c -o build/test_bscode -lm $(if $(filter Linux,$(UNAME_S)),-ldl -lpthread,-lpthread)
-	./build/test_bscode
+check-structure:
+	python3 scripts/check_structure.py
 
-asan: $(LIB_SRCS) tests/test_bscode.c src/bs.h | build
+test: check-structure $(LIB_SRCS) tests/test_bscode.c tests/test_bgjobs.c tests/test_screen.c tests/test_markdown.c $(HEADERS) | build
+	$(CC) $(CFLAGS_BASE) -O2 -DBSCODE_TEST $(LIB_SRCS) tests/test_bscode.c -o build/test_bscode $(TEST_LIBS)
+	./build/test_bscode
+	$(CC) $(CFLAGS_BASE) -O2 $(LIB_SRCS) tests/test_bgjobs.c -o build/test_bgjobs $(TEST_LIBS)
+	./build/test_bgjobs
+	$(CC) $(CFLAGS_BASE) -O2 $(LIB_SRCS) tests/test_screen.c -o build/test_screen $(TEST_LIBS)
+	./build/test_screen
+	$(CC) $(CFLAGS_BASE) -O2 $(LIB_SRCS) tests/test_markdown.c -o build/test_markdown $(TEST_LIBS)
+	./build/test_markdown
+
+asan: $(LIB_SRCS) tests/test_bscode.c $(HEADERS) | build
 	$(CC) $(CFLAGS_DBG) -DBSCODE_TEST $(LIB_SRCS) tests/test_bscode.c -o build/test_bscode_asan $(LDFLAGS_DBG)
 	./build/test_bscode_asan
 
