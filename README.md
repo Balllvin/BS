@@ -195,3 +195,5 @@ Repository layout & invariants:
 
 Licensed under the [MIT License](LICENSE). See [CREDITS.md](CREDITS.md),
 [NOTICE](NOTICE), and `licenses/third-party/` for third-party attributions.
+
+Additional license: [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE-MITNC) ([source](https://github.com/the-shop/mitnc)).
