@@ -25,10 +25,8 @@ void buf_printf(Buf *b, const char *fmt, ...) {
 char *buf_take(Buf *b, size_t *out_len) {
     if (!b) return NULL;
     if (out_len) *out_len = b->len;
-    char *res = b->data ? b->data : (char *)malloc(1);
-    if (!res) abort();
-    res[b->len] = '\0'; *b = (Buf){0};
-    return res;
+    char *res = b->data ? b->data : (char *)malloc(1); if (!res) abort();
+    res[b->len] = '\0'; *b = (Buf){0}; return res;
 }
 
 void arena_init(Arena *a, size_t block_size) { if (a) *a = (Arena){ NULL, block_size ? block_size : 4096 }; }
@@ -50,10 +48,8 @@ char *arena_strdup(Arena *a, const char *s) { return (a && s) ? arena_strndup(a,
 
 char *arena_strndup(Arena *a, const char *s, size_t n) {
     if (!a || !s) return NULL;
-    char *p = (char *)arena_alloc(a, n + 1);
-    if (n > 0) memcpy(p, s, n);
-    p[n] = '\0';
-    return p;
+    char *p = (char *)arena_alloc(a, n + 1); if (n > 0) memcpy(p, s, n);
+    p[n] = '\0'; return p;
 }
 
 /* ---------- Time, Filesystem & Path Helpers ---------- */
@@ -73,8 +69,7 @@ void format_iso_utc(uint64_t ms, char out[32]) {
 
 static int mkdir_one(const char *dir, mode_t mode) {
     if (mkdir(dir, mode) == 0) return 0; else if (errno != EEXIST) return -1;
-    struct stat st; if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) { errno = ENOTDIR; return -1; }
-    return 0;
+    struct stat st; return (stat(dir, &st) == 0 && S_ISDIR(st.st_mode)) ? 0 : (errno = ENOTDIR, -1);
 }
 
 int ensure_dir_p(const char *path, mode_t mode) {
@@ -107,15 +102,10 @@ int write_atomic(const char *path, const void *data, size_t len, mode_t mode) {
     } else snprintf(tmpl, sizeof(tmpl), ".bs.tmp.XXXXXX");
     int fd = mkstemp(tmpl);
     if (fd < 0) return -1;
-    const uint8_t *p = (const uint8_t *)data;
-    for (size_t w = 0; w < len; ) {
-        ssize_t r = write(fd, p + w, len - w);
-        if (r > 0) w += (size_t)r; else if (r >= 0 || errno != EINTR) goto fail;
-    }
+    if (len > 0 && bs_write_all_fd(fd, data, len) != 0) goto fail;
     if (fchmod(fd, mode) != 0 || (fsync(fd) != 0 && errno != EINVAL)) goto fail;
-    if (close(fd) != 0) { fd = -1; goto fail; }
-    fd = -1;
-    if (rename(tmpl, path) != 0) goto fail;
+    int crc = close(fd); fd = -1;
+    if (crc != 0 || rename(tmpl, path) != 0) goto fail;
     return 0;
 fail: { int e = errno; if (fd >= 0) close(fd); unlink(tmpl); errno = e; return -1; }
 }
@@ -205,8 +195,8 @@ bool find_in_path(const char *name, char *out, size_t out_cap) {
 
 int set_file_mtime_ms(const char *path, uint64_t mtime_ms) {
     if (!path) { errno = EINVAL; return -1; }
-    struct timespec times[2] = { { 0, UTIME_OMIT }, { (time_t)(mtime_ms / 1000ULL), (long)((mtime_ms % 1000ULL) * 1000000ULL) } };
-    return utimensat(AT_FDCWD, path, times, 0);
+    struct timespec ts[2] = { { 0, UTIME_OMIT }, { (time_t)(mtime_ms / 1000ULL), (long)((mtime_ms % 1000ULL) * 1000000ULL) } };
+    return utimensat(AT_FDCWD, path, ts, 0);
 }
 
 /* ---------- Glob & String Helpers ---------- */
@@ -273,7 +263,7 @@ void trim_ascii(char *s) {
 char *bs_strdup(const char *s) { if (!s) return NULL; size_t len = strlen(s); char *p = (char *)malloc(len + 1); return p ? (char *)memcpy(p, s, len + 1) : NULL; }
 void str_list_free(char **items, size_t n) { if (items) { for (size_t i = 0; i < n; i++) free(items[i]); free(items); } }
 
-bool bs_fast_memmem_ci(const char *hay, size_t hlen, const char *needle, size_t nlen) {
+const char *bs_memmem_ci(const char *hay, size_t hlen, const char *needle, size_t nlen) {
     static const uint8_t TOLOW[256] = {
         0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1a,0x1b,0x1c,0x1d,0x1e,0x1f,
         0x20,0x21,0x22,0x23,0x24,0x25,0x26,0x27,0x28,0x29,0x2a,0x2b,0x2c,0x2d,0x2e,0x2f,0x30,0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x3e,0x3f,
@@ -284,33 +274,35 @@ bool bs_fast_memmem_ci(const char *hay, size_t hlen, const char *needle, size_t 
         0xc0,0xc1,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xcb,0xcc,0xcd,0xce,0xcf,0xd0,0xd1,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xdb,0xdc,0xdd,0xde,0xdf,
         0xe0,0xe1,0xe2,0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xeb,0xec,0xed,0xee,0xef,0xf0,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9,0xfa,0xfb,0xfc,0xfd,0xfe,0xff
     };
-    if (nlen == 0) return true;
-    if (!hay || !needle || nlen > hlen) return false;
+    if (nlen == 0) return hay;
+    if (!hay || !needle || nlen > hlen) return NULL;
     const uint8_t *h = (const uint8_t *)hay, *nd = (const uint8_t *)needle;
     if (nlen == 1) {
         uint8_t c0 = TOLOW[nd[0]];
-        if (c0 < 'a' || c0 > 'z') return memchr(h, (int)c0, hlen) != NULL;
-        for (size_t i = 0; i < hlen; i++) if ((uint8_t)(h[i] | 0x20U) == c0) return true;
-        return false;
+        if (c0 < 'a' || c0 > 'z') return (const char *)memchr(h, (int)c0, hlen);
+        for (size_t i = 0; i < hlen; i++) if ((uint8_t)(h[i] | 0x20U) == c0) return hay + i;
+        return NULL;
     }
-    size_t skip[256];
+    size_t skip[256], last = nlen - 1;
     for (size_t i = 0; i < 256; i++) skip[i] = nlen;
-    for (size_t i = 0; i < nlen - 1; i++) {
-        uint8_t lc = TOLOW[nd[i]];
-        skip[lc] = nlen - 1 - i;
-        if (lc >= 'a' && lc <= 'z') skip[lc - 32] = nlen - 1 - i;
-    }
-    size_t last = nlen - 1; uint8_t last_lc = TOLOW[nd[last]];
+    for (size_t i = 0; i < last; i++) { uint8_t lc = TOLOW[nd[i]]; skip[lc] = last - i; if (lc >= 'a' && lc <= 'z') skip[lc - 32] = last - i; }
+    uint8_t last_lc = TOLOW[nd[last]];
     for (size_t pos = 0; pos <= hlen - nlen; ) {
         uint8_t hc = h[pos + last];
-        if (TOLOW[hc] == last_lc) {
-            size_t j = last;
-            while (j > 0 && TOLOW[h[pos + j - 1]] == TOLOW[nd[j - 1]]) j--;
-            if (j == 0) return true;
-        }
+        if (TOLOW[hc] == last_lc) { size_t j = last; while (j > 0 && TOLOW[h[pos + j - 1]] == TOLOW[nd[j - 1]]) j--; if (j == 0) return hay + pos; }
         pos += skip[hc];
     }
-    return false;
+    return NULL;
+}
+
+const char *bs_sniff_media_mime(const uint8_t *u, size_t n) {
+    if (!u) return NULL;
+    if (n >= 8 && !memcmp(u, "\x89PNG\r\n\x1a\n", 8)) return "image/png";
+    if (n >= 3 && u[0] == 0xff && u[1] == 0xd8 && u[2] == 0xff) return "image/jpeg";
+    if (n >= 6 && (!memcmp(u, "GIF87a", 6) || !memcmp(u, "GIF89a", 6))) return "image/gif";
+    if (n >= 12 && !memcmp(u, "RIFF", 4) && !memcmp(u + 8, "WEBP", 4)) return "image/webp";
+    if (n >= 5 && !memcmp(u, "%PDF-", 5)) return "application/pdf";
+    return NULL;
 }
 
 /* ---------- FIPS 180-4 SHA-256 ---------- */
@@ -339,11 +331,7 @@ static void sha256_transform(Sha256Ctx *ctx, const uint8_t block[64]) {
     for (int i = 0; i < 8; i++) ctx->state[i] += s[i];
 }
 
-static void sha256_init(Sha256Ctx *ctx) {
-    static const uint32_t IV[8] = { 0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU, 0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U };
-    *ctx = (Sha256Ctx){0}; memcpy(ctx->state, IV, sizeof(IV));
-}
-
+static void sha256_init(Sha256Ctx *ctx) { static const uint32_t IV[8] = { 0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU, 0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U }; *ctx = (Sha256Ctx){0}; memcpy(ctx->state, IV, sizeof(IV)); }
 static void sha256_update(Sha256Ctx *ctx, const void *data, size_t len) {
     const uint8_t *in = (const uint8_t *)data; ctx->bitlen += (uint64_t)len * 8ULL;
     while (len > 0) {
@@ -379,23 +367,17 @@ int sha256_file_hex(const char *path, char out[65]) {
 
 /* ---------- Encoding, Random & Constant-Time ---------- */
 
-static int hex_val(char c) { return (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1; }
+int bs_hex_val(char c) { return (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1; }
 void hex_encode(const uint8_t *in, size_t n, char *out) { if (!out) return; static const char hx[] = "0123456789abcdef"; for (size_t i = 0; i < n; i++) { out[i * 2] = hx[(in[i] >> 4) & 0xf]; out[i * 2 + 1] = hx[in[i] & 0xf]; } out[n * 2] = '\0'; }
 
 bool hex_decode(const char *hex, uint8_t *out, size_t out_n) {
     if (!hex || (out_n > 0 && !out) || strlen(hex) != out_n * 2) return false;
-    for (size_t i = 0; i < out_n; i++) {
-        int hi = hex_val(hex[i * 2]), lo = hex_val(hex[i * 2 + 1]);
-        if (hi < 0 || lo < 0) return false;
-        out[i] = (uint8_t)((hi << 4) | lo);
-    }
+    for (size_t i = 0; i < out_n; i++) { int hi = bs_hex_val(hex[i * 2]), lo = bs_hex_val(hex[i * 2 + 1]); if (hi < 0 || lo < 0) return false; out[i] = (uint8_t)((hi << 4) | lo); }
     return true;
 }
-
 bool ct_eq(const char *a, const char *b) {
     if (!a || !b) return a == b;
-    size_t la = strlen(a), lb = strlen(b), n = la < lb ? la : lb;
-    volatile uint8_t diff = (la != lb) ? 1U : 0U;
+    size_t la = strlen(a), lb = strlen(b), n = la < lb ? la : lb; volatile uint8_t diff = (la != lb) ? 1U : 0U;
     for (size_t i = 0; i < n; i++) diff |= (uint8_t)((uint8_t)a[i] ^ (uint8_t)b[i]);
     return diff == 0;
 }
@@ -412,18 +394,12 @@ void b64_encode(const uint8_t *in, size_t n, Buf *out) {
 }
 
 static int b64_char_val(unsigned char c) {
-    if (c >= 'A' && c <= 'Z') return c - 'A';
-    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-    if (c >= '0' && c <= '9') return c - '0' + 52;
-    return (c == '+' || c == '-') ? 62 : (c == '/' || c == '_') ? 63 : -1;
+    return (c >= 'A' && c <= 'Z') ? c - 'A' : (c >= 'a' && c <= 'z') ? c - 'a' + 26 : (c >= '0' && c <= '9') ? c - '0' + 52 : (c == '+' || c == '-') ? 62 : (c == '/' || c == '_') ? 63 : -1;
 }
-
 static bool b64_emit(Buf *out, const int q[4]) {
     if (q[0] < 0 || q[1] < 0) return false;
     uint32_t v = ((uint32_t)q[0] << 18) | ((uint32_t)q[1] << 12) | ((uint32_t)(q[2] >= 0 ? q[2] : 0) << 6) | (uint32_t)(q[3] >= 0 ? q[3] : 0);
-    buf_push_c(out, (char)((v >> 16) & 0xff));
-    if (q[2] >= 0) buf_push_c(out, (char)((v >> 8) & 0xff));
-    if (q[3] >= 0) buf_push_c(out, (char)(v & 0xff));
+    buf_push_c(out, (char)((v >> 16) & 0xff)); if (q[2] >= 0) buf_push_c(out, (char)((v >> 8) & 0xff)); if (q[3] >= 0) buf_push_c(out, (char)(v & 0xff));
     return true;
 }
 
@@ -458,8 +434,30 @@ void gen_uuid_v4(char out[37]) {
 }
 void gen_random_hex(size_t bytes, char *out) {
     if (!out) return;
-    uint8_t sbuf[128], *buf = bytes <= sizeof(sbuf) ? sbuf : (uint8_t *)malloc(bytes);
-    if (!buf) abort();
-    read_urandom(buf, bytes); hex_encode(buf, bytes, out);
-    if (buf != sbuf) free(buf);
+    uint8_t sbuf[128], *buf = bytes <= sizeof(sbuf) ? sbuf : (uint8_t *)malloc(bytes); if (!buf) abort();
+    read_urandom(buf, bytes); hex_encode(buf, bytes, out); if (buf != sbuf) free(buf);
+}
+uint64_t now_mono_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L); }
+int bs_write_all_fd(int fd, const void *data, size_t len) {
+    const char *p = (const char *)data;
+    for (size_t off = 0; off < len; ) {
+        ssize_t w = write(fd, p + off, len - off);
+        if (w <= 0) { if (w < 0 && errno == EINTR) continue; if (!w) errno = EIO; return -1; }
+        off += (size_t)w;
+    }
+    return 0;
+}
+bool bs_is_valid_utf8(const char *s, size_t len) {
+    if (!s) return len == 0;
+    for (size_t i = 0; i < len; ) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x80) { i++; continue; }
+        size_t n = (c >= 0xC2 && c <= 0xDF) ? 2 : (c >= 0xE0 && c <= 0xEF) ? 3 : (c >= 0xF0 && c <= 0xF4) ? 4 : 0;
+        if (!n || i + n > len) return false;
+        for (size_t k = 1; k < n; k++) if (((unsigned char)s[i + k] & 0xC0) != 0x80) return false;
+        if (n == 3 && ((c == 0xE0 && (unsigned char)s[i + 1] < 0xA0) || (c == 0xED && (unsigned char)s[i + 1] > 0x9F))) return false;
+        if (n == 4 && ((c == 0xF0 && (unsigned char)s[i + 1] < 0x90) || (c == 0xF4 && (unsigned char)s[i + 1] > 0x8F))) return false;
+        i += n;
+    }
+    return true;
 }

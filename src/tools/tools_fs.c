@@ -8,27 +8,15 @@
 #define GREP_MAX_HITS  200
 
 static int parent_dir_ensure(const char *abs_path) {
-    char p[PATH_MAX];
-    snprintf(p, sizeof(p), "%s", abs_path);
-    char *sl = strrchr(p, '/');
-    if (!sl || sl == p) return 0;
-    *sl = '\0';
-    return ensure_dir_p(p, 0755);
+    char p[PATH_MAX]; snprintf(p, sizeof(p), "%s", abs_path);
+    char *sl = strrchr(p, '/'); if (!sl || sl == p) return 0;
+    *sl = '\0'; return ensure_dir_p(p, 0755);
 }
 
 static size_t count_lines(const char *s) {
     if (!s || !s[0]) return 0;
-    size_t n = 0;
-    for (const char *p = s; *p; p++) if (*p == '\n') n++;
+    size_t n = 0; for (const char *p = s; *p; p++) if (*p == '\n') n++;
     return n + (s[strlen(s) - 1] != '\n' ? 1 : 0);
-}
-
-static bool sniff_is_image(const unsigned char *u, size_t n) {
-    if (n >= 8 && !memcmp(u, "\x89PNG\r\n\x1a\n", 8)) return true;
-    if (n >= 3 && u[0] == 0xFF && u[1] == 0xD8 && u[2] == 0xFF) return true;
-    if (n >= 6 && (!memcmp(u, "GIF87a", 6) || !memcmp(u, "GIF89a", 6))) return true;
-    if (n >= 12 && !memcmp(u, "RIFF", 4) && !memcmp(u + 8, "WEBP", 4)) return true;
-    return false;
 }
 
 static bool sniff_is_binary(const unsigned char *u, size_t n) {
@@ -56,9 +44,9 @@ int tools_read(ToolContext *ctx, const Json *args, Buf *out) {
     size_t pn = fread(peek, 1, sizeof(peek), fp);
     struct stat st;
     long long fsz = (stat(abs, &st) == 0) ? (long long)st.st_size : (long long)pn;
-    if (sniff_is_image(peek, pn)) {
-        fclose(fp);
-        snprintf(ctx->last_screenshot, sizeof(ctx->last_screenshot), "%s", abs);
+    const char *mime = bs_sniff_media_mime(peek, pn);
+    if (mime && !strncmp(mime, "image/", 6)) {
+        fclose(fp); snprintf(ctx->last_screenshot, sizeof(ctx->last_screenshot), "%s", abs);
         buf_printf(out, "[image attached for visual inspection: %s (%lld bytes)]", tools_rel_or_abs(ctx, abs), fsz);
         return 0;
     }
@@ -87,9 +75,9 @@ int tools_read(ToolContext *ctx, const Json *args, Buf *out) {
         if (has_nl) { lineno++; at_sol = true; } else at_sol = false;
     }
     fclose(fp);
-    if (!at_sol && lineno >= (size_t)off && emitted < (size_t)lim && out->len < READ_MAX_BYTES) {
-        buf_push_c(out, '\n');
-    }
+    if (!at_sol && lineno >= (size_t)off && emitted < (size_t)lim && out->len < READ_MAX_BYTES) buf_push_c(out, '\n');
+    size_t total_lines = at_sol ? (lineno - 1) : lineno;
+    if (out->len == 0 && !more && (size_t)off > total_lines) buf_printf(out, "[EOF: file has %zu lines]", total_lines);
     if (more) buf_puts(out, "... (truncated)\n");
     return 0;
 }
@@ -131,18 +119,10 @@ int tools_edit(ToolContext *ctx, const Json *args, Buf *out, bool *out_declined)
     const char *new_s = json_str(args, "new_string", json_str(args, "new_str", NULL));
     bool rep_all = json_bool(args, "replace_all", false);
     char abs[PATH_MAX];
-    if (!raw || !raw[0] || !old_s || !new_s) {
-        buf_puts(out, "edit requires path, old_string, new_string");
-        return -1;
-    }
+    if (!raw || !raw[0] || !old_s || !new_s) { buf_puts(out, "edit requires path, old_string, new_string"); return -1; }
     if (tools_resolve_and_check(ctx, raw, abs, sizeof(abs), out) != 0) return -1;
-    Buf before, after, preview;
-    buf_init(&before); buf_init(&after); buf_init(&preview);
-    if (read_file_buf(abs, 8U * 1024U * 1024U, &before) != 0) {
-        buf_free(&before);
-        buf_printf(out, "edit %s: %s", abs, strerror(errno));
-        return -1;
-    }
+    Buf before, after, preview; buf_init(&before); buf_init(&after); buf_init(&preview);
+    if (read_file_buf(abs, 8U * 1024U * 1024U, &before) != 0) { buf_free(&before); buf_printf(out, "edit %s: %s", abs, strerror(errno)); return -1; }
     const char *src = before.data ? before.data : "";
     const char *hit = old_s[0] ? strstr(src, old_s) : NULL;
     if (!hit) { buf_free(&before); buf_printf(out, "old_string not found in %s", abs); return -1; }
@@ -184,14 +164,10 @@ static const char *next_line(const char *p, char *buf, size_t cap) {
 }
 
 static int patch_update_file(const char *abs, const char **cursor, Buf *out) {
-    Buf text;
-    buf_init(&text);
-    if (read_file_buf(abs, 8U * 1024U * 1024U, &text) != 0) {
-        buf_free(&text);
-        buf_printf(out, "read %s: %s", abs, strerror(errno));
-        return -1;
-    }
+    Buf text; buf_init(&text);
+    if (read_file_buf(abs, 8U * 1024U * 1024U, &text) != 0) { buf_free(&text); buf_printf(out, "read %s: %s", abs, strerror(errno)); return -1; }
     char line[8192];
+    size_t hunks = 0;
     while (**cursor && strncmp(*cursor, "*** ", 4) != 0) {
         const char *nxt = next_line(*cursor, line, sizeof(line));
         if (!nxt) break;
@@ -230,10 +206,17 @@ static int patch_update_file(const char *abs, const char **cursor, Buf *out) {
             buf_puts(&nx, pos + ob.len);
             buf_free(&text);
             text = nx;
+            hunks++;
         } else if (ns[0]) {
             buf_puts(&text, ns);
+            hunks++;
         }
         buf_free(&ob); buf_free(&nb);
+    }
+    if (hunks == 0) {
+        buf_free(&text);
+        buf_printf(out, "patch for %s contained no valid @@ hunks", abs);
+        return -1;
     }
     int rc = write_atomic(abs, text.data ? text.data : "", text.len, 0644);
     buf_free(&text);
@@ -248,6 +231,7 @@ int tools_apply_patch(ToolContext *ctx, const Json *args, Buf *out, bool *out_de
     buf_init(&summary);
     char line[8192], abs[PATH_MAX];
     int rc = 0;
+    size_t applied_ops = 0;
     while (rc == 0 && (p = next_line(p, line, sizeof(line))) != NULL) {
         int kind = !strncmp(line, "*** Add File: ", 14) ? 1
                  : !strncmp(line, "*** Delete File: ", 17) ? 2
@@ -273,19 +257,24 @@ int tools_apply_patch(ToolContext *ctx, const Json *args, Buf *out, bool *out_de
                 rc = -1;
             } else {
                 buf_printf(&summary, "Created %s\n", raw);
+                applied_ops++;
             }
             buf_free(&c);
         } else if (kind == 2) {
             if (unlink(abs) != 0) { buf_printf(out, "delete %s: %s", raw, strerror(errno)); rc = -1; }
-            else buf_printf(&summary, "Deleted %s\n", raw);
+            else { buf_printf(&summary, "Deleted %s\n", raw); applied_ops++; }
         } else {
             if (patch_update_file(abs, &p, out) != 0) rc = -1;
-            else buf_printf(&summary, "Updated %s\n", raw);
+            else { buf_printf(&summary, "Updated %s\n", raw); applied_ops++; }
         }
     }
     if (rc == 0) {
-        if (summary.len) buf_push(out, summary.data, summary.len);
-        else buf_puts(out, "patch applied");
+        if (applied_ops == 0) {
+            buf_puts(out, "apply_patch applied 0 edits: expected *** Begin Patch format (*** Add File: / *** Update File: / *** Delete File: with @@ hunks)");
+            rc = -1;
+        } else {
+            buf_push(out, summary.data, summary.len);
+        }
     }
     buf_free(&summary);
     return rc;
@@ -303,13 +292,10 @@ static void walk_dir_rec(const ToolContext *ctx, const char *dir, const char *re
         const char *nm = ent->d_name;
         char full[PATH_MAX], rel[PATH_MAX];
         if (!strcmp(nm, ".") || !strcmp(nm, "..") ||
-            !tools_path_join2(full, sizeof(full), dir, nm) ||
+            !bs_path_join2(full, sizeof(full), dir, nm) ||
             hidden_paths_match(&ctx->hidden, full)) continue;
-        if (rel_prefix[0]) {
-            if (!tools_path_join2(rel, sizeof(rel), rel_prefix, nm)) continue;
-        } else {
-            snprintf(rel, sizeof(rel), "%s", nm);
-        }
+        if (rel_prefix[0]) { if (!bs_path_join2(rel, sizeof(rel), rel_prefix, nm)) continue; }
+        else snprintf(rel, sizeof(rel), "%s", nm);
         struct stat st;
         if (lstat(full, &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
@@ -332,15 +318,16 @@ static int cmp_str_ptr(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
-typedef struct { const char *pat; char *items[GLOB_MAX_HITS]; size_t count; } GlobState;
+typedef struct { const char *pat; char *items[GLOB_MAX_HITS]; size_t count; bool truncated; } GlobState;
 
 static int glob_cb(const char *abs_p, const char *rel_p, const char *base_name, void *ud) {
     (void)abs_p;
     GlobState *gs = (GlobState *)ud;
-    if (gs->count < GLOB_MAX_HITS && match_path_glob(gs->pat, rel_p, base_name)) {
-        gs->items[gs->count++] = bs_strdup(rel_p);
-    }
-    return gs->count >= GLOB_MAX_HITS ? 1 : 0;
+    if (gs->truncated) return 1;
+    if (!match_path_glob(gs->pat, rel_p, base_name)) return 0;
+    if (gs->count >= GLOB_MAX_HITS) { gs->truncated = true; return 1; }
+    gs->items[gs->count++] = bs_strdup(rel_p);
+    return 0;
 }
 
 int tools_glob(ToolContext *ctx, const Json *args, Buf *out) {
@@ -349,7 +336,7 @@ int tools_glob(ToolContext *ctx, const Json *args, Buf *out) {
     if (!pat || !pat[0]) { buf_puts(out, "glob requires pattern"); return -1; }
     if (tools_check_deny(ctx, "glob", raw_p ? raw_p : pat, out) != 0 ||
         tools_resolve_and_check(ctx, raw_p, base, sizeof(base), out) != 0) return -1;
-    GlobState gs = { pat, { 0 }, 0 };
+    GlobState gs = { pat, { 0 }, 0, false };
     walk_dir_rec(ctx, base, "", glob_cb, &gs, 0);
     if (!gs.count) { buf_puts(out, "(no matches)"); return 0; }
     qsort(gs.items, gs.count, sizeof(char *), cmp_str_ptr);
@@ -358,28 +345,21 @@ int tools_glob(ToolContext *ctx, const Json *args, Buf *out) {
         buf_puts(out, gs.items[i]);
         free(gs.items[i]);
     }
+    if (gs.truncated) buf_printf(out, "\n[truncated at %d matches]", GLOB_MAX_HITS);
     return 0;
 }
 
 typedef struct {
     const char *pat, *file_glob;
-    bool has_re, ci;
+    bool ci, truncated;
     regex_t re;
     size_t limit, hits;
     Buf *out;
 } GrepState;
 
-static bool grep_line_match(GrepState *gs, const char *line) {
-    if (gs->has_re) return regexec(&gs->re, line, 0, NULL, 0) == 0;
-    if (!gs->ci) return strstr(line, gs->pat) != NULL;
-    size_t pl = strlen(gs->pat);
-    for (const char *p = line; *p; p++) if (!strncasecmp(p, gs->pat, pl)) return true;
-    return false;
-}
-
 static int grep_file_cb(const char *abs_p, const char *rel_p, const char *base_name, void *ud) {
     GrepState *gs = (GrepState *)ud;
-    if (gs->hits >= gs->limit) return 1;
+    if (gs->truncated) return 1;
     if (gs->file_glob && gs->file_glob[0] && !match_path_glob(gs->file_glob, rel_p, base_name)) return 0;
     struct stat st;
     if (stat(abs_p, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > GREP_MAX_FILE) return 0;
@@ -390,11 +370,12 @@ static int grep_file_cb(const char *abs_p, const char *rel_p, const char *base_n
     if (nr > 0 && memchr(hdr, '\0', nr) != NULL) { fclose(fp); return 0; }
     rewind(fp);
     char line[4096];
-    for (size_t ln = 1; gs->hits < gs->limit && fgets(line, sizeof(line), fp); ln++) {
+    for (size_t ln = 1; !gs->truncated && fgets(line, sizeof(line), fp); ln++) {
         size_t len = strlen(line);
         bool has_nl = (len > 0 && line[len - 1] == '\n');
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
-        if (grep_line_match(gs, line)) {
+        if (regexec(&gs->re, line, 0, NULL, 0) == 0) {
+            if (gs->hits >= gs->limit) { gs->truncated = true; break; }
             if (gs->out->len) buf_push_c(gs->out, '\n');
             buf_printf(gs->out, "%s:%zu: %s", rel_p, ln, line);
             gs->hits++;
@@ -402,7 +383,7 @@ static int grep_file_cb(const char *abs_p, const char *rel_p, const char *base_n
         if (!has_nl) { int ch; while ((ch = fgetc(fp)) != EOF && ch != '\n') {} }
     }
     fclose(fp);
-    return gs->hits >= gs->limit ? 1 : 0;
+    return gs->truncated ? 1 : 0;
 }
 
 int tools_grep(ToolContext *ctx, const Json *args, Buf *out) {
@@ -419,12 +400,19 @@ int tools_grep(ToolContext *ctx, const Json *args, Buf *out) {
     int64_t lim = json_i64(args, "limit", GREP_MAX_HITS);
     gs.limit = (lim > 0 && lim <= GREP_MAX_HITS) ? (size_t)lim : GREP_MAX_HITS;
     gs.out = out;
-    gs.has_re = (regcomp(&gs.re, pat, REG_EXTENDED | REG_NOSUB | (gs.ci ? REG_ICASE : 0)) == 0);
+    int rerr = regcomp(&gs.re, pat, REG_EXTENDED | REG_NOSUB | (gs.ci ? REG_ICASE : 0));
+    if (rerr != 0) {
+        char ebuf[256] = "";
+        regerror(rerr, &gs.re, ebuf, sizeof(ebuf));
+        buf_printf(out, "grep invalid regex '%s': %s", pat, ebuf);
+        return -1;
+    }
     struct stat st;
     if (stat(base, &st) == 0 && S_ISREG(st.st_mode)) grep_file_cb(base, tools_rel_or_abs(ctx, base), base, &gs);
     else walk_dir_rec(ctx, base, "", grep_file_cb, &gs, 0);
-    if (gs.has_re) regfree(&gs.re);
+    regfree(&gs.re);
     if (!out->len) buf_puts(out, "(no matches)");
+    else if (gs.truncated) buf_printf(out, "\n[truncated at %zu matches]", gs.limit);
     return 0;
 }
 
@@ -443,22 +431,12 @@ int tools_list_dir(ToolContext *ctx, const Json *args, Buf *out) {
         const char *nm = ent->d_name;
         char full[PATH_MAX];
         if (!strcmp(nm, ".") || !strcmp(nm, "..") ||
-            !tools_path_join2(full, sizeof(full), base, nm) ||
+            !bs_path_join2(full, sizeof(full), base, nm) ||
             hidden_paths_match(&ctx->hidden, full)) continue;
-        struct stat st;
-        bool is_d = (stat(full, &st) == 0 && S_ISDIR(st.st_mode));
-        if (n >= cap) {
-            cap *= 2;
-            rows = (char **)realloc(rows, cap * sizeof(char *));
-            if (!rows) abort();
-        }
-        size_t len = strlen(nm);
-        rows[n] = (char *)malloc(len + 2);
-        if (!rows[n]) abort();
-        memcpy(rows[n], nm, len);
-        rows[n][len] = is_d ? '/' : '\0';
-        rows[n][len + 1] = '\0';
-        n++;
+        struct stat st; bool is_d = (stat(full, &st) == 0 && S_ISDIR(st.st_mode));
+        if (n >= cap) { cap *= 2; if (!(rows = (char **)realloc(rows, cap * sizeof(char *)))) abort(); }
+        size_t len = strlen(nm); if (!(rows[n] = (char *)malloc(len + 2))) abort();
+        memcpy(rows[n], nm, len); rows[n][len] = is_d ? '/' : '\0'; rows[n][len + 1] = '\0'; n++;
     }
     closedir(dp);
     qsort(rows, n, sizeof(char *), cmp_str_ptr);

@@ -197,7 +197,7 @@ or `--project` to write project-scoped overrides to `.bs/config.json`.
 | `subagent_effort`, `subagent_effort_options` | Subagent effort routing (`--project`) |
 | `max_subagents` | Max concurrent child subagents (default `40`) |
 | `max_agents` | Cap total live agents including main (`0` = off, `1` = no delegation, `--project`) |
-| `max_steps` | Max tool calls per turn (default `200`, auto-extends on active recovery) |
+| `max_steps` | Max tool calls per turn (default `0` = unlimited; positive values auto-extend on active recovery) |
 | `max_repeat_tool_calls` | Loop guard on identical tool calls (default `5`, `0` = off) |
 | `compact_threshold` | Token count (`250000` default) or context percent (`<= 100`) triggering compaction |
 | `kv_cache_ttl` | Hours before expiring saved KV-cache slot files in `~/.bs/kv-cache` (default `12`, `0` = keep) |

@@ -70,81 +70,39 @@ static void analyze_destructive(const char *name, char *const *w, size_t nw, Ana
     char *const *args = w + 1;
     size_t n = nw > 0 ? nw - 1 : 0;
 
-    if (guard_in_strv(name, DESTRUCTIVE_CMDS) || guard_is_mkfs_cmd(name)) {
-        flag_destructive(st, "%s deletes data", name);
-    }
-    if (strcmp(name, "dd") == 0 && guard_any_arg_prefix(args, n, "of=")) {
-        flag_destructive(st, "dd writes over a file or device");
-    }
+    if (guard_in_strv(name, DESTRUCTIVE_CMDS) || guard_is_mkfs_cmd(name)) flag_destructive(st, "%s deletes data", name);
+    if (strcmp(name, "dd") == 0 && guard_any_arg_prefix(args, n, "of=")) flag_destructive(st, "dd writes over a file or device");
     if (strcmp(name, "truncate") == 0) flag_destructive(st, "truncate rewrites a file");
     if (guard_in_words(name, "chmod chown chgrp")) {
-        if (guard_has_short_flag(args, n, 'R') || guard_first_arg_words(args, n, "--recursive")) {
-            flag_destructive(st, "%s -R changes a whole tree", name);
-        }
-        const char *m = strcmp(name, "chmod") == 0
-                      ? guard_first_arg_words(args, n, "777 0777 a+rwx") : NULL;
+        if (guard_has_short_flag(args, n, 'R') || guard_first_arg_words(args, n, "--recursive")) flag_destructive(st, "%s -R changes a whole tree", name);
+        const char *m = strcmp(name, "chmod") == 0 ? guard_first_arg_words(args, n, "777 0777 a+rwx") : NULL;
         if (m) flag_destructive(st, "chmod %s opens permissions", m);
     }
     if (guard_in_words(name, "kill pkill killall")) {
-        if (guard_first_arg_words(args, n, "-9 -KILL -SIGKILL")) {
-            flag_destructive(st, "%s -9 terminates processes", name);
-        } else {
-            flag_approval(st, 3, "%s signals processes", name);
-        }
+        if (guard_first_arg_words(args, n, "-9 -KILL -SIGKILL")) flag_destructive(st, "%s -9 terminates processes", name);
+        else flag_approval(st, 3, "%s signals processes", name);
     }
-    if (strcmp(name, "mv") == 0 && n >= 2 && guard_in_words(args[n - 1], "/ ~ /*")) {
-        flag_destructive(st, "mv into / or ~");
-    }
-    if (strcmp(name, "rsync") == 0 &&
-        (guard_any_arg_prefix(args, n, "--delete") ||
-         guard_first_arg_words(args, n, "--remove-source-files"))) {
-        flag_destructive(st, "rsync --delete");
-    }
-    if (strcmp(name, "crontab") == 0 && guard_has_short_flag(args, n, 'r')) {
-        flag_destructive(st, "crontab -r");
-    }
+    if (strcmp(name, "mv") == 0 && n >= 2 && guard_in_words(args[n - 1], "/ ~ /*")) flag_destructive(st, "mv into / or ~");
+    if (strcmp(name, "rsync") == 0 && (guard_any_arg_prefix(args, n, "--delete") || guard_first_arg_words(args, n, "--remove-source-files"))) flag_destructive(st, "rsync --delete");
+    if (strcmp(name, "crontab") == 0 && guard_has_short_flag(args, n, 'r')) flag_destructive(st, "crontab -r");
     if (strcmp(name, "git") != 0) return;
 
-    size_t gi = git_skip_global(args, n);
-    if (gi >= n) return;
-    const char *sub = args[gi];
-    char *const *rest = args + gi + 1;
-    size_t nr = n - gi - 1;
+    size_t gi = git_skip_global(args, n); if (gi >= n) return;
+    const char *sub = args[gi]; char *const *rest = args + gi + 1; size_t nr = n - gi - 1;
     bool gf = guard_has_short_flag(rest, nr, 'f') || guard_first_arg_words(rest, nr, "--force");
 
-    if (strcmp(sub, "reset") == 0 && guard_first_arg_words(rest, nr, "--hard")) {
-        flag_destructive(st, "git reset --hard");
-    } else if (strcmp(sub, "clean") == 0 && gf) {
-        flag_destructive(st, "git clean -f");
-    } else if (strcmp(sub, "push") == 0 &&
-               (gf || guard_has_short_flag(rest, nr, 'd') ||
-                guard_first_arg_words(rest, nr, "--mirror --delete") ||
-                guard_any_arg_prefix(rest, nr, "--force-with-lease") ||
-                guard_any_arg_prefix(rest, nr, "+"))) {
-        flag_destructive(st, "git push --force/--delete");
-    } else if (strcmp(sub, "checkout") == 0 &&
-               guard_first_arg_words(rest, nr, "-- . -f --force")) {
-        flag_destructive(st, "git checkout discards changes");
-    } else if (strcmp(sub, "restore") == 0) {
-        flag_destructive(st, "git restore discards changes");
-    } else if (strcmp(sub, "switch") == 0 &&
-               (gf || guard_first_arg_words(rest, nr, "--discard-changes"))) {
-        flag_destructive(st, "git switch --discard-changes");
-    } else if (strcmp(sub, "branch") == 0 &&
-               (gf || guard_has_short_flag(rest, nr, 'D') ||
-                (guard_has_short_flag(rest, nr, 'd') && guard_has_short_flag(rest, nr, 'f')))) {
-        flag_destructive(st, "git branch -D");
-    } else if (strcmp(sub, "stash") == 0 && nr > 0 && guard_in_words(rest[0], "drop clear")) {
-        flag_destructive(st, "git stash %s", rest[0]);
-    } else if (guard_in_strv(sub, GIT_DESTRUCTIVE)) {
-        flag_destructive(st, "git %s", sub);
-    } else if (strcmp(sub, "update-ref") == 0 && guard_has_short_flag(rest, nr, 'd')) {
-        flag_destructive(st, "git update-ref -d");
-    } else if (strcmp(sub, "reflog") == 0 && nr > 0 && guard_in_words(rest[0], "expire delete")) {
-        flag_destructive(st, "git reflog %s", rest[0]);
-    } else if (strcmp(sub, "gc") == 0 && guard_any_arg_prefix(rest, nr, "--prune")) {
-        flag_destructive(st, "git gc --prune");
-    }
+    if (strcmp(sub, "reset") == 0 && guard_first_arg_words(rest, nr, "--hard")) flag_destructive(st, "git reset --hard");
+    else if (strcmp(sub, "clean") == 0 && gf) flag_destructive(st, "git clean -f");
+    else if (strcmp(sub, "push") == 0 && (gf || guard_has_short_flag(rest, nr, 'd') || guard_first_arg_words(rest, nr, "--mirror --delete") || guard_any_arg_prefix(rest, nr, "--force-with-lease") || guard_any_arg_prefix(rest, nr, "+"))) flag_destructive(st, "git push --force/--delete");
+    else if (strcmp(sub, "checkout") == 0 && guard_first_arg_words(rest, nr, "-- . -f --force")) flag_destructive(st, "git checkout discards changes");
+    else if (strcmp(sub, "restore") == 0) flag_destructive(st, "git restore discards changes");
+    else if (strcmp(sub, "switch") == 0 && (gf || guard_first_arg_words(rest, nr, "--discard-changes"))) flag_destructive(st, "git switch --discard-changes");
+    else if (strcmp(sub, "branch") == 0 && (gf || guard_has_short_flag(rest, nr, 'D') || (guard_has_short_flag(rest, nr, 'd') && guard_has_short_flag(rest, nr, 'f')))) flag_destructive(st, "git branch -D");
+    else if (strcmp(sub, "stash") == 0 && nr > 0 && guard_in_words(rest[0], "drop clear")) flag_destructive(st, "git stash %s", rest[0]);
+    else if (guard_in_strv(sub, GIT_DESTRUCTIVE)) flag_destructive(st, "git %s", sub);
+    else if (strcmp(sub, "update-ref") == 0 && guard_has_short_flag(rest, nr, 'd')) flag_destructive(st, "git update-ref -d");
+    else if (strcmp(sub, "reflog") == 0 && nr > 0 && guard_in_words(rest[0], "expire delete")) flag_destructive(st, "git reflog %s", rest[0]);
+    else if (strcmp(sub, "gc") == 0 && guard_any_arg_prefix(rest, nr, "--prune")) flag_destructive(st, "git gc --prune");
 }
 
 static bool pkg_has_subcommand(const char *name, const char *sub) {

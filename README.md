@@ -121,6 +121,18 @@ BS includes the `bs-local` skill (`skills/bs-local/SKILL.md`), which guides
 agents through sizing `max_agents` from RAM/VRAM, configuring prefix/KV caching,
 `kv_cache_ttl`, and `compact_threshold` for local inference servers.
 
+### BS-1.0-Nano, SoloSpec, and `harness_mode`
+
+For local `BS-1.0-Nano` (`3B-Based-Looper` / `3B-Based-Looper-QAD` with a SoloSpec
+adapter), `bscode` shows server-reported speculative decoding acceptance
+(`spec <pct>% (<accepted>/<proposed>)`) in the TUI status bar whenever
+`spec_proposed > 0`.
+
+Select how tools are exposed with `--harness-mode` or `bscode config set harness_mode <mode>`:
+- `ptc` (default): exposes core and enabled tools plus `run_code`.
+- `ptc-only`: DeepSeek-harness single-tool mode that exposes only `run_code` and appends async Python `tools.<name>(...)` declarations to the system prompt for allowed core, web, subagent, and MCP tools.
+- `standard`: exposes core and enabled tools without `run_code`.
+
 ## Modes & Sandboxing
 
 | Mode (`--permission-mode`) | Sandbox | Approvals |

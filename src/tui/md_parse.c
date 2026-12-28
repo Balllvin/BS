@@ -146,10 +146,7 @@ void md_parse_inline(const char *s, size_t len, MdStyle st, MdSpanVec *out) {
 
 /* ---------- Block Detection ---------- */
 
-static int prefix_cols(const MdLines *out, const MdRenderCfg *cfg, const MdSpanVec *inner_pfx) {
-    const char *opfx = (out->len == 0) ? cfg->outer_first : cfg->outer_cont;
-    return (opfx ? (int)md_utf8_cols(opfx, strlen(opfx)) : 0) + (inner_pfx ? md_spanvec_cols(inner_pfx) : 0);
-}
+#define prefix_cols md_prefix_cols
 
 static bool parse_fence_open(const char *s, size_t len, char *fence_ch, size_t *fence_len,
                              const char **lang_out, size_t *lang_len) {
@@ -305,7 +302,8 @@ static void render_table(MdLines *out, const MdRenderCfg *cfg, const MdSlice *ra
     for (size_t r = 0; r < n_rows; r++) { parse_table_row(raw_lines[r].ptr, raw_lines[r].len, aligns, 32, &rows[r]); if (rows[r].n_cells > n_cols) n_cols = rows[r].n_cells; }
     if (n_cols == 0) {
         for (size_t r = 0; r < n_rows; r++) if (rows[r].cells != rows[r].stack_cells) free(rows[r].cells);
-        if (rows != stack_rows) free(rows); return;
+        if (rows != stack_rows) { free(rows); }
+        return;
     }
     bool has_header = (n_rows >= 2 && rows[1].is_sep);
     MdSpanVec stack_parsed[64]; int stack_nat[32], stack_col[32]; size_t total_cells = n_rows * n_cols;
@@ -334,7 +332,9 @@ static void render_table(MdLines *out, const MdRenderCfg *cfg, const MdSlice *ra
         else md_table_emit_row(out, cfg, &parsed[r * n_cols], aligns, col_w, n_cols, sep_st, pad_st);
     }
     for (size_t i = 0; i < total_cells; i++) md_spanvec_free(&parsed[i]);
-    if (parsed != stack_parsed) free(parsed); if (nat_w != stack_nat) free(nat_w); if (col_w != stack_col) free(col_w);
+    if (parsed != stack_parsed) { free(parsed); }
+    if (nat_w != stack_nat) { free(nat_w); }
+    if (col_w != stack_col) { free(col_w); }
     for (size_t r = 0; r < n_rows; r++) if (rows[r].cells != rows[r].stack_cells) free(rows[r].cells);
     if (rows != stack_rows) free(rows);
 }
@@ -429,16 +429,7 @@ void md_render(const char *text, int width, const char *first_prefix, const char
             slices[n_lines++] = (MdSlice){ p, slen };
         } else {
             if (!tmp_init) { buf_init(&tmp); tmp_init = true; } else buf_clear(&tmp);
-            for (size_t i = 0; i < slen; ) {
-                unsigned char c = (unsigned char)p[i];
-                if (c == '\x1b') {
-                    i++;
-                    if (i < slen && p[i] == '[') { for (i++; i < slen && !((unsigned char)p[i] >= '@' && (unsigned char)p[i] <= '~'); i++) {} if (i < slen) i++; }
-                    else if (i < slen && p[i] == ']') { for (i++; i < slen; i++) { if (p[i] == '\x07') { i++; break; } if (p[i] == '\x1b' && i + 1 < slen && p[i + 1] == '\\') { i += 2; break; } } }
-                } else if (c == '\t') { buf_puts(&tmp, "  "); i++; }
-                else if (c < 0x20) { i++; }
-                else { size_t nx = md_utf8_next(p, slen, i); buf_push(&tmp, p + i, nx - i); i = nx; }
-            }
+            tui_append_cell_safe(&tmp, p, slen);
             if (!tmp.len) { slices[n_lines++] = (MdSlice){ "", 0 }; }
             else {
                 char *cp = (char *)malloc(tmp.len + 1); if (!cp) abort();

@@ -459,3 +459,12 @@ void json_write(Buf *b, const Json *v) {
     default: break;
     }
 }
+
+Json *json_parse_file_obj(Arena *a, const char *path, size_t max_bytes) {
+    if (!a || !path) return NULL;
+    Buf b; buf_init(&b);
+    if (read_file_buf(path, max_bytes, &b) != 0 || !b.data) { buf_free(&b); return NULL; }
+    Json *v = json_parse(a, b.data, b.len, NULL, 0);
+    buf_free(&b);
+    return (v && v->kind == J_OBJ) ? v : NULL;
+}

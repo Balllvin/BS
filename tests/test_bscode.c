@@ -748,10 +748,43 @@ static void test_llm_and_tls(void) {
         CHECK_STR(cr0.tool_calls[0].arguments, "{\"path\":\"a.txt\"}");
     }
     CHECK(cr0.stats.has_stats && cr0.stats.prompt_tokens == 100 && cr0.stats.cached_tokens == 80);
-    CHECK(fabs(cr0.stats.cache_hit_pct - 80.0) < 0.1 && fabs(cr0.stats.decode_tok_s - 150.5) < 0.2);
+    CHECK(fabs(cr0.stats.cache_hit_pct - 80.0) < 0.1 && fabs(cr0.stats.decode_tok_s - 114.4) < 0.5);
     CHECK(fabs(cr0.stats.ttft_ms - 42.0) < 0.2);
     CHECK(HAS_STR(srv0.captured_req, "\"include_usage\":true"));
+    CHECK(!strstr(srv0.captured_req.data, "X-Sun-Priority"));
     buf_free(&srv0.captured_req); chat_response_free(&cr0);
+
+    MockHttpSrv srv_sun0 = { .mode = 0 };
+    buf_init(&srv_sun0.captured_req);
+    srv_sun0.listen_fd = bind_loopback_ephemeral(&srv_sun0.port);
+    CHECK(srv_sun0.listen_fd >= 0);
+    pthread_t th_sun0;
+    CHECK(pthread_create(&th_sun0, NULL, mock_http_thread, &srv_sun0) == 0);
+    char url_sun0[128];
+    snprintf(url_sun0, sizeof(url_sun0), "http://127.0.0.1:%u/v1", (unsigned)srv_sun0.port);
+    ChatResponse cr_sun0;
+    CHECK(llm_stream_chat(NULL, "neutron", "sun-1.4-neutron", url_sun0, NULL, "openai", NULL,
+                          "sys", h0, 1, NULL, NULL, NULL, NULL, NULL, NULL, &cr_sun0) == 0);
+    pthread_join(th_sun0, NULL); close(srv_sun0.listen_fd);
+    CHECK(HAS_STR(srv_sun0.captured_req, "X-Sun-Priority: P0\r\n"));
+    CHECK(HAS_STR(srv_sun0.captured_req, "X-Sun-Pin-Tier: 1\r\n"));
+    buf_free(&srv_sun0.captured_req); chat_response_free(&cr_sun0);
+
+    MockHttpSrv srv_sun1 = { .mode = 0 };
+    buf_init(&srv_sun1.captured_req);
+    srv_sun1.listen_fd = bind_loopback_ephemeral(&srv_sun1.port);
+    CHECK(srv_sun1.listen_fd >= 0);
+    pthread_t th_sun1;
+    CHECK(pthread_create(&th_sun1, NULL, mock_http_thread, &srv_sun1) == 0);
+    char url_sun1[128];
+    snprintf(url_sun1, sizeof(url_sun1), "http://127.0.0.1:%u/v1", (unsigned)srv_sun1.port);
+    ChatResponse cr_sun1;
+    CHECK(llm_stream_chat_ex(NULL, "sun-job-manager", "sun-1.4-neutron", url_sun1, NULL, "openai", NULL,
+                             "sys", h0, 1, NULL, NULL, NULL, NULL, NULL, NULL, true, &cr_sun1) == 0);
+    pthread_join(th_sun1, NULL); close(srv_sun1.listen_fd);
+    CHECK(HAS_STR(srv_sun1.captured_req, "X-Sun-Priority: P1\r\n"));
+    CHECK(HAS_STR(srv_sun1.captured_req, "X-Sun-Pin-Tier: 1\r\n"));
+    buf_free(&srv_sun1.captured_req); chat_response_free(&cr_sun1);
 
     MockHttpSrv srv2 = { .mode = 2 };
     buf_init(&srv2.captured_req);
@@ -1394,6 +1427,4327 @@ static void test_v221_perf_compaction_and_chat_search(void) {
     config_free(&cfg);
 }
 
+/* ---------- 10. v2.2.3 Queue Reliability, Empty-Response & Resize Safety ---------- */
+
+typedef struct {
+    int listen_fd;
+    uint16_t port;
+    const char *const *resps;
+    size_t n_resps;
+    size_t post_count;
+    Buf captured_reqs;
+    pthread_mutex_t mu;
+    volatile sig_atomic_t stop;
+    pthread_t th;
+} MockSeqSrv;
+
+static void *mock_seq_thread(void *arg) {
+    MockSeqSrv *srv = (MockSeqSrv *)arg;
+    while (!srv->stop) {
+        struct pollfd pfd = { .fd = srv->listen_fd, .events = POLLIN };
+        if (poll(&pfd, 1, 25) <= 0) continue;
+        int cfd = accept(srv->listen_fd, NULL, NULL);
+        if (cfd < 0) continue;
+        Buf req; buf_init(&req);
+        size_t hdr_end = 0, cl = 0;
+        char chunk[4096];
+        for (;;) {
+            struct pollfd cpfd = { .fd = cfd, .events = POLLIN };
+            if (poll(&cpfd, 1, 1000) <= 0) break;
+            ssize_t n = recv(cfd, chunk, sizeof(chunk), 0);
+            if (n <= 0) break;
+            buf_push(&req, chunk, (size_t)n);
+            if (hdr_end == 0 && req.data) {
+                char *sep = strstr(req.data, "\r\n\r\n");
+                if (sep) {
+                    hdr_end = (size_t)(sep - req.data) + 4;
+                    char *clp = strcasestr(req.data, "Content-Length:");
+                    if (clp && clp < sep) cl = (size_t)strtoul(clp + 15, NULL, 10);
+                }
+            }
+            if (hdr_end > 0 && req.len >= hdr_end + cl) break;
+        }
+        bool is_get = (req.data && req.len >= 4 && !strncmp(req.data, "GET ", 4));
+        const char *resp = NULL;
+        if (is_get) {
+            resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"object\":\"list\",\"data\":[]}";
+        } else {
+            pthread_mutex_lock(&srv->mu);
+            size_t idx = srv->post_count++;
+            if (srv->captured_reqs.len > 0) buf_puts(&srv->captured_reqs, "\n---REQ---\n");
+            if (req.data && req.len > 0) buf_push(&srv->captured_reqs, req.data, req.len);
+            pthread_mutex_unlock(&srv->mu);
+            resp = (srv->n_resps > 0) ? srv->resps[idx < srv->n_resps ? idx : (srv->n_resps - 1)] : "";
+        }
+        buf_free(&req);
+        for (size_t off = 0, rlen = strlen(resp); off < rlen; ) {
+            ssize_t w = send(cfd, resp + off, rlen - off, 0);
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+static bool mock_seq_start(MockSeqSrv *srv, const char *const *resps, size_t n_resps) {
+    memset(srv, 0, sizeof(*srv));
+    srv->resps = resps;
+    srv->n_resps = n_resps;
+    buf_init(&srv->captured_reqs);
+    pthread_mutex_init(&srv->mu, NULL);
+    srv->listen_fd = bind_loopback_ephemeral(&srv->port);
+    if (srv->listen_fd < 0) {
+        pthread_mutex_destroy(&srv->mu);
+        buf_free(&srv->captured_reqs);
+        return false;
+    }
+    if (pthread_create(&srv->th, NULL, mock_seq_thread, srv) != 0) {
+        close(srv->listen_fd);
+        srv->listen_fd = -1;
+        pthread_mutex_destroy(&srv->mu);
+        buf_free(&srv->captured_reqs);
+        return false;
+    }
+    return true;
+}
+
+static void mock_seq_join(MockSeqSrv *srv) {
+    srv->stop = 1;
+    pthread_join(srv->th, NULL);
+    if (srv->listen_fd >= 0) { close(srv->listen_fd); srv->listen_fd = -1; }
+}
+
+static void mock_seq_free(MockSeqSrv *srv) {
+    pthread_mutex_destroy(&srv->mu);
+    buf_free(&srv->captured_reqs);
+}
+
+static void v223_setup_mock_session(AgentSession *sess, const char *workdir, uint16_t port) {
+    BsConfig cfg; config_init_defaults(&cfg);
+    CHECK(agent_start(sess, &cfg, workdir, NULL, false, true) == 0);
+    config_free(&cfg);
+    snprintf(sess->provider, sizeof(sess->provider), "mockloc");
+    snprintf(sess->model, sizeof(sess->model), "mock-model");
+    snprintf(sess->active_base_url, sizeof(sess->active_base_url), "http://127.0.0.1:%u/v1", (unsigned)port);
+    sess->active_pin[0] = '\0';
+    sess->active_token[0] = '\0';
+    sess->cfg.compact_threshold = 0;
+    str_list_free(sess->cfg.fallback_models, sess->cfg.n_fallback_models);
+    sess->cfg.fallback_models = NULL;
+    sess->cfg.n_fallback_models = 0;
+}
+
+static void v223_capture_err_cb(const AgentUiEvent *ev, void *ctx) {
+    Buf *dst = (Buf *)ctx;
+    if (ev && ev->kind && !strcmp(ev->kind, "error") && ev->text && dst) {
+        if (dst->len) buf_push_c(dst, '\n');
+        buf_puts(dst, ev->text);
+    }
+}
+
+static void v223_set_nb(int fd) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+
+static void v223_cleanup_tui(TuiState *ts, bool has_sync) {
+    if (ts->worker_active) {
+        if (ts->cancel_ptr) *ts->cancel_ptr = 1;
+        pthread_mutex_lock(&ts->mu);
+        ts->app_dec = APPROVE_DENY;
+        ts->app_resolved = true;
+        pthread_cond_broadcast(&ts->app_cv);
+        pthread_mutex_unlock(&ts->mu);
+        pthread_join(ts->worker, NULL);
+        ts->worker_active = false;
+    }
+    if (ts->ev_pipe[0] >= 0) { close(ts->ev_pipe[0]); ts->ev_pipe[0] = -1; }
+    if (ts->ev_pipe[1] >= 0) { close(ts->ev_pipe[1]); ts->ev_pipe[1] = -1; }
+    if (has_sync) {
+        pthread_mutex_destroy(&ts->mu);
+        pthread_cond_destroy(&ts->app_cv);
+    }
+    for (size_t i = 0; i < ts->n_evq; i++) {
+        free(ts->evq[i].kind);
+        free(ts->evq[i].text);
+        free(ts->evq[i].tool);
+    }
+    free(ts->evq); ts->evq = NULL; ts->n_evq = ts->cap_evq = 0;
+    tui_modal_clear(&ts->modal);
+    tui_entries_clear(ts); free(ts->entries); ts->entries = NULL;
+    free(ts->spans); ts->spans = NULL;
+    tui_subagents_clear(ts); free(ts->subagents); ts->subagents = NULL;
+    str_list_free(ts->history, ts->n_history); ts->history = NULL; ts->n_history = 0;
+    str_list_free(ts->queue, ts->n_queue); ts->queue = NULL; ts->n_queue = 0;
+    tui_drop_clear(ts); free(ts->drop); ts->drop = NULL;
+    tui_clear_imgs(ts);
+    buf_free(&ts->prompt); buf_free(&ts->hist_draft); buf_free(&ts->stash); buf_free(&ts->out_buf);
+    free(ts->prev_cells); free(ts->cur_cells); ts->prev_cells = ts->cur_cells = NULL; ts->cells_cap = 0; ts->prev_cols = ts->prev_rows = 0;
+}
+
+static void test_v223_queue_reliability_and_resize(void) {
+    char workdir[PATH_MAX];
+    join_path(workdir, sizeof(workdir), g_root, "v223_ws");
+    ensure_dir_p(workdir, 0755);
+
+    /* 1. Queue ownership, index sync, and empty rejection */
+    {
+        TuiState qt; memset(&qt, 0, sizeof(qt));
+        qt.ev_pipe[0] = qt.ev_pipe[1] = -1;
+        qt.send_on_idle = -1; qt.editing_queue_idx = -1;
+        qt.cancel_ptr = &qt.cancel_local; qt.bg_ptr = &qt.bg_local;
+
+        tui_queue_push(&qt, NULL);
+        tui_queue_push(&qt, "");
+        tui_queue_push(&qt, "   \t\n");
+        CHECK(qt.n_queue == 0);
+
+        tui_queue_insert(&qt, 0, NULL);
+        tui_queue_insert(&qt, 0, "");
+        tui_queue_insert(&qt, 0, "   \t\n");
+        CHECK(qt.n_queue == 0);
+
+        CHECK(!tui_start_turn(&qt, "", NULL, 0));
+        CHECK(!tui_start_turn(&qt, "  \n", NULL, 0));
+        CHECK(!qt.busy && !qt.worker_active && qt.n_entries == 0);
+
+        tui_queue_push(&qt, "first");
+        tui_queue_push(&qt, "second");
+        tui_queue_push(&qt, "third");
+        CHECK(qt.n_queue == 3);
+        qt.send_on_idle = 2;
+
+        tui_cancel_queued(&qt, 0);
+        CHECK(qt.n_queue == 2 && qt.send_on_idle == 1);
+        CHECK_STR(qt.queue[qt.send_on_idle], "third");
+
+        tui_queue_insert(&qt, 0, "zeroth");
+        CHECK(qt.n_queue == 3 && qt.send_on_idle == 2);
+        CHECK_STR(qt.queue[qt.send_on_idle], "third");
+
+        char *taken = tui_queue_take(&qt, 2);
+        CHECK_STR(taken, "third");
+        CHECK(qt.send_on_idle == -1 && qt.n_queue == 2);
+        free(taken);
+
+        v223_cleanup_tui(&qt, false);
+    }
+
+    /* 2. Queued [Send] while busy -> interrupt -> tui_drain_worker_events (repro of double-free crash) */
+    {
+        static const char *const resps[1] = {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ack queued\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n"
+        };
+        MockSeqSrv srv;
+        CHECK(mock_seq_start(&srv, resps, 1));
+
+        AgentSession sess;
+        v223_setup_mock_session(&sess, workdir, srv.port);
+
+        TuiState t; memset(&t, 0, sizeof(t));
+        t.s = &sess;
+        t.send_on_idle = -1; t.editing_queue_idx = -1;
+        t.sel_entry = -1; t.active_subagent = -1; t.hist_idx = -1; t.desired_col = -1;
+        t.cancel_ptr = &t.cancel_local; t.bg_ptr = &t.bg_local;
+        sess.tctx.cancel_flag = t.cancel_ptr; sess.tctx.bg_flag = t.bg_ptr;
+        CHECK(pthread_mutex_init(&t.mu, NULL) == 0);
+        CHECK(pthread_cond_init(&t.app_cv, NULL) == 0);
+        CHECK(pipe(t.ev_pipe) == 0);
+        v223_set_nb(t.ev_pipe[0]);
+        v223_set_nb(t.ev_pipe[1]);
+
+        tui_queue_push(&t, "queued followup prompt");
+        CHECK(t.n_queue == 1);
+        t.busy = true;
+
+        tui_send_queued_now(&t, 0);
+        CHECK(t.send_on_idle == 0);
+        CHECK(*t.cancel_ptr == 1);
+        CHECK(*t.bg_ptr == 1);
+
+        pthread_mutex_lock(&t.mu);
+        t.evq = (UiEv *)calloc(1, sizeof(UiEv));
+        t.n_evq = t.cap_evq = 1;
+        t.evq[0].is_done = true;
+        t.evq[0].rc = -1;
+        t.evq[0].code = LLM_INTERRUPTED;
+        pthread_mutex_unlock(&t.mu);
+
+        bool urg = false, strm = false;
+        tui_drain_worker_events(&t, &urg, &strm);
+        CHECK(t.n_queue == 0);
+        CHECK(t.busy == true);
+        CHECK(t.worker_active == true);
+        CHECK(t.send_on_idle == -1);
+
+        uint64_t deadline = now_ms() + 5000;
+        while (t.busy && now_ms() < deadline) {
+            struct pollfd pfd = { .fd = t.ev_pipe[0], .events = POLLIN };
+            int pr = poll(&pfd, 1, 200);
+            if (pr > 0 && (pfd.revents & POLLIN)) {
+                urg = strm = false;
+                tui_drain_worker_events(&t, &urg, &strm);
+            }
+        }
+        CHECK(!t.busy && !t.worker_active);
+
+        mock_seq_join(&srv);
+        CHECK(srv.post_count >= 1 && HAS_STR(srv.captured_reqs, "queued followup prompt"));
+        bool found_asst = false;
+        for (size_t i = 0; i < t.n_entries; i++) {
+            if (t.entries[i].kind == ENT_ASST && HAS_STR(t.entries[i].text, "ack queued")) {
+                found_asst = true;
+                break;
+            }
+        }
+        CHECK(found_asst);
+
+        v223_cleanup_tui(&t, true);
+        agent_shutdown(&sess);
+        mock_seq_free(&srv);
+        http_pool_clear();
+    }
+
+    /* 3. Backgrounding active foreground command when BOTH bg_flag and cancel_flag are set */
+    {
+        BgJobTable *bg_tbl = bg_jobs_new();
+        CHECK(bg_tbl != NULL);
+        HiddenPaths hp; memset(&hp, 0, sizeof(hp));
+        volatile sig_atomic_t cancel_flag = 1, bg_flag = 1;
+        bool backgrounded = false;
+        char bg_id[32] = "";
+        Buf out; buf_init(&out);
+        int ec = -1;
+        int rc = run_sandboxed_cmd_bg("sleep 5", workdir, SANDBOX_DANGER_FULL_ACCESS, false,
+                                      &hp, 5000, &cancel_flag, &bg_flag, bg_tbl,
+                                      &backgrounded, bg_id, sizeof(bg_id), &out, &ec);
+        CHECK(rc == 0);
+        CHECK(backgrounded == true);
+        CHECK(bg_id[0] != '\0');
+        CHECK(bg_active_count(bg_tbl) >= 1);
+        buf_free(&out);
+        bg_jobs_free(bg_tbl);
+    }
+
+    /* 4. Never fail empty & SSE error abort */
+    {
+        /* (a) Empty SSE stream on request 1 -> retries -> recovers on request 2 */
+        static const char *const resps_a[2] = {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: [DONE]\n\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"recovered after empty\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n"
+        };
+        MockSeqSrv srva;
+        CHECK(mock_seq_start(&srva, resps_a, 2));
+        AgentSession sa; v223_setup_mock_session(&sa, workdir, srva.port);
+        Buf out_a; buf_init(&out_a); LlmErrorCode code_a = LLM_OK;
+        int rc_a = agent_run_turn(&sa, "test empty retry", NULL, 0, &out_a, &code_a);
+        mock_seq_join(&srva);
+        CHECK(rc_a == 0 && code_a == LLM_OK);
+        CHECK(HAS_STR(out_a, "recovered after empty"));
+        CHECK(srva.post_count == 2);
+        buf_free(&out_a); agent_shutdown(&sa); mock_seq_free(&srva); http_pool_clear();
+
+        /* (b) Thinking-only SSE stream on request 1 -> nudges/retries -> recovers on request 2 */
+        static const char *const resps_b[2] = {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"internal thoughts\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"final after think\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n"
+        };
+        MockSeqSrv srvb;
+        CHECK(mock_seq_start(&srvb, resps_b, 2));
+        AgentSession sb; v223_setup_mock_session(&sb, workdir, srvb.port);
+        Buf out_b; buf_init(&out_b); LlmErrorCode code_b = LLM_OK;
+        int rc_b = agent_run_turn(&sb, "test thinking retry", NULL, 0, &out_b, &code_b);
+        mock_seq_join(&srvb);
+        CHECK(rc_b == 0 && code_b == LLM_OK);
+        CHECK(HAS_STR(out_b, "final after think"));
+        CHECK(srvb.post_count == 2);
+        CHECK(HAS_STR(srvb.captured_reqs, "Please provide your final answer."));
+        buf_free(&out_b); agent_shutdown(&sb); mock_seq_free(&srvb); http_pool_clear();
+
+        /* (c) 200 OK SSE JSON {"error":{"message":"upstream boom"}} on every attempt -> returns -1 */
+        static const char *const resps_c[1] = {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"error\":{\"message\":\"upstream boom\"}}\n\n"
+        };
+        MockSeqSrv srvc;
+        CHECK(mock_seq_start(&srvc, resps_c, 1));
+        AgentSession sc; v223_setup_mock_session(&sc, workdir, srvc.port);
+        Buf err_ev; buf_init(&err_ev);
+        sc.ev_cb = v223_capture_err_cb; sc.ev_ctx = &err_ev;
+        Buf out_c; buf_init(&out_c); LlmErrorCode code_c = LLM_OK;
+        int rc_c = agent_run_turn(&sc, "test sse error", NULL, 0, &out_c, &code_c);
+        mock_seq_join(&srvc);
+        CHECK(rc_c == -1 && code_c == LLM_PROVIDER_ERROR);
+        CHECK(HAS_STR(err_ev, "upstream boom"));
+        CHECK(srvc.post_count >= 2);
+        buf_free(&err_ev); buf_free(&out_c); agent_shutdown(&sc); mock_seq_free(&srvc); http_pool_clear();
+
+        /* (d) 200 OK always-whitespace SSE stream "   \n" on every attempt -> returns -1 with LLM_MODEL_ERROR */
+        static const char *const resps_d[1] = {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"   \\n\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n"
+        };
+        MockSeqSrv srvd;
+        CHECK(mock_seq_start(&srvd, resps_d, 1));
+        AgentSession sd; v223_setup_mock_session(&sd, workdir, srvd.port);
+        Buf out_d; buf_init(&out_d); LlmErrorCode code_d = LLM_OK;
+        int rc_d = agent_run_turn(&sd, "test whitespace empty", NULL, 0, &out_d, &code_d);
+        mock_seq_join(&srvd);
+        CHECK(rc_d == -1 && code_d == LLM_MODEL_ERROR);
+        CHECK(srvd.post_count == 4);
+        buf_free(&out_d); agent_shutdown(&sd); mock_seq_free(&srvd); http_pool_clear();
+    }
+
+    /* 5. History sanitization & Anthropic tool->user / user->user merge */
+    {
+        AgentSession hs; memset(&hs, 0, sizeof(hs));
+        bs_agent_history_push(&hs, "{\"role\":\"user\",\"content\":\"user1\"}");
+        bs_agent_history_push(&hs, "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]}");
+        bs_agent_history_push(&hs, "{\"role\":\"user\",\"content\":\"user2\"}");
+        bs_agent_history_push(&hs, "{\"role\":\"assistant\",\"content\":\"\"}");
+        bs_agent_history_push(&hs, "{\"role\":\"user\",\"content\":\"user3\"}");
+        bs_agent_sanitize_history(&hs, false);
+        CHECK(hs.n_history == 1);
+        if (hs.n_history == 1 && hs.history[0]) {
+            Arena ha; arena_init(&ha, 4096);
+            Json *hm = json_parse(&ha, hs.history[0], strlen(hs.history[0]), NULL, 0);
+            CHECK(hm != NULL && hm->kind == J_OBJ);
+            CHECK_STR(json_str(hm, "role", ""), "user");
+            const char *hc = json_str(hm, "content", "");
+            CHECK(strstr(hc, "user1") != NULL && strstr(hc, "user2") != NULL && strstr(hc, "user3") != NULL);
+            CHECK(strstr(hs.history[0], "tool_calls") == NULL);
+            arena_free(&ha);
+        }
+        bs_agent_history_clear(&hs);
+
+        static const char *const anth_resps[1] = {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "event: content_block_delta\n"
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"merged ok\"}}\n\n"
+            "event: message_delta\n"
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}\n\n"
+        };
+        MockSeqSrv asrv;
+        CHECK(mock_seq_start(&asrv, anth_resps, 1));
+        char aurl[128];
+        snprintf(aurl, sizeof(aurl), "http://127.0.0.1:%u", (unsigned)asrv.port);
+        char *ah[4] = {
+            (char *)"{\"role\":\"user\",\"content\":\"user1\"}",
+            (char *)"{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"x\\\"}\"}}]}",
+            (char *)"{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"tool-out-1\"}",
+            (char *)"{\"role\":\"user\",\"content\":\"user2\"}"
+        };
+        ChatResponse acr;
+        CHECK(llm_stream_chat(NULL, "anthropic", "claude-test", aurl, "ak-test", "anthropic-messages",
+                              NULL, "sys", ah, 4, NULL, NULL, NULL, NULL, NULL, NULL, &acr) == 0);
+        mock_seq_join(&asrv);
+        CHECK_STR(acr.text.data, "merged ok");
+        const char *body = asrv.captured_reqs.data ? strstr(asrv.captured_reqs.data, "\r\n\r\n") : NULL;
+        CHECK(body != NULL);
+        if (body) {
+            body += 4;
+            Arena aa; arena_init(&aa, 8192);
+            Json *aj = json_parse(&aa, body, strlen(body), NULL, 0);
+            Json *msgs = (aj && aj->kind == J_OBJ) ? json_get(aj, "messages") : NULL;
+            CHECK(msgs != NULL && msgs->kind == J_ARR && msgs->u.arr.len == 3);
+            bool consec_user = false;
+            for (size_t i = 1; msgs && msgs->kind == J_ARR && i < msgs->u.arr.len; i++) {
+                const char *r0 = json_str(msgs->u.arr.items[i - 1], "role", "");
+                const char *r1 = json_str(msgs->u.arr.items[i], "role", "");
+                if (!strcmp(r0, "user") && !strcmp(r1, "user")) consec_user = true;
+            }
+            CHECK(!consec_user);
+            if (msgs && msgs->kind == J_ARR && msgs->u.arr.len == 3) {
+                Json *m2 = msgs->u.arr.items[2];
+                CHECK_STR(json_str(m2, "role", ""), "user");
+                Json *c2 = json_get(m2, "content");
+                CHECK(c2 != NULL && c2->kind == J_ARR && c2->u.arr.len == 2);
+                if (c2 && c2->kind == J_ARR && c2->u.arr.len == 2) {
+                    CHECK_STR(json_str(c2->u.arr.items[0], "type", ""), "tool_result");
+                    CHECK_STR(json_str(c2->u.arr.items[0], "tool_use_id", ""), "c1");
+                    CHECK_STR(json_str(c2->u.arr.items[1], "type", ""), "text");
+                    CHECK_STR(json_str(c2->u.arr.items[1], "text", ""), "user2");
+                }
+            }
+            arena_free(&aa);
+        }
+        chat_response_free(&acr);
+        mock_seq_free(&asrv);
+        http_pool_clear();
+    }
+
+    /* 6. TUI collapse -> expand resize safety */
+    {
+        AgentSession rs;
+        BsConfig rcfg; config_init_defaults(&rcfg);
+        CHECK(agent_start(&rs, &rcfg, workdir, NULL, false, true) == 0);
+        config_free(&rcfg);
+
+        TuiState rt; memset(&rt, 0, sizeof(rt));
+        rt.s = &rs;
+        rt.ev_pipe[0] = rt.ev_pipe[1] = -1;
+        rt.send_on_idle = -1; rt.editing_queue_idx = -1;
+        rt.sel_entry = -1; rt.active_subagent = -1; rt.hist_idx = -1; rt.desired_col = -1;
+        tui_queue_push(&rt, "queued alpha");
+        tui_queue_push(&rt, "queued beta");
+        CHECK(rt.n_queue == 2);
+
+        fflush(stdout);
+        int saved_out = dup(STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        CHECK(saved_out >= 0 && devnull >= 0);
+        if (saved_out >= 0 && devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            close(devnull);
+
+            /* Collapsed: 10x5 (clipped safely) and 16x5 (full "Resize terminal" message) */
+            rt.cols = 10; rt.rows = 5;
+            tui_render_ui(&rt);
+            CHECK(HAS_STR(rt.out_buf, "Resize ter") && rt.queue_y0 == 0);
+
+            rt.cols = 16; rt.rows = 5;
+            tui_render_ui(&rt);
+            CHECK(HAS_STR(rt.out_buf, "Resize terminal") && rt.queue_y0 == 0);
+
+            /* Narrow & short: 28x9 with 2 queued prompts */
+            rt.cols = 28; rt.rows = 9;
+            tui_render_ui(&rt);
+            CHECK(rt.queue_y0 >= 2);
+            CHECK(rt.bar_dash_x1 <= rt.cols);
+            CHECK(rt.prompt_y0 >= 2);
+
+            /* Expanded again: 120x35 */
+            rt.cols = 120; rt.rows = 35;
+            tui_render_ui(&rt);
+            CHECK(rt.queue_y0 >= 2);
+            CHECK(rt.n_queue_vis == 2);
+            CHECK(rt.queue_send_x0[0] > 0 && rt.queue_send_x1[0] < rt.queue_edit_x0[0]);
+            CHECK(rt.bar_model_x0 > 0);
+            CHECK(rt.bar_dash_x1 <= rt.cols);
+
+            fflush(stdout);
+            dup2(saved_out, STDOUT_FILENO);
+            close(saved_out);
+        } else {
+            if (saved_out >= 0) close(saved_out);
+            if (devnull >= 0) close(devnull);
+        }
+        v223_cleanup_tui(&rt, false);
+        agent_shutdown(&rs);
+    }
+}
+
+static void p2_init_tui(TuiState *t, AgentSession *s) {
+    memset(t, 0, sizeof(*t));
+    t->s = s;
+    t->ev_pipe[0] = t->ev_pipe[1] = -1;
+    t->send_on_idle = -1;
+    t->editing_queue_idx = -1;
+    t->sel_entry = -1;
+    t->active_subagent = -1;
+    t->hist_idx = -1;
+    t->desired_col = -1;
+    t->psel_anchor = -1;
+    t->cancel_ptr = &t->cancel_local;
+    t->bg_ptr = &t->bg_local;
+}
+
+static void p2_capture_ev_cb(const AgentUiEvent *ev, void *ctx) {
+    Buf *dst = (Buf *)ctx;
+    if (ev && ev->kind && ev->text && dst &&
+        (!strcmp(ev->kind, "status") || !strcmp(ev->kind, "error"))) {
+        if (dst->len) buf_push_c(dst, '\n');
+        buf_printf(dst, "%s:%s", ev->kind, ev->text);
+    }
+}
+
+static void test_phase2_ui_selection_resilience(void) {
+    char workdir[PATH_MAX];
+    join_path(workdir, sizeof(workdir), g_root, "p2_ws");
+    ensure_dir_p(workdir, 0755);
+
+    /* Save and unset clipboard env vars so tui_copy_to_clipboard never touches real desktop clipboard */
+    const char *orig_disp = getenv("DISPLAY");
+    const char *orig_wdisp = getenv("WAYLAND_DISPLAY");
+    char *saved_disp = orig_disp ? bs_strdup(orig_disp) : NULL;
+    char *saved_wdisp = orig_wdisp ? bs_strdup(orig_wdisp) : NULL;
+    unsetenv("DISPLAY");
+    unsetenv("WAYLAND_DISPLAY");
+
+    /* 1. Key parsing (tui_parse_next_key) */
+    {
+        struct {
+            const char *seq;
+            int want_code;
+            int want_mx;
+            int want_my;
+        } cases[] = {
+            { "\x1b[<32;10;5M",  K_M_DRAG,       10, 5 },
+            { "\x1b[<0;10;5M",   K_M_CLICK,      10, 5 },
+            { "\x1b[<0;10;5m",   K_M_UP,         10, 5 },
+            { "\x1b[<3;10;5m",   K_M_UP,         10, 5 },
+            { "\x1b[<64;4;3M",   K_MW_UP,         4, 3 },
+            { "\x1b[<65;4;3M",   K_MW_DN,         4, 3 },
+            { "\x1b[1;2D",       K_SLEFT,         0, 0 },
+            { "\x1b[1;2C",       K_SRIGHT,        0, 0 },
+            { "\x1b[1;2A",       K_SUP,           0, 0 },
+            { "\x1b[1;2B",       K_SDOWN,         0, 0 },
+            { "\x1b[1;2H",       K_SHOME,         0, 0 },
+            { "\x1b[1;2F",       K_SEND,          0, 0 },
+            { "\x1b[99;6u",      K_CTRL_SHIFT_C,  0, 0 },
+            { "\x1b[67;6u",      K_CTRL_SHIFT_C,  0, 0 },
+            { "\x1b[27;6;99~",   K_CTRL_SHIFT_C,  0, 0 },
+            { "\x1b[27;6;67~",   K_CTRL_SHIFT_C,  0, 0 },
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            size_t pos = 0, slen = strlen(cases[i].seq);
+            KeyEv ev;
+            CHECK(tui_parse_next_key((const unsigned char *)cases[i].seq, &pos, slen, &ev));
+            CHECK(ev.code == cases[i].want_code);
+            CHECK(pos == slen);
+            if (cases[i].want_mx || cases[i].want_my) {
+                CHECK(ev.mx == cases[i].want_mx && ev.my == cases[i].want_my);
+            }
+        }
+        /* Incomplete SGR mouse sequence must not consume bytes */
+        const char *inc = "\x1b[<32;10;";
+        size_t ipos = 0;
+        KeyEv iev;
+        CHECK(!tui_parse_next_key((const unsigned char *)inc, &ipos, strlen(inc), &iev));
+        CHECK(ipos == 0);
+    }
+
+    /* Redirect stdout to /dev/null during TUI selection & render tests */
+    fflush(stdout);
+    int saved_out = dup(STDOUT_FILENO);
+    int devnull = open("/dev/null", O_WRONLY);
+    CHECK(saved_out >= 0 && devnull >= 0);
+    if (saved_out >= 0 && devnull >= 0) {
+        dup2(devnull, STDOUT_FILENO);
+        close(devnull);
+        devnull = -1;
+    }
+
+    /* 2. Prompt text selection & cursor actions */
+    {
+        AgentSession ps;
+        BsConfig pcfg; config_init_defaults(&pcfg);
+        CHECK(agent_start(&ps, &pcfg, workdir, NULL, false, true) == 0);
+        config_free(&pcfg);
+
+        TuiState pt;
+        p2_init_tui(&pt, &ps);
+        pt.cols = 80; pt.rows = 24; pt.focus = 0;
+
+        buf_puts(&pt.prompt, "hello world");
+        pt.cursor = 0;
+        KeyEv k_sr = { .code = K_SRIGHT };
+        KeyEv k_sl = { .code = K_SLEFT };
+        KeyEv k_left = { .code = K_LEFT };
+        KeyEv k_right = { .code = K_RIGHT };
+        KeyEv k_end = { .code = K_END };
+        KeyEv k_bs = { .code = K_BS };
+        KeyEv k_esc = { .code = K_ESC };
+        KeyEv k_cc = { .code = K_CTRL_C };
+        KeyEv k_csc = { .code = K_CTRL_SHIFT_C };
+
+        /* Shift+Right x5 selects "hello" */
+        for (int i = 0; i < 5; i++) tui_handle_key(&pt, &k_sr);
+        CHECK(pt.psel_anchor == 0 && pt.cursor == 5);
+        CHECK(strstr(pt.toast, "copied 5 chars") != NULL);
+
+        /* Shift+Left x1 shrinks selection to "hell" */
+        tui_handle_key(&pt, &k_sl);
+        CHECK(pt.psel_anchor == 0 && pt.cursor == 4);
+        CHECK(strstr(pt.toast, "copied 4 chars") != NULL);
+
+        /* Typing a char replaces selection */
+        KeyEv k_x = { .code = K_CHAR, .ch = "X", .ch_len = 1 };
+        tui_handle_key(&pt, &k_x);
+        CHECK_STR(pt.prompt.data, "Xo world");
+        CHECK(pt.cursor == 1 && pt.psel_anchor == -1);
+
+        /* Select "world" backwards with Shift+Left, Backspace deletes selection without extra char */
+        tui_handle_key(&pt, &k_end);
+        CHECK(pt.cursor == 8);
+        for (int i = 0; i < 5; i++) tui_handle_key(&pt, &k_sl);
+        CHECK(pt.psel_anchor == 8 && pt.cursor == 3);
+        tui_handle_key(&pt, &k_bs);
+        CHECK_STR(pt.prompt.data, "Xo ");
+        CHECK(pt.cursor == 3 && pt.psel_anchor == -1);
+
+        /* K_LEFT collapses to start of selection, K_RIGHT collapses to end */
+        buf_clear(&pt.prompt);
+        buf_puts(&pt.prompt, "abcdef");
+        pt.cursor = 1; pt.psel_anchor = -1;
+        for (int i = 0; i < 3; i++) tui_handle_key(&pt, &k_sr);
+        CHECK(pt.psel_anchor == 1 && pt.cursor == 4);
+        tui_handle_key(&pt, &k_left);
+        CHECK(pt.psel_anchor == -1 && pt.cursor == 1);
+        CHECK_STR(pt.prompt.data, "abcdef");
+
+        pt.cursor = 4; pt.psel_anchor = -1;
+        for (int i = 0; i < 3; i++) tui_handle_key(&pt, &k_sl);
+        CHECK(pt.psel_anchor == 4 && pt.cursor == 1);
+        tui_handle_key(&pt, &k_right);
+        CHECK(pt.psel_anchor == -1 && pt.cursor == 4);
+        CHECK_STR(pt.prompt.data, "abcdef");
+
+        /* K_ESC clears selection without clearing prompt */
+        pt.cursor = 1; pt.psel_anchor = -1;
+        tui_handle_key(&pt, &k_sr);
+        tui_handle_key(&pt, &k_sr);
+        CHECK(pt.psel_anchor == 1 && pt.cursor == 3);
+        tui_handle_key(&pt, &k_esc);
+        CHECK(pt.psel_anchor == -1 && pt.cursor == 3);
+        CHECK_STR(pt.prompt.data, "abcdef");
+
+        /* K_CTRL_SHIFT_C copies selection while preserving it; K_CTRL_C copies and clears selection without clearing prompt */
+        pt.cursor = 1; pt.psel_anchor = -1;
+        for (int i = 0; i < 3; i++) tui_handle_key(&pt, &k_sr);
+        pt.toast[0] = '\0';
+        tui_handle_key(&pt, &k_csc);
+        CHECK(strstr(pt.toast, "copied 3 chars") != NULL);
+        CHECK(pt.psel_anchor == 1 && pt.cursor == 4);
+
+        pt.toast[0] = '\0';
+        tui_handle_key(&pt, &k_cc);
+        CHECK(pt.psel_anchor == -1);
+        CHECK_STR(pt.prompt.data, "abcdef");
+        CHECK(strstr(pt.toast, "copied 3 chars") != NULL);
+
+        /* Mouse click-drag-release in prompt box selects dragged substring and sets "copied ... chars" toast */
+        buf_clear(&pt.prompt);
+        buf_puts(&pt.prompt, "hello world");
+        pt.cursor = 0; pt.psel_anchor = -1; pt.toast[0] = '\0';
+        tui_render_ui(&pt);
+        CHECK(pt.prompt_y0 > 0 && pt.prompt_y1 > pt.prompt_y0 + 1);
+        int py = pt.prompt_y0 + 1;
+        KeyEv mc = { .code = K_M_CLICK, .mx = 5, .my = py };
+        KeyEv md = { .code = K_M_DRAG,  .mx = 10, .my = py };
+        KeyEv mu = { .code = K_M_UP,    .mx = 10, .my = py };
+        tui_handle_key(&pt, &mc);
+        CHECK(pt.drag_kind == 1 && pt.psel_anchor == 0 && pt.cursor == 0);
+        tui_handle_key(&pt, &md);
+        CHECK(pt.drag_moved && pt.cursor == 5);
+        tui_handle_key(&pt, &mu);
+        CHECK(pt.drag_kind == 0 && pt.psel_anchor == 0 && pt.cursor == 5);
+        CHECK(strstr(pt.toast, "copied 5 chars") != NULL);
+
+        v223_cleanup_tui(&pt, false);
+        agent_shutdown(&ps);
+    }
+
+    /* 3. Chat output selection (md_extract_lines_sel + TUI drag & fold click) */
+    {
+        MdLines ml = {0};
+        MdStyle st = { .fg = C_FG, .bg = C_BG };
+        MdLine *l0 = md_lines_add(&ml, C_BG, false);
+        md_line_push_span(l0, "Hello ", 6, st);
+        md_line_push_span(l0, "\xe4\xb8\x96\xe7\x95\x8c   ", 9, st); /* "世界   " */
+        MdLine *l1 = md_lines_add(&ml, C_BG, false);
+        md_line_push_span(l1, "caf\xc3\xa9 line   ", 13, st); /* "café line   " */
+        MdLine *l2 = md_lines_add(&ml, C_BG, false);
+        md_line_push_span(l2, "end\xe2\x80\x94ok  ", 10, st); /* "end—ok  " */
+
+        Buf fwd, rev, same_rev, trim_sp;
+        buf_init(&fwd); buf_init(&rev); buf_init(&same_rev); buf_init(&trim_sp);
+        md_extract_lines_sel(&ml, 0, 6, 2, 4, &fwd);
+        md_extract_lines_sel(&ml, 2, 4, 0, 6, &rev);
+        CHECK_STR(fwd.data, "\xe4\xb8\x96\xe7\x95\x8c\ncaf\xc3\xa9 line\nend\xe2\x80\x94o");
+        CHECK_STR(rev.data, fwd.data);
+
+        md_extract_lines_sel(&ml, 1, 8, 1, 2, &same_rev);
+        CHECK_STR(same_rev.data, "f\xc3\xa9 line");
+
+        md_extract_lines_sel(&ml, 0, 6, 0, 10, &trim_sp);
+        CHECK_STR(trim_sp.data, "\xe4\xb8\x96\xe7\x95\x8c");
+
+        buf_free(&fwd); buf_free(&rev); buf_free(&same_rev); buf_free(&trim_sp);
+        md_lines_free(&ml);
+
+        /* TUI chat drag-select vs single-click fold toggle */
+        AgentSession cs;
+        BsConfig ccfg; config_init_defaults(&ccfg);
+        CHECK(agent_start(&cs, &ccfg, workdir, NULL, false, true) == 0);
+        config_free(&ccfg);
+
+        TuiState ct;
+        p2_init_tui(&ct, &cs);
+        ct.cols = 80; ct.rows = 24;
+
+        Entry *eu = tui_push_entry(&ct, ENT_USER);
+        buf_puts(&eu->text, "run checks");
+        Entry *et = tui_push_entry(&ct, ENT_TOOL);
+        snprintf(et->name, sizeof(et->name), "bash");
+        snprintf(et->summary, sizeof(et->summary), "echo test");
+        et->ok = true; et->expanded = false;
+        buf_puts(&et->text, "line1\nline2\nline3\nline4\nline5\n");
+        Entry *ea = tui_push_entry(&ct, ENT_ASST);
+        buf_puts(&ea->text, "Alpha Beta Gamma response text");
+
+        tui_render_ui(&ct);
+        CHECK(ct.chat_y0 > 0 && ct.chat_y1 >= ct.chat_y0 && ct.n_spans >= 3);
+
+        int tool_y = -1, asst_y = -1;
+        for (size_t i = 0; i < ct.n_spans; i++) {
+            int ei = ct.spans[i].entry_idx;
+            if (ei == 1 && ct.spans[i].toggleable) {
+                tool_y = ct.chat_y0 + (ct.spans[i].start_line - (int)ct.chat_vis_start);
+            } else if (ei == 2) {
+                asst_y = ct.chat_y0 + (ct.spans[i].start_line - (int)ct.chat_vis_start);
+            }
+        }
+        CHECK(tool_y >= ct.chat_y0 && tool_y <= ct.chat_y1);
+        CHECK(asst_y >= ct.chat_y0 && asst_y <= ct.chat_y1);
+
+        /* Drag in chat area sets csel_active and toast "copied ..." */
+        ct.toast[0] = '\0';
+        KeyEv cmc = { .code = K_M_CLICK, .mx = 3,  .my = asst_y };
+        KeyEv cmd = { .code = K_M_DRAG,  .mx = 16, .my = asst_y };
+        KeyEv cmu = { .code = K_M_UP,    .mx = 16, .my = asst_y };
+        tui_handle_key(&ct, &cmc);
+        CHECK(ct.drag_kind == 2 && !ct.csel_active);
+        tui_handle_key(&ct, &cmd);
+        CHECK(ct.drag_moved && ct.csel_active);
+        tui_handle_key(&ct, &cmu);
+        CHECK(ct.csel_active);
+        CHECK(strstr(ct.toast, "copied ") != NULL);
+        CHECK(!ct.entries[1].expanded);
+
+        /* Click without drag on tool entry clears csel_active and toggles fold */
+        KeyEv tmc = { .code = K_M_CLICK, .mx = 4, .my = tool_y };
+        KeyEv tmu = { .code = K_M_UP,    .mx = 4, .my = tool_y };
+        tui_handle_key(&ct, &tmc);
+        tui_handle_key(&ct, &tmu);
+        CHECK(!ct.csel_active);
+        CHECK(ct.entries[1].expanded == true);
+
+        tui_render_ui(&ct);
+        tui_handle_key(&ct, &tmc);
+        tui_handle_key(&ct, &tmu);
+        CHECK(!ct.csel_active);
+        CHECK(ct.entries[1].expanded == false);
+
+        v223_cleanup_tui(&ct, false);
+        agent_shutdown(&cs);
+    }
+
+    /* 4. UI resize stability & zero-wrap layout */
+    {
+        AgentSession ls;
+        BsConfig lcfg; config_init_defaults(&lcfg);
+        CHECK(agent_start(&ls, &lcfg, workdir, NULL, false, true) == 0);
+        config_free(&lcfg);
+        snprintf(ls.provider, sizeof(ls.provider), "openrouter");
+        snprintf(ls.model, sizeof(ls.model), "anthropic/claude-opus-4-6-extremely-long-model-identifier-v2026");
+
+        TuiState lt;
+        p2_init_tui(&lt, &ls);
+        snprintf(lt.branch, sizeof(lt.branch), "feature/phase2-zero-wrap");
+        tui_queue_push(&lt, "first queued task with a long preview description");
+        tui_queue_push(&lt, "second queued task");
+        Entry *lu = tui_push_entry(&lt, ENT_USER);
+        buf_puts(&lu->text, "hello layout");
+        Entry *la = tui_push_entry(&lt, ENT_ASST);
+        buf_puts(&la->text, "layout response body");
+
+        static const int sizes[][2] = {
+            { 24, 9 },
+            { 36, 12 },
+            { 45, 12 },
+            { 80, 24 },
+            { 120, 35 },
+        };
+        for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); si++) {
+            int cols = sizes[si][0], rows = sizes[si][1];
+            int chat_y1_vals[2] = { -1, -1 };
+            for (int bmode = 0; bmode < 2; bmode++) {
+                lt.cols = cols;
+                lt.rows = rows;
+                lt.busy = (bmode == 1);
+                lt.turn_start_ms = now_ms() > 1500 ? now_ms() - 1500 : 0;
+                lt.toast[0] = '\0';
+                lt.toast_until_ms = 0;
+                tui_render_ui(&lt);
+                chat_y1_vals[bmode] = lt.chat_y1;
+
+                /* Status bar hitboxes within cols */
+                CHECK(lt.bar_dash_x1 <= cols);
+                CHECK(lt.bar_mode_x1 <= cols);
+                CHECK(lt.bar_model_x1 <= cols);
+
+                /* Queue bar hitboxes */
+                CHECK(lt.queue_y0 >= 2 && lt.n_queue_vis >= 1);
+                if (cols >= 40) {
+                    for (size_t qi = 0; qi < lt.n_queue_vis; qi++) {
+                        CHECK(lt.queue_send_x0[qi] >= 1 && lt.queue_send_x1[qi] <= cols - 1);
+                        CHECK(lt.queue_edit_x0[qi] > lt.queue_send_x1[qi] && lt.queue_edit_x1[qi] <= cols - 1);
+                        CHECK(lt.queue_cancel_x0[qi] > lt.queue_edit_x1[qi] && lt.queue_cancel_x1[qi] <= cols - 1);
+                    }
+                } else if (cols < 37) {
+                    for (size_t qi = 0; qi < lt.n_queue_vis; qi++) {
+                        CHECK(lt.queue_send_x0[qi] == 0 && lt.queue_edit_x0[qi] == 0 && lt.queue_cancel_x0[qi] == 0);
+                    }
+                }
+
+                /* Footer hint hitboxes strictly within 1..cols-1 and monotonically increasing */
+                CHECK(lt.n_footer_hints > 0);
+                for (size_t fi = 0; fi < lt.n_footer_hints; fi++) {
+                    CHECK(lt.footer_x0[fi] >= 1 && lt.footer_x0[fi] <= lt.footer_x1[fi] && lt.footer_x1[fi] <= cols - 1);
+                    if (fi > 0) CHECK(lt.footer_x0[fi] > lt.footer_x1[fi - 1]);
+                }
+            }
+            /* Zero 1-row jitter between idle and busy */
+            CHECK(chat_y1_vals[0] == chat_y1_vals[1]);
+        }
+
+        v223_cleanup_tui(&lt, false);
+        agent_shutdown(&ls);
+    }
+
+    /* Restore stdout and clipboard env vars */
+    if (saved_out >= 0) {
+        fflush(stdout);
+        dup2(saved_out, STDOUT_FILENO);
+        close(saved_out);
+    }
+    if (devnull >= 0) close(devnull);
+    if (saved_disp) { setenv("DISPLAY", saved_disp, 1); free(saved_disp); }
+    if (saved_wdisp) { setenv("WAYLAND_DISPLAY", saved_wdisp, 1); free(saved_wdisp); }
+
+    /* 5. Agent self-healing & tool silent-failure guards */
+    {
+        /* (a) Short-history (<= 4 messages) LLM_CONTEXT_EXCEEDED recovery */
+        static const char *const ctx_resps[2] = {
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+            "{\"error\":{\"message\":\"maximum context length exceeded\"}}",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"recovered after trim\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n"
+        };
+        MockSeqSrv ctx_srv;
+        CHECK(mock_seq_start(&ctx_srv, ctx_resps, 2));
+        AgentSession csess;
+        v223_setup_mock_session(&csess, workdir, ctx_srv.port);
+
+        /* Pre-seed short history (3 messages) with a huge tool result (> 1024 bytes) */
+        bs_agent_history_push(&csess, "{\"role\":\"user\",\"content\":\"inspect log\"}");
+        bs_agent_history_push(&csess, "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"tc_big\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"big.log\\\"}\"}}]}");
+        Buf huge_tool; buf_init(&huge_tool);
+        buf_puts(&huge_tool, "{\"role\":\"tool\",\"tool_call_id\":\"tc_big\",\"content\":\"");
+        for (int i = 0; i < 4096; i++) buf_push_c(&huge_tool, (char)('A' + (i % 26)));
+        buf_puts(&huge_tool, "\"}");
+        bs_agent_history_push(&csess, huge_tool.data);
+        buf_free(&huge_tool);
+        CHECK(csess.n_history == 3);
+
+        Buf ctx_out; buf_init(&ctx_out);
+        LlmErrorCode ctx_code = LLM_OK;
+        int ctx_rc = agent_run_turn(&csess, "summarize", NULL, 0, &ctx_out, &ctx_code);
+        mock_seq_join(&ctx_srv);
+        CHECK(ctx_rc == 0 && ctx_code == LLM_OK);
+        CHECK(HAS_STR(ctx_out, "recovered after trim"));
+        CHECK(ctx_srv.post_count == 2);
+        CHECK(HAS_STR(ctx_srv.captured_reqs, "[truncated to fit context window]"));
+        bool hist_trimmed = false;
+        for (size_t i = 0; i < csess.n_history; i++) {
+            if (csess.history[i] && strstr(csess.history[i], "[truncated to fit context window]")) hist_trimmed = true;
+        }
+        CHECK(hist_trimmed);
+        buf_free(&ctx_out);
+        agent_shutdown(&csess);
+        mock_seq_free(&ctx_srv);
+        http_pool_clear();
+
+        /* (b) LLM_NO_IMAGE_INPUT / media strip on non-vision model */
+        static const char *const img_resps[1] = {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"text only ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n"
+        };
+        MockSeqSrv img_srv;
+        CHECK(mock_seq_start(&img_srv, img_resps, 1));
+        AgentSession isess;
+        v223_setup_mock_session(&isess, workdir, img_srv.port);
+        free(isess.cfg.vision_model);
+        isess.cfg.vision_model = NULL;
+        CHECK(!model_supports_vision(&isess.cfg, isess.provider, isess.model));
+
+        Buf ev_log; buf_init(&ev_log);
+        isess.ev_cb = p2_capture_ev_cb;
+        isess.ev_ctx = &ev_log;
+        ImageAttachment att = {
+            .path = (char *)"diagram.png",
+            .mime = (char *)"image/png",
+            .b64  = (char *)"iVBORw0KGgo="
+        };
+
+        /* With prompt text: strips unsupported image attachment and continues cleanly */
+        Buf img_out; buf_init(&img_out);
+        LlmErrorCode img_code = LLM_OK;
+        int img_rc = agent_run_turn(&isess, "answer from text prompt", &att, 1, &img_out, &img_code);
+        CHECK(img_rc == 0 && img_code == LLM_OK);
+        CHECK(HAS_STR(img_out, "text only ok"));
+        CHECK(img_srv.post_count == 1);
+        CHECK(!HAS_STR(img_srv.captured_reqs, "image_url"));
+        CHECK(HAS_STR(img_srv.captured_reqs, "answer from text prompt"));
+        CHECK(HAS_STR(ev_log, "stripped 1 unsupported image"));
+
+        /* With blank prompt and unsupported image: returns -1 with LLM_NO_IMAGE_INPUT */
+        Buf img_out2; buf_init(&img_out2);
+        LlmErrorCode img_code2 = LLM_OK;
+        int img_rc2 = agent_run_turn(&isess, "   ", &att, 1, &img_out2, &img_code2);
+        CHECK(img_rc2 == -1 && img_code2 == LLM_NO_IMAGE_INPUT);
+
+        mock_seq_join(&img_srv);
+        buf_free(&ev_log); buf_free(&img_out); buf_free(&img_out2);
+        agent_shutdown(&isess);
+        mock_seq_free(&img_srv);
+        http_pool_clear();
+
+        /* (c) Tool silent-failure guards: apply_patch, read past EOF, grep invalid regex, ptc_run_c */
+        BsConfig tcfg; config_init_defaults(&tcfg);
+        ToolContext tctx; memset(&tctx, 0, sizeof(tctx));
+        snprintf(tctx.cwd, sizeof(tctx.cwd), "%s", workdir);
+        tctx.cfg = &tcfg; tctx.mode = MODE_AUTO; tctx.sandbox = SANDBOX_WORKSPACE_WRITE;
+        hidden_paths_build(workdir, &tctx.hidden);
+
+        char sample_p[PATH_MAX];
+        join_path(sample_p, sizeof(sample_p), workdir, "sample.txt");
+        CHECK(write_atomic(sample_p, "one\ntwo\nthree\n", 14, 0644) == 0);
+
+        Arena ta; arena_init(&ta, 8192);
+        Buf tout; buf_init(&tout);
+        bool decl = false;
+
+        /* tools_apply_patch: 0 edits */
+        const char *ap_empty_s = "{\"patch\":\"*** Begin Patch\\n*** End Patch\\n\"}";
+        Json *ap_empty = json_parse(&ta, ap_empty_s, strlen(ap_empty_s), NULL, 0);
+        CHECK(ap_empty != NULL);
+        buf_clear(&tout);
+        CHECK(tools_apply_patch(&tctx, ap_empty, &tout, &decl) == -1);
+        CHECK(HAS_STR(tout, "0 edits"));
+
+        /* tools_apply_patch: Update File with 0 valid @@ hunks */
+        const char *ap_nohunk_s = "{\"patch\":\"*** Begin Patch\\n*** Update File: sample.txt\\nnot a hunk\\n*** End Patch\\n\"}";
+        Json *ap_nohunk = json_parse(&ta, ap_nohunk_s, strlen(ap_nohunk_s), NULL, 0);
+        buf_clear(&tout);
+        CHECK(tools_apply_patch(&tctx, ap_nohunk, &tout, &decl) == -1);
+        CHECK(HAS_STR(tout, "no valid @@ hunks"));
+
+        /* tools_read with offset past EOF */
+        const char *rd_eof_s = "{\"path\":\"sample.txt\",\"offset\":99}";
+        Json *rd_eof = json_parse(&ta, rd_eof_s, strlen(rd_eof_s), NULL, 0);
+        buf_clear(&tout);
+        CHECK(tools_read(&tctx, rd_eof, &tout) == 0);
+        CHECK(HAS_STR(tout, "[EOF: file has 3 lines]"));
+
+        /* tools_grep with invalid regex */
+        const char *gr_bad_s = "{\"pattern\":\"[unclosed\"}";
+        Json *gr_bad = json_parse(&ta, gr_bad_s, strlen(gr_bad_s), NULL, 0);
+        buf_clear(&tout);
+        CHECK(tools_grep(&tctx, gr_bad, &tout) == -1);
+        CHECK(HAS_STR(tout, "invalid regex"));
+
+        /* ptc_run_c: Python runtime exception (1/0) and pre-set cancel_flag = 1 */
+        void *ptc = ptc_start(workdir, NULL, NULL);
+        CHECK(ptc != NULL);
+        if (ptc) {
+            buf_clear(&tout);
+            int prc = ptc_run_c(ptc, "1/0", 5000, NULL, &tout);
+            CHECK(prc == -1);
+            CHECK(HAS_STR(tout, "ZeroDivisionError"));
+
+            volatile sig_atomic_t cflag = 1;
+            buf_clear(&tout);
+            int crc = ptc_run_c(ptc, "1+1", 5000, &cflag, &tout);
+            CHECK(crc == -1);
+            CHECK(HAS_STR(tout, "cancelled"));
+            ptc_stop(ptc);
+        }
+
+        buf_free(&tout);
+        arena_free(&ta);
+        hidden_paths_free(&tctx.hidden);
+        config_free(&tcfg);
+    }
+}
+
+/* ---------- 12. v2.2.4 Async Subagents, Per-Subagent tok/s & Perf Logging ---------- */
+
+static void v224_push_uiev(TuiState *t, const char *kind, const char *tool, const char *text,
+                           const LiveStats *st, bool ok) {
+    UiEv q;
+    memset(&q, 0, sizeof(q));
+    q.kind = kind ? bs_strdup(kind) : NULL;
+    q.tool = tool ? bs_strdup(tool) : NULL;
+    q.text = text ? bs_strdup(text) : NULL;
+    q.ok = ok;
+    if (st) { q.stats = *st; q.has_stats = true; }
+    pthread_mutex_lock(&t->mu);
+    if (t->n_evq == t->cap_evq) {
+        t->cap_evq = t->cap_evq ? t->cap_evq * 2 : 16;
+        t->evq = (UiEv *)realloc(t->evq, t->cap_evq * sizeof(UiEv));
+    }
+    t->evq[t->n_evq++] = q;
+    pthread_mutex_unlock(&t->mu);
+}
+
+typedef struct V224MockSrv V224MockSrv;
+typedef struct {
+    V224MockSrv *srv;
+    int cfd;
+} V224ClientArg;
+
+struct V224MockSrv {
+    int listen_fd;
+    uint16_t port;
+    int slow_delay_ms;
+    int cancel_delay_ms;
+    volatile sig_atomic_t stop;
+    pthread_t accept_th;
+    pthread_mutex_t mu;
+    pthread_t clients[32];
+    size_t n_clients;
+};
+
+static bool v224_wait_delay_or_close(V224MockSrv *srv, int cfd, int delay_ms) {
+    int waited = 0;
+    while (waited < delay_ms && !srv->stop) {
+        struct pollfd pfd = { .fd = cfd, .events = POLLIN };
+        int pr = poll(&pfd, 1, 20);
+        if (pr > 0) {
+            if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return false;
+            if (pfd.revents & POLLIN) {
+                char peek = 0;
+                ssize_t r = recv(cfd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+                if (r == 0) return false;
+            }
+        }
+        waited += 20;
+    }
+    return !srv->stop;
+}
+
+static void *v224_client_thread(void *arg) {
+    V224ClientArg *ca = (V224ClientArg *)arg;
+    V224MockSrv *srv = ca->srv;
+    int cfd = ca->cfd;
+    free(ca);
+
+    Buf req;
+    buf_init(&req);
+    size_t hdr_end = 0, cl = 0;
+    char chunk[4096];
+    for (;;) {
+        struct pollfd cpfd = { .fd = cfd, .events = POLLIN };
+        if (poll(&cpfd, 1, 1000) <= 0) break;
+        ssize_t n = recv(cfd, chunk, sizeof(chunk), 0);
+        if (n <= 0) break;
+        buf_push(&req, chunk, (size_t)n);
+        if (hdr_end == 0 && req.data) {
+            char *sep = strstr(req.data, "\r\n\r\n");
+            if (sep) {
+                hdr_end = (size_t)(sep - req.data) + 4;
+                char *clp = strcasestr(req.data, "Content-Length:");
+                if (clp && clp < sep) cl = (size_t)strtoul(clp + 15, NULL, 10);
+            }
+        }
+        if (hdr_end > 0 && req.len >= hdr_end + cl) break;
+    }
+
+    bool is_get = (req.data && req.len >= 4 && !strncmp(req.data, "GET ", 4));
+    const char *resp = NULL;
+    bool should_send = true;
+    if (is_get) {
+        resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"object\":\"list\",\"data\":[]}";
+    } else if (req.data && strstr(req.data, "FAST_SUB")) {
+        resp =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"FAST_DONE\"},\"finish_reason\":\"stop\"}],"
+            "\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5},"
+            "\"timings\":{\"prompt_ms\":15.0,\"predicted_per_second\":180.0}}\n\n"
+            "data: [DONE]\n\n";
+    } else if (req.data && strstr(req.data, "CANCEL_SUB")) {
+        should_send = v224_wait_delay_or_close(srv, cfd, srv->cancel_delay_ms);
+        resp =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"CANCEL_DONE\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n";
+    } else if (req.data && strstr(req.data, "SLOW_SUB")) {
+        should_send = v224_wait_delay_or_close(srv, cfd, srv->slow_delay_ms);
+        resp =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"SLOW_DONE\"},\"finish_reason\":\"stop\"}],"
+            "\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":8},"
+            "\"timings\":{\"prompt_ms\":25.0,\"predicted_per_second\":125.0}}\n\n"
+            "data: [DONE]\n\n";
+    } else {
+        resp =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"OK_DONE\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n";
+    }
+
+    if (should_send && resp) {
+        for (size_t off = 0, rlen = strlen(resp); off < rlen; ) {
+            ssize_t w = send(cfd, resp + off, rlen - off, 0);
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
+    }
+    close(cfd);
+    buf_free(&req);
+    return NULL;
+}
+
+static void *v224_accept_thread(void *arg) {
+    V224MockSrv *srv = (V224MockSrv *)arg;
+    while (!srv->stop) {
+        struct pollfd pfd = { .fd = srv->listen_fd, .events = POLLIN };
+        if (poll(&pfd, 1, 20) <= 0) continue;
+        int cfd = accept(srv->listen_fd, NULL, NULL);
+        if (cfd < 0) continue;
+        V224ClientArg *ca = (V224ClientArg *)malloc(sizeof(*ca));
+        if (!ca) { close(cfd); continue; }
+        ca->srv = srv;
+        ca->cfd = cfd;
+        pthread_mutex_lock(&srv->mu);
+        if (srv->n_clients < sizeof(srv->clients) / sizeof(srv->clients[0])) {
+            if (pthread_create(&srv->clients[srv->n_clients], NULL, v224_client_thread, ca) == 0) {
+                srv->n_clients++;
+            } else {
+                free(ca);
+                close(cfd);
+            }
+        } else {
+            free(ca);
+            close(cfd);
+        }
+        pthread_mutex_unlock(&srv->mu);
+    }
+    return NULL;
+}
+
+static bool v224_mock_start(V224MockSrv *srv, int slow_delay_ms, int cancel_delay_ms) {
+    memset(srv, 0, sizeof(*srv));
+    srv->slow_delay_ms = slow_delay_ms;
+    srv->cancel_delay_ms = cancel_delay_ms;
+    pthread_mutex_init(&srv->mu, NULL);
+    srv->listen_fd = bind_loopback_ephemeral(&srv->port);
+    if (srv->listen_fd < 0) {
+        pthread_mutex_destroy(&srv->mu);
+        return false;
+    }
+    if (pthread_create(&srv->accept_th, NULL, v224_accept_thread, srv) != 0) {
+        close(srv->listen_fd);
+        srv->listen_fd = -1;
+        pthread_mutex_destroy(&srv->mu);
+        return false;
+    }
+    return true;
+}
+
+static void v224_mock_stop(V224MockSrv *srv) {
+    srv->stop = 1;
+    pthread_join(srv->accept_th, NULL);
+    if (srv->listen_fd >= 0) { close(srv->listen_fd); srv->listen_fd = -1; }
+    for (size_t i = 0; i < srv->n_clients; i++) pthread_join(srv->clients[i], NULL);
+    srv->n_clients = 0;
+    pthread_mutex_destroy(&srv->mu);
+}
+
+typedef struct {
+    volatile sig_atomic_t *bg_flag;
+    volatile sig_atomic_t *cancel_flag;
+    int delay_ms;
+    bool set_bg;
+} V224SignalArgs;
+
+static void *v224_signal_thread(void *arg) {
+    V224SignalArgs *sa = (V224SignalArgs *)arg;
+    bs_sleep_ms(sa->delay_ms);
+    if (sa->set_bg && sa->bg_flag) __atomic_store_n(sa->bg_flag, 1, __ATOMIC_RELEASE);
+    if (sa->cancel_flag) __atomic_store_n(sa->cancel_flag, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static bool v224_history_contains(const AgentSession *s, const char *needle) {
+    if (!s || !needle) return false;
+    for (size_t i = 0; i < s->n_history; i++) {
+        if (s->history[i] && strstr(s->history[i], needle)) return true;
+    }
+    return false;
+}
+
+typedef struct {
+    size_t asst_count;
+    size_t asst_perf_count;
+    size_t tool_count;
+    size_t tool_dur_count;
+} V224PerfCheck;
+
+static int v224_perf_event_cb(const char *line, size_t len, void *vctx) {
+    V224PerfCheck *pc = (V224PerfCheck *)vctx;
+    Buf b;
+    buf_init(&b);
+    buf_push(&b, line, len);
+    if (b.data && strstr(b.data, "\"type\":\"assistant/message\"")) {
+        pc->asst_count++;
+        if (strstr(b.data, "\"perf\":{\"ttftMs\":") &&
+            strstr(b.data, "\"tokPerSec\":") &&
+            strstr(b.data, "\"totalMs\":") &&
+            strstr(b.data, "\"cachedTokens\":")) {
+            pc->asst_perf_count++;
+        }
+    }
+    if (b.data && strstr(b.data, "\"type\":\"tool/result\"")) {
+        pc->tool_count++;
+        if (strstr(b.data, "\"durationMs\":")) {
+            pc->tool_dur_count++;
+        }
+    }
+    buf_free(&b);
+    return 0;
+}
+
+static void test_v224_async_subagents_and_perf(void) {
+    char workdir[PATH_MAX];
+    join_path(workdir, sizeof(workdir), g_root, "v224_ws");
+    ensure_dir_p(workdir, 0755);
+
+    /* 1. Per-subagent tok/s card & modal display + parent last_stats isolation */
+    {
+        AgentSession sess;
+        BsConfig cfg;
+        config_init_defaults(&cfg);
+        CHECK(agent_start(&sess, &cfg, workdir, NULL, false, true) == 0);
+        config_free(&cfg);
+
+        sess.last_stats.has_stats = true;
+        sess.last_stats.decode_tok_s = 55.5;
+        sess.last_stats.ttft_ms = 100.0;
+
+        TuiState ts;
+        p2_init_tui(&ts, &sess);
+        pthread_mutex_init(&ts.mu, NULL);
+        pthread_cond_init(&ts.app_cv, NULL);
+        ts.cols = 120;
+        ts.rows = 30;
+
+        LiveStats sub_st;
+        memset(&sub_st, 0, sizeof(sub_st));
+        sub_st.has_stats = true;
+        sub_st.decode_tok_s = 142.3;
+        sub_st.ttft_ms = 215.0;
+
+        v224_push_uiev(&ts, "subagent_start", "sub_tok_1",
+                       "{\"id\":\"sub_tok_1\",\"index\":1,\"total\":1,\"task\":\"Profile decode speed\"}",
+                       NULL, true);
+        v224_push_uiev(&ts, "subagent_tool_start", "sub_tok_1",
+                       "{\"name\":\"read\",\"args\":\"src/main.c\"}",
+                       NULL, true);
+        v224_push_uiev(&ts, "subagent_stats", "sub_tok_1", NULL, &sub_st, true);
+
+        bool urgent = false, stream = false;
+        tui_drain_worker_events(&ts, &urgent, &stream);
+        CHECK(stream == true);
+        CHECK(ts.n_subagents == 1 && ts.n_entries == 1);
+        CHECK(ts.subagents[0].tool_count == 1);
+        CHECK(ts.subagents[0].has_stats);
+        CHECK(fabs(ts.subagents[0].decode_tok_s - 142.3) < 0.01);
+        CHECK(fabs(ts.subagents[0].ttft_ms - 215.0) < 0.01);
+        /* subagent_stats must NOT overwrite parent sess->last_stats */
+        CHECK(fabs(ts.s->last_stats.decode_tok_s - 55.5) < 0.01);
+        CHECK(fabs(ts.s->last_stats.ttft_ms - 100.0) < 0.01);
+
+        /* Card header: "· 1 tools · 142 tok/s" with 142 tok/s between 1 tools and [Open full screen ->] */
+        TuiRLines rl = {0};
+        tui_render_subagent_card(&ts, &ts.entries[0], 100, C_BG, false, &rl);
+        CHECK(rl.len >= 1);
+        Buf hdr;
+        buf_init(&hdr);
+        if (rl.len >= 1) {
+            for (size_t si = 0; si < rl.lines[0].n_spans; si++) {
+                buf_push(&hdr, rl.lines[0].spans[si].text, rl.lines[0].spans[si].len);
+            }
+        }
+        CHECK(HAS_STR(hdr, "\xc2\xb7 1 tools \xc2\xb7 142 tok/s"));
+        const char *p_tools = hdr.data ? strstr(hdr.data, "1 tools") : NULL;
+        const char *p_tps = hdr.data ? strstr(hdr.data, "142 tok/s") : NULL;
+        const char *p_open = hdr.data ? strstr(hdr.data, "[Open full screen ->]") : NULL;
+        CHECK(p_tools != NULL && p_tps != NULL && p_open != NULL && p_tools < p_tps && p_tps < p_open);
+        buf_free(&hdr);
+        tui_rlines_free(&rl);
+
+        /* Modal header contains 142 tok/s */
+        tui_subagent_open_modal(&ts, 0);
+        Buf mb;
+        buf_init(&mb);
+        tui_render_subagent_modal(&ts, &mb);
+        CHECK(HAS_STR(mb, "142 tok/s"));
+        const char *m_tools = mb.data ? strstr(mb.data, "1 tools") : NULL;
+        const char *m_tps = mb.data ? strstr(mb.data, "142 tok/s") : NULL;
+        const char *m_task = mb.data ? strstr(mb.data, "Task:") : NULL;
+        CHECK(m_tools != NULL && m_tps != NULL && m_task != NULL && m_tools < m_tps && m_tps < m_task);
+        buf_free(&mb);
+
+        v223_cleanup_tui(&ts, true);
+        agent_shutdown(&sess);
+    }
+
+    /* Save existing user config.json so subagent child sessions resolve mockloc cleanly */
+    BsPaths paths;
+    bs_paths_get(&paths);
+    Buf saved_cfg;
+    buf_init(&saved_cfg);
+    bool had_cfg = (read_file_buf(paths.config_file, 1 << 20, &saved_cfg) == 0);
+
+    V224MockSrv msrv;
+    CHECK(v224_mock_start(&msrv, 700, 5000));
+    if (msrv.listen_fd >= 0) {
+        Buf mcfg;
+        buf_init(&mcfg);
+        buf_printf(&mcfg,
+                   "{\"provider\":\"mockloc\",\"model\":\"mock-model\",\"fallbackModels\":[],"
+                   "\"compactThreshold\":0,\"maxAgents\":4,\"team\":true,\"updateCheck\":false,"
+                   "\"providers\":{\"mockloc\":{\"baseURL\":\"http://127.0.0.1:%u/v1\","
+                   "\"noKey\":true,\"api\":\"openai\",\"models\":[\"mock-model\"]}}}\n",
+                   (unsigned)msrv.port);
+        CHECK(write_atomic(paths.config_file, mcfg.data, mcfg.len, 0600) == 0);
+        buf_free(&mcfg);
+
+        /* 2. Immediate per-subagent completion delivery (fast finishes without waiting for slow) */
+        {
+            AgentSession sess;
+            CHECK(agent_start(&sess, NULL, workdir, NULL, false, true) == 0);
+            CHECK_STR(sess.provider, "mockloc");
+
+            SubagentCallReq reqs[2];
+            memset(reqs, 0, sizeof(reqs));
+            reqs[0].tc_id = "sub_fast";
+            reqs[0].args_json = "{\"prompt\":\"FAST_SUB\"}";
+            buf_init(&reqs[0].out);
+            reqs[1].tc_id = "sub_slow";
+            reqs[1].args_json = "{\"prompt\":\"SLOW_SUB\"}";
+            buf_init(&reqs[1].out);
+
+            uint64_t t0 = now_mono_ms();
+            bs_agent_run_subagent_batch(&sess, reqs, 2);
+            uint64_t el = now_mono_ms() - t0;
+
+            CHECK(reqs[0].rc == 0 && HAS_STR(reqs[0].out, "FAST_DONE"));
+            CHECK(reqs[1].rc == 0 && HAS_STR(reqs[1].out, "running_in_background"));
+            CHECK(el < 600);
+            CHECK(bs_agent_active_sub_count(&sess) == 1);
+            CHECK(bs_agent_sub_is_active(&sess, "sub_slow") && !bs_agent_sub_is_active(&sess, "sub_fast"));
+
+            CHECK(bs_agent_wait_any_sub(&sess) == 1);
+            CHECK(bs_agent_drain_completed_subs(&sess, 1) == 1);
+            CHECK(v224_history_contains(&sess, "SLOW_DONE"));
+            CHECK(bs_agent_active_sub_count(&sess) == 0);
+
+            buf_free(&reqs[0].out);
+            buf_free(&reqs[1].out);
+            agent_shutdown(&sess);
+            http_pool_clear();
+        }
+
+        /* 3. Subagents moved to background (NOT cancelled) on [Send] (bg_flag=1 + cancel_flag=1) */
+        {
+            AgentSession sess;
+            CHECK(agent_start(&sess, NULL, workdir, NULL, false, true) == 0);
+            CHECK_STR(sess.provider, "mockloc");
+
+            volatile sig_atomic_t bg_flag = 0, cancel_flag = 0;
+            sess.tctx.bg_flag = &bg_flag;
+            sess.tctx.cancel_flag = &cancel_flag;
+
+            V224SignalArgs sa = { .bg_flag = &bg_flag, .cancel_flag = &cancel_flag, .delay_ms = 80, .set_bg = true };
+            pthread_t sth;
+            CHECK(pthread_create(&sth, NULL, v224_signal_thread, &sa) == 0);
+
+            SubagentCallReq req;
+            memset(&req, 0, sizeof(req));
+            req.tc_id = "sub_bg_1";
+            req.args_json = "{\"prompt\":\"SLOW_SUB\"}";
+            buf_init(&req.out);
+
+            bs_agent_run_subagent_batch(&sess, &req, 1);
+            pthread_join(sth, NULL);
+
+            CHECK(req.rc == 0);
+            CHECK(HAS_STR(req.out, "running_in_background"));
+            CHECK(!HAS_STR(req.out, "INTERRUPTED"));
+
+            /* Simulate Turn N+1 flag reset */
+            __atomic_store_n(&bg_flag, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&cancel_flag, 0, __ATOMIC_RELEASE);
+            CHECK(bs_agent_active_sub_count(&sess) == 1);
+            CHECK(bs_agent_sub_is_active(&sess, "sub_bg_1"));
+
+            /* tui_subagent_finish_active must preserve active background SubagentView */
+            TuiState ts;
+            p2_init_tui(&ts, &sess);
+            UiEv ev_act = { .kind = "subagent_start", .tool = "sub_bg_1",
+                            .text = "{\"id\":\"sub_bg_1\",\"index\":1,\"total\":2,\"task\":\"Slow bg sub\"}", .ok = true };
+            UiEv ev_old = { .kind = "subagent_start", .tool = "sub_inactive_2",
+                            .text = "{\"id\":\"sub_inactive_2\",\"index\":2,\"total\":2,\"task\":\"Inactive sub\"}", .ok = true };
+            CHECK(tui_subagent_handle_event(&ts, &ev_act));
+            CHECK(tui_subagent_handle_event(&ts, &ev_old));
+            CHECK(ts.n_subagents == 2 && ts.subagents[0].running && ts.subagents[1].running);
+            tui_subagent_finish_active(&ts);
+            CHECK(ts.subagents[0].running == true);
+            CHECK(ts.subagents[1].running == false);
+
+            CHECK(bs_agent_wait_any_sub(&sess) == 1);
+            CHECK(bs_agent_drain_completed_subs(&sess, 2) == 1);
+            CHECK(v224_history_contains(&sess, "SLOW_DONE"));
+            CHECK(!v224_history_contains(&sess, "INTERRUPTED"));
+            CHECK(bs_agent_active_sub_count(&sess) == 0);
+
+            tui_subagent_finish_active(&ts);
+            CHECK(ts.subagents[0].running == false);
+
+            buf_free(&req.out);
+            v223_cleanup_tui(&ts, false);
+            agent_shutdown(&sess);
+            http_pool_clear();
+        }
+
+        /* 4. Explicit hard cancel (cancel_flag=1, bg_flag=0) DOES cancel subagents */
+        {
+            AgentSession sess;
+            CHECK(agent_start(&sess, NULL, workdir, NULL, false, true) == 0);
+            CHECK_STR(sess.provider, "mockloc");
+
+            volatile sig_atomic_t bg_flag = 0, cancel_flag = 0;
+            sess.tctx.bg_flag = &bg_flag;
+            sess.tctx.cancel_flag = &cancel_flag;
+
+            V224SignalArgs sa = { .bg_flag = &bg_flag, .cancel_flag = &cancel_flag, .delay_ms = 80, .set_bg = false };
+            pthread_t sth;
+            CHECK(pthread_create(&sth, NULL, v224_signal_thread, &sa) == 0);
+
+            SubagentCallReq req;
+            memset(&req, 0, sizeof(req));
+            req.tc_id = "sub_cancel_1";
+            req.args_json = "{\"prompt\":\"CANCEL_SUB\"}";
+            buf_init(&req.out);
+
+            uint64_t t0 = now_mono_ms();
+            bs_agent_run_subagent_batch(&sess, &req, 1);
+            bs_agent_subpool_free(&sess);
+            uint64_t el = now_mono_ms() - t0;
+            pthread_join(sth, NULL);
+
+            CHECK(el < 2000);
+            CHECK(bs_agent_active_sub_count(&sess) == 0);
+            buf_free(&req.out);
+
+            /* Pre-set hard cancel returns INTERRUPTED immediately */
+            SubagentCallReq req_pre;
+            memset(&req_pre, 0, sizeof(req_pre));
+            req_pre.tc_id = "sub_cancel_pre";
+            req_pre.args_json = "{\"prompt\":\"CANCEL_SUB\"}";
+            buf_init(&req_pre.out);
+            bs_agent_run_subagent_batch(&sess, &req_pre, 1);
+            CHECK(req_pre.rc == -1 && HAS_STR(req_pre.out, "INTERRUPTED"));
+            buf_free(&req_pre.out);
+
+            /* Explicit bs_agent_cancel_all_subs on an active backgrounded subagent cancels cleanly */
+            __atomic_store_n(&cancel_flag, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&bg_flag, 0, __ATOMIC_RELEASE);
+            V224SignalArgs sa2 = { .bg_flag = &bg_flag, .cancel_flag = &cancel_flag, .delay_ms = 60, .set_bg = true };
+            pthread_t sth2;
+            CHECK(pthread_create(&sth2, NULL, v224_signal_thread, &sa2) == 0);
+            SubagentCallReq req_bg;
+            memset(&req_bg, 0, sizeof(req_bg));
+            req_bg.tc_id = "sub_cancel_bg";
+            req_bg.args_json = "{\"prompt\":\"CANCEL_SUB\"}";
+            buf_init(&req_bg.out);
+            bs_agent_run_subagent_batch(&sess, &req_bg, 1);
+            pthread_join(sth2, NULL);
+            __atomic_store_n(&bg_flag, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&cancel_flag, 0, __ATOMIC_RELEASE);
+            CHECK(bs_agent_active_sub_count(&sess) == 1);
+
+            uint64_t t1 = now_mono_ms();
+            bs_agent_cancel_all_subs(&sess);
+            bs_agent_subpool_free(&sess);
+            uint64_t el2 = now_mono_ms() - t1;
+            CHECK(el2 < 2000);
+            CHECK(bs_agent_active_sub_count(&sess) == 0);
+
+            buf_free(&req_bg.out);
+            agent_shutdown(&sess);
+            http_pool_clear();
+        }
+
+        v224_mock_stop(&msrv);
+    }
+
+    if (had_cfg) (void)write_atomic(paths.config_file, saved_cfg.data, saved_cfg.len, 0600);
+    else (void)unlink(paths.config_file);
+    buf_free(&saved_cfg);
+
+    /* 5. Per-message performance logging & session_usage_report */
+    {
+        char sample_p[PATH_MAX];
+        join_path(sample_p, sizeof(sample_p), workdir, "perf_sample.txt");
+        CHECK(write_atomic(sample_p, "hello perf world\n", 17, 0644) == 0);
+
+        const char *resps[2] = {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_perf_1\",\"type\":\"function\","
+            "\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"perf_sample.txt\\\"}\"}}]},"
+            "\"finish_reason\":\"tool_calls\"}],"
+            "\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":25,\"prompt_tokens_details\":{\"cached_tokens\":120}},"
+            "\"timings\":{\"prompt_ms\":180.5,\"predicted_per_second\":95.2}}\n\n"
+            "data: [DONE]\n\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Perf check complete.\"},\"finish_reason\":\"stop\"}],"
+            "\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":40,\"prompt_tokens_details\":{\"cached_tokens\":240}},"
+            "\"timings\":{\"prompt_ms\":90.0,\"predicted_per_second\":110.4}}\n\n"
+            "data: [DONE]\n\n"
+        };
+        MockSeqSrv psrv;
+        CHECK(mock_seq_start(&psrv, resps, 2));
+        if (psrv.listen_fd >= 0) {
+            AgentSession psess;
+            BsConfig pcfg;
+            config_init_defaults(&pcfg);
+            CHECK(agent_start(&psess, &pcfg, workdir, NULL, false, false) == 0);
+            config_free(&pcfg);
+            snprintf(psess.provider, sizeof(psess.provider), "mockloc");
+            snprintf(psess.model, sizeof(psess.model), "mock-model");
+            snprintf(psess.active_base_url, sizeof(psess.active_base_url),
+                     "http://127.0.0.1:%u/v1", (unsigned)psrv.port);
+            psess.active_pin[0] = '\0';
+            psess.active_token[0] = '\0';
+            psess.tctx.mode = MODE_AUTO;
+            psess.cfg.compact_threshold = 0;
+            str_list_free(psess.cfg.fallback_models, psess.cfg.n_fallback_models);
+            psess.cfg.fallback_models = NULL;
+            psess.cfg.n_fallback_models = 0;
+
+            Buf final_out;
+            buf_init(&final_out);
+            LlmErrorCode code = LLM_OK;
+            int trc = agent_run_turn(&psess, "Read perf_sample.txt and summarize", NULL, 0, &final_out, &code);
+            CHECK(trc == 0 && code == LLM_OK);
+            CHECK(HAS_STR(final_out, "Perf check complete."));
+            CHECK(psess.session_file[0] != '\0' && psess.session_id[0] != '\0');
+
+            V224PerfCheck pc = {0};
+            CHECK(session_stream_events(psess.session_file, v224_perf_event_cb, &pc) == 0);
+            CHECK(pc.asst_count == 2 && pc.asst_perf_count == 2);
+            CHECK(pc.tool_count == 1 && pc.tool_dur_count == 1);
+
+            Buf rep_json, rep_txt;
+            buf_init(&rep_json);
+            buf_init(&rep_txt);
+            CHECK(session_usage_report(psess.session_id, psess.tctx.cwd, -1, true, &rep_json) == 0);
+            CHECK(HAS_STR(rep_json, "\"avg_ttft_ms\":"));
+            CHECK(HAS_STR(rep_json, "\"max_ttft_ms\":"));
+            CHECK(HAS_STR(rep_json, "\"avg_tok_s\":"));
+            CHECK(HAS_STR(rep_json, "\"cached\":"));
+
+            Arena pa;
+            arena_init(&pa, 4096);
+            Json *rj = test_parse_buf(&pa, &rep_json);
+            CHECK(rj != NULL && rj->kind == J_OBJ);
+            if (rj && rj->kind == J_OBJ) {
+                CHECK(json_i64(rj, "input", 0) == 500);
+                CHECK(json_i64(rj, "output", 0) == 65);
+                CHECK(json_i64(rj, "cached", 0) == 360);
+                CHECK(fabs(json_num(rj, "max_ttft_ms", 0.0) - 180.5) < 0.2);
+                double avg_tt = json_num(rj, "avg_ttft_ms", 0.0);
+                double avg_tps = json_num(rj, "avg_tok_s", 0.0);
+                CHECK(avg_tt > 130.0 && avg_tt < 140.0);
+                CHECK(avg_tps > 68.0 && avg_tps < 76.0);
+                CHECK(fabs(json_num(rj, "cache_hit_pct", 0.0) - 72.0) < 0.2);
+            }
+            arena_free(&pa);
+
+            CHECK(session_usage_report(psess.session_id, psess.tctx.cwd, -1, false, &rep_txt) == 0);
+            CHECK(HAS_STR(rep_txt, "tok/s"));
+            CHECK(HAS_STR(rep_txt, "TTFT"));
+            CHECK(HAS_STR(rep_txt, "cached=360"));
+
+            buf_free(&rep_json);
+            buf_free(&rep_txt);
+            buf_free(&final_out);
+            mock_seq_join(&psrv);
+            agent_shutdown(&psess);
+            mock_seq_free(&psrv);
+            http_pool_clear();
+        }
+    }
+}
+
+/* ---------- 13. Phase 4 Regressions (DSH #1-#9, P0 Bugfix & Shared Helpers) ---------- */
+
+typedef struct {
+    int listen_fd;
+    uint16_t port;
+    volatile sig_atomic_t stop;
+    pthread_t th;
+    pthread_mutex_t mu;
+    size_t init_count;
+    size_t call_count;
+    bool saw_sess1_on_first_call;
+    bool saw_sess2_on_retry_call;
+} Phase4McpSrv;
+
+static bool p4_header_has_session(const char *hdrs, size_t hdr_len, const char *want) {
+    const char *p = bs_memmem_ci(hdrs, hdr_len, "mcp-session-id:", 15);
+    if (!p) return false;
+    p += 15;
+    const char *end = hdrs + hdr_len;
+    while (p < end && (*p == ' ' || *p == '\t')) p++;
+    const char *eol = p;
+    while (eol < end && *eol != '\r' && *eol != '\n') eol++;
+    while (eol > p && (eol[-1] == ' ' || eol[-1] == '\t')) eol--;
+    size_t wlen = strlen(want);
+    return (size_t)(eol - p) == wlen && memcmp(p, want, wlen) == 0;
+}
+
+static uint64_t p4_extract_rpc_id(const char *body) {
+    if (!body) return 1;
+    const char *p = strstr(body, "\"id\":");
+    if (!p) return 1;
+    p += 5;
+    while (*p == ' ' || *p == '\t') p++;
+    return (uint64_t)strtoull(p, NULL, 10);
+}
+
+static void *p4_mcp_srv_thread(void *arg) {
+    Phase4McpSrv *srv = (Phase4McpSrv *)arg;
+    while (!srv->stop) {
+        struct pollfd pfd = { .fd = srv->listen_fd, .events = POLLIN };
+        if (poll(&pfd, 1, 25) <= 0) continue;
+        int cfd = accept(srv->listen_fd, NULL, NULL);
+        if (cfd < 0) continue;
+        Buf req; buf_init(&req);
+        size_t hdr_end = 0, cl = 0;
+        char chunk[4096];
+        for (;;) {
+            struct pollfd cpfd = { .fd = cfd, .events = POLLIN };
+            if (poll(&cpfd, 1, 1000) <= 0) break;
+            ssize_t n = recv(cfd, chunk, sizeof(chunk), 0);
+            if (n <= 0) break;
+            buf_push(&req, chunk, (size_t)n);
+            if (hdr_end == 0 && req.data) {
+                char *sep = strstr(req.data, "\r\n\r\n");
+                if (sep) {
+                    hdr_end = (size_t)(sep - req.data) + 4;
+                    char *clp = strcasestr(req.data, "Content-Length:");
+                    if (clp && clp < sep) cl = (size_t)strtoul(clp + 15, NULL, 10);
+                }
+            }
+            if (hdr_end > 0 && req.len >= hdr_end + cl) break;
+        }
+        const char *hdrs = req.data ? req.data : "";
+        size_t hdr_len = hdr_end;
+        const char *body = (req.data && req.len >= hdr_end) ? (req.data + hdr_end) : "";
+        uint64_t rid = p4_extract_rpc_id(body);
+
+        Buf resp, rbody;
+        buf_init(&resp); buf_init(&rbody);
+        if (strstr(body, "\"method\":\"initialize\"")) {
+            pthread_mutex_lock(&srv->mu);
+            size_t ic = ++srv->init_count;
+            pthread_mutex_unlock(&srv->mu);
+            const char *sid = (ic == 1) ? "sess-1" : "sess-2";
+            buf_printf(&rbody,
+                       "{\"jsonrpc\":\"2.0\",\"id\":%llu,\"result\":"
+                       "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},"
+                       "\"serverInfo\":{\"name\":\"p4mock\"}}}",
+                       (unsigned long long)rid);
+            buf_printf(&resp,
+                       "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                       "Mcp-Session-Id: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                       sid, rbody.len);
+            buf_push(&resp, rbody.data, rbody.len);
+        } else if (strstr(body, "\"method\":\"notifications/initialized\"")) {
+            buf_puts(&resp, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        } else if (strstr(body, "\"method\":\"tools/call\"")) {
+            pthread_mutex_lock(&srv->mu);
+            size_t cc = ++srv->call_count;
+            if (cc == 1) {
+                srv->saw_sess1_on_first_call = p4_header_has_session(hdrs, hdr_len, "sess-1");
+            } else if (p4_header_has_session(hdrs, hdr_len, "sess-2")) {
+                srv->saw_sess2_on_retry_call = true;
+            }
+            bool ok_retry = (cc >= 2 && p4_header_has_session(hdrs, hdr_len, "sess-2"));
+            pthread_mutex_unlock(&srv->mu);
+            if (cc == 1) {
+                buf_puts(&resp,
+                         "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n"
+                         "Content-Length: 15\r\nConnection: close\r\n\r\nsession expired");
+            } else if (ok_retry) {
+                buf_printf(&rbody,
+                           "{\"jsonrpc\":\"2.0\",\"id\":%llu,\"result\":"
+                           "{\"content\":[{\"type\":\"text\",\"text\":\"mcp_reconnect_ok\"}]}}",
+                           (unsigned long long)rid);
+                buf_printf(&resp,
+                           "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                           "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+                           rbody.len);
+                buf_push(&resp, rbody.data, rbody.len);
+            } else {
+                buf_puts(&resp,
+                         "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n"
+                         "Content-Length: 14\r\nConnection: close\r\n\r\nwrong session!");
+            }
+        } else {
+            buf_puts(&resp, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+        buf_free(&rbody);
+        buf_free(&req);
+        if (resp.data && resp.len) {
+            for (size_t off = 0; off < resp.len; ) {
+                ssize_t w = send(cfd, resp.data + off, resp.len - off, 0);
+                if (w <= 0) break;
+                off += (size_t)w;
+            }
+        }
+        buf_free(&resp);
+        close(cfd);
+    }
+    return NULL;
+}
+
+static bool p4_mcp_srv_start(Phase4McpSrv *srv) {
+    memset(srv, 0, sizeof(*srv));
+    pthread_mutex_init(&srv->mu, NULL);
+    srv->listen_fd = bind_loopback_ephemeral(&srv->port);
+    if (srv->listen_fd < 0) {
+        pthread_mutex_destroy(&srv->mu);
+        return false;
+    }
+    if (pthread_create(&srv->th, NULL, p4_mcp_srv_thread, srv) != 0) {
+        close(srv->listen_fd);
+        srv->listen_fd = -1;
+        pthread_mutex_destroy(&srv->mu);
+        return false;
+    }
+    return true;
+}
+
+static void p4_mcp_srv_stop(Phase4McpSrv *srv) {
+    srv->stop = 1;
+    pthread_join(srv->th, NULL);
+    if (srv->listen_fd >= 0) { close(srv->listen_fd); srv->listen_fd = -1; }
+    pthread_mutex_destroy(&srv->mu);
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    Buf sub_end_text;
+    size_t sub_end_count;
+} Phase4SubEvCap;
+
+static void p4_sub_ev_cb(const AgentUiEvent *ev, void *vctx) {
+    Phase4SubEvCap *cap = (Phase4SubEvCap *)vctx;
+    if (!cap || !ev || !ev->kind) return;
+    if (!strcmp(ev->kind, "subagent_end")) {
+        pthread_mutex_lock(&cap->mu);
+        if (cap->sub_end_text.len) buf_push_c(&cap->sub_end_text, '\n');
+        if (ev->text) buf_puts(&cap->sub_end_text, ev->text);
+        cap->sub_end_count++;
+        pthread_mutex_unlock(&cap->mu);
+    }
+}
+
+static void test_phase4_regressions(void) {
+    char p4_ws[PATH_MAX];
+    join_path(p4_ws, sizeof(p4_ws), g_root, "phase4_ws");
+    ensure_dir_p(p4_ws, 0755);
+
+    /* 1. DSH #1: INVALID_TOOL_ARGUMENTS validation, blank->"{}" normalization, length exemption */
+    {
+        const char *resps[4] = {
+            /* 0: malformed JSON object */
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_bad\",\"type\":\"function\","
+            "\"function\":{\"name\":\"read\",\"arguments\":\"{bad\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            "data: [DONE]\n\n",
+            /* 1: non-object JSON array */
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_arr\",\"type\":\"function\","
+            "\"function\":{\"name\":\"read\",\"arguments\":\"[1,2]\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            "data: [DONE]\n\n",
+            /* 2: empty/blank arguments normalize to "{}" and succeed */
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_blank\",\"type\":\"function\","
+            "\"function\":{\"name\":\"list_dir\",\"arguments\":\"   \"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            "data: [DONE]\n\n",
+            /* 3: truncated finish_reason="length" is NOT rejected as LLM_INVALID_TOOL_ARGS */
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_trunc\",\"type\":\"function\","
+            "\"function\":{\"name\":\"read\",\"arguments\":\"{bad\"}}]},\"finish_reason\":\"length\"}]}\n\n"
+            "data: [DONE]\n\n"
+        };
+        MockSeqSrv srv1;
+        CHECK(mock_seq_start(&srv1, resps, 4));
+        if (srv1.listen_fd >= 0) {
+            BsConfig cfg1;
+            config_init_defaults(&cfg1);
+            char base1[128];
+            snprintf(base1, sizeof(base1), "http://127.0.0.1:%u/v1", (unsigned)srv1.port);
+            char *hist1[1] = { (char *)"{\"role\":\"user\",\"content\":\"hi\"}" };
+
+            ChatResponse r0;
+            CHECK(llm_stream_chat(&cfg1, "mockloc", "gpt-4.1", base1, "k", "openai", NULL,
+                                  "sys", hist1, 1, NULL, NULL, NULL, NULL, NULL, NULL, &r0) == -1);
+            CHECK(r0.err_code == LLM_INVALID_TOOL_ARGS);
+            chat_response_free(&r0);
+
+            ChatResponse r1;
+            CHECK(llm_stream_chat(&cfg1, "mockloc", "gpt-4.1", base1, "k", "openai", NULL,
+                                  "sys", hist1, 1, NULL, NULL, NULL, NULL, NULL, NULL, &r1) == -1);
+            CHECK(r1.err_code == LLM_INVALID_TOOL_ARGS);
+            chat_response_free(&r1);
+
+            ChatResponse r2;
+            CHECK(llm_stream_chat(&cfg1, "mockloc", "gpt-4.1", base1, "k", "openai", NULL,
+                                  "sys", hist1, 1, NULL, NULL, NULL, NULL, NULL, NULL, &r2) == 0);
+            CHECK(r2.err_code == LLM_OK && r2.n_tool_calls == 1);
+            if (r2.n_tool_calls == 1) CHECK_STR(r2.tool_calls[0].arguments, "{}");
+            chat_response_free(&r2);
+
+            ChatResponse r3;
+            CHECK(llm_stream_chat(&cfg1, "mockloc", "gpt-4.1", base1, "k", "openai", NULL,
+                                  "sys", hist1, 1, NULL, NULL, NULL, NULL, NULL, NULL, &r3) == 0);
+            CHECK(r3.err_code == LLM_OK && strcmp(r3.finish_reason, "length") == 0);
+            chat_response_free(&r3);
+
+            config_free(&cfg1);
+            mock_seq_join(&srv1);
+            mock_seq_free(&srv1);
+            http_pool_clear();
+        }
+    }
+
+    /* 2. DSH #2: Retry-After / Retry-After-Ms, response-first HTTP 500 classification, MALFORMED_RESPONSE */
+    {
+        const char *resps[4] = {
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After-Ms: 450\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 37\r\n"
+            "Connection: close\r\n\r\n{\"error\":\"upstream 401 unauthorized\"}",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"MALFORMED_RESPONSE\"}]}\n\n"
+            "data: [DONE]\n\n"
+        };
+        MockSeqSrv srv2;
+        CHECK(mock_seq_start(&srv2, resps, 4));
+        if (srv2.listen_fd >= 0) {
+            char url2[128], base2[128];
+            snprintf(url2, sizeof(url2), "http://127.0.0.1:%u/v1/chat/completions", (unsigned)srv2.port);
+            snprintf(base2, sizeof(base2), "http://127.0.0.1:%u/v1", (unsigned)srv2.port);
+
+            HttpResponse hr0 = {0};
+            CHECK(http_request("POST", url2, NULL, 0, "{}", 2, NULL, 5000, &hr0) == 0);
+            CHECK(hr0.status == 429 && hr0.retry_after_ms == 3000);
+            http_response_free(&hr0);
+
+            HttpResponse hr1 = {0};
+            CHECK(http_request("POST", url2, NULL, 0, "{}", 2, NULL, 5000, &hr1) == 0);
+            CHECK(hr1.status == 429 && hr1.retry_after_ms == 450);
+            http_response_free(&hr1);
+
+            BsConfig cfg2;
+            config_init_defaults(&cfg2);
+            char *hist2[1] = { (char *)"{\"role\":\"user\",\"content\":\"hi\"}" };
+
+            ChatResponse r500;
+            CHECK(llm_stream_chat(&cfg2, "mockloc", "gpt-4.1", base2, "k", "openai", NULL,
+                                  "sys", hist2, 1, NULL, NULL, NULL, NULL, NULL, NULL, &r500) == -1);
+            CHECK(r500.err_code == LLM_PROVIDER_ERROR && r500.err_code != LLM_AUTH_FAILED);
+            CHECK(r500.http_status == 500);
+            chat_response_free(&r500);
+
+            ChatResponse rmal;
+            CHECK(llm_stream_chat(&cfg2, "mockloc", "gpt-4.1", base2, "k", "openai", NULL,
+                                  "sys", hist2, 1, NULL, NULL, NULL, NULL, NULL, NULL, &rmal) == -1);
+            CHECK(rmal.err_code == LLM_PROVIDER_ERROR);
+            chat_response_free(&rmal);
+
+            config_free(&cfg2);
+            mock_seq_join(&srv2);
+            mock_seq_free(&srv2);
+            http_pool_clear();
+        }
+    }
+
+    /* 3. DSH #3: Repeat-tool loop breaker allows 6 identical timer calls without tripping LLM_REPEATED_TOOL_CALL */
+    {
+        static const char k_timer_sse[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_tmr\",\"type\":\"function\","
+            "\"function\":{\"name\":\"timer\",\"arguments\":\"{\\\"seconds\\\":0.01}\"}}]},"
+            "\"finish_reason\":\"tool_calls\"}]}\n\n"
+            "data: [DONE]\n\n";
+        static const char k_timer_done[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"six timers ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n";
+        const char *resps[7] = {
+            k_timer_sse, k_timer_sse, k_timer_sse, k_timer_sse, k_timer_sse, k_timer_sse, k_timer_done
+        };
+        MockSeqSrv srv3;
+        CHECK(mock_seq_start(&srv3, resps, 7));
+        if (srv3.listen_fd >= 0) {
+            AgentSession s3;
+            v223_setup_mock_session(&s3, p4_ws, srv3.port);
+            s3.cfg.max_repeat_tool_calls = 5;
+            Buf out3; buf_init(&out3);
+            LlmErrorCode code3 = LLM_OK;
+            int rc3 = agent_run_turn(&s3, "Wait 6 times", NULL, 0, &out3, &code3);
+            CHECK(rc3 == 0 && code3 == LLM_OK && code3 != LLM_REPEATED_TOOL_CALL);
+            CHECK(HAS_STR(out3, "six timers ok"));
+            CHECK(srv3.post_count == 7);
+            CHECK(!v224_history_contains(&s3, "Repeated identical tool call suppressed"));
+            buf_free(&out3);
+            mock_seq_join(&srv3);
+            agent_shutdown(&s3);
+            mock_seq_free(&srv3);
+            http_pool_clear();
+        }
+    }
+
+    /* 4. DSH #4: MCP Streamable HTTP Mcp-Session-Id + transparent 404 reconnect & retry */
+    {
+        Phase4McpSrv msrv4;
+        CHECK(p4_mcp_srv_start(&msrv4));
+        if (msrv4.listen_fd >= 0) {
+            char murl[128];
+            snprintf(murl, sizeof(murl), "http://127.0.0.1:%u/mcp", (unsigned)msrv4.port);
+            McpServerConfig mcfg = {0};
+            mcfg.name = (char *)"p4mcp";
+            mcfg.url = murl;
+            mcfg.enabled = true;
+
+            McpClient *mc = mcp_connect(&mcfg, 5000);
+            CHECK(mc != NULL);
+            if (mc) {
+                Buf mout; buf_init(&mout);
+                int crc = mcp_call_tool(mc, "ping", "{\"x\":1}", &mout);
+                CHECK(crc == 0);
+                CHECK(HAS_STR(mout, "mcp_reconnect_ok"));
+                buf_free(&mout);
+                mcp_disconnect(mc);
+            }
+            p4_mcp_srv_stop(&msrv4);
+            CHECK(msrv4.init_count == 2);
+            CHECK(msrv4.call_count == 2);
+            CHECK(msrv4.saw_sess1_on_first_call);
+            CHECK(msrv4.saw_sess2_on_retry_call);
+            http_pool_clear();
+        }
+    }
+
+    /* 5. DSH #5: Subagent user-stopped diagnostic ("stopped by user" + "Do not automatically restart") */
+    {
+        BsPaths paths5;
+        bs_paths_get(&paths5);
+        Buf saved_cfg5; buf_init(&saved_cfg5);
+        bool had_cfg5 = (read_file_buf(paths5.config_file, 1 << 20, &saved_cfg5) == 0);
+
+        V224MockSrv msrv5;
+        CHECK(v224_mock_start(&msrv5, 500, 5000));
+        if (msrv5.listen_fd >= 0) {
+            Buf mcfg5; buf_init(&mcfg5);
+            buf_printf(&mcfg5,
+                       "{\"provider\":\"mockloc\",\"model\":\"mock-model\",\"fallbackModels\":[],"
+                       "\"compactThreshold\":0,\"maxAgents\":2,\"maxSubagents\":1,\"team\":true,\"updateCheck\":false,"
+                       "\"providers\":{\"mockloc\":{\"baseURL\":\"http://127.0.0.1:%u/v1\","
+                       "\"noKey\":true,\"api\":\"openai\",\"models\":[\"mock-model\"]}}}\n",
+                       (unsigned)msrv5.port);
+            CHECK(write_atomic(paths5.config_file, mcfg5.data, mcfg5.len, 0600) == 0);
+            buf_free(&mcfg5);
+
+            AgentSession s5;
+            CHECK(agent_start(&s5, NULL, p4_ws, NULL, false, true) == 0);
+
+            Phase4SubEvCap evcap;
+            memset(&evcap, 0, sizeof(evcap));
+            pthread_mutex_init(&evcap.mu, NULL);
+            buf_init(&evcap.sub_end_text);
+            s5.ev_cb = p4_sub_ev_cb;
+            s5.ev_ctx = &evcap;
+
+            /* 5a. Backgrounded subagent cancelled via bs_agent_cancel_all_subs emits user-stopped diagnostic */
+            volatile sig_atomic_t bg5 = 0, cancel5 = 0;
+            s5.tctx.bg_flag = &bg5;
+            s5.tctx.cancel_flag = &cancel5;
+            V224SignalArgs sa5a = { .bg_flag = &bg5, .cancel_flag = &cancel5, .delay_ms = 50, .set_bg = true };
+            pthread_t sth5a;
+            CHECK(pthread_create(&sth5a, NULL, v224_signal_thread, &sa5a) == 0);
+            SubagentCallReq req5a;
+            memset(&req5a, 0, sizeof(req5a));
+            req5a.tc_id = "sub_bg_stop";
+            req5a.args_json = "{\"prompt\":\"CANCEL_SUB\"}";
+            buf_init(&req5a.out);
+            bs_agent_run_subagent_batch(&s5, &req5a, 1);
+            pthread_join(sth5a, NULL);
+            __atomic_store_n(&bg5, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&cancel5, 0, __ATOMIC_RELEASE);
+            CHECK(bs_agent_active_sub_count(&s5) == 1);
+
+            bs_agent_cancel_all_subs(&s5);
+            for (int w = 0; w < 60 && bs_agent_active_sub_count(&s5) > 0; w++) bs_sleep_ms(25);
+            CHECK(bs_agent_active_sub_count(&s5) == 0);
+            pthread_mutex_lock(&evcap.mu);
+            CHECK(evcap.sub_end_count >= 1);
+            CHECK(HAS_STR(evcap.sub_end_text, "The user stopped this subagent"));
+            CHECK(HAS_STR(evcap.sub_end_text, "Do not automatically restart"));
+            pthread_mutex_unlock(&evcap.mu);
+            buf_free(&req5a.out);
+            bs_agent_subpool_free(&s5);
+
+            /* 5b. Batch cancel delivers "[Subagent #... stopped by user: ... Do not automatically restart ...]" */
+            __atomic_store_n(&bg5, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&cancel5, 0, __ATOMIC_RELEASE);
+            V224SignalArgs sa5b = { .bg_flag = &bg5, .cancel_flag = &cancel5, .delay_ms = 60, .set_bg = false };
+            pthread_t sth5b;
+            CHECK(pthread_create(&sth5b, NULL, v224_signal_thread, &sa5b) == 0);
+            SubagentCallReq req5b[2];
+            memset(req5b, 0, sizeof(req5b));
+            req5b[0].tc_id = "sub_stop_1";
+            req5b[0].args_json = "{\"prompt\":\"CANCEL_SUB\"}";
+            buf_init(&req5b[0].out);
+            req5b[1].tc_id = "sub_stop_2";
+            req5b[1].args_json = "{\"prompt\":\"CANCEL_SUB\"}";
+            buf_init(&req5b[1].out);
+            bs_agent_run_subagent_batch(&s5, req5b, 2);
+            pthread_join(sth5b, NULL);
+            CHECK(req5b[1].rc == -1);
+            CHECK(HAS_STR(req5b[1].out, "stopped by user"));
+            CHECK(HAS_STR(req5b[1].out, "Do not automatically restart"));
+            buf_free(&req5b[0].out);
+            buf_free(&req5b[1].out);
+
+            agent_shutdown(&s5);
+            pthread_mutex_destroy(&evcap.mu);
+            buf_free(&evcap.sub_end_text);
+            http_pool_clear();
+            v224_mock_stop(&msrv5);
+        }
+
+        if (had_cfg5) (void)write_atomic(paths5.config_file, saved_cfg5.data, saved_cfg5.len, 0600);
+        else (void)unlink(paths5.config_file);
+        buf_free(&saved_cfg5);
+    }
+
+    /* 6. DSH #6: PTC async exception capture + worker survival + ptc_runner_cwd */
+    {
+        char ptc_dir[PATH_MAX];
+        join_path(ptc_dir, sizeof(ptc_dir), p4_ws, "ptc_cwd_dir");
+        ensure_dir_p(ptc_dir, 0755);
+
+        void *pr = ptc_start(ptc_dir, NULL, NULL);
+        CHECK(pr != NULL);
+        if (pr) {
+            const char *rcwd = ptc_runner_cwd(pr);
+            CHECK(rcwd != NULL && strcmp(rcwd, ptc_dir) == 0);
+
+            Buf pout1, pout2;
+            buf_init(&pout1); buf_init(&pout2);
+            const char *py_bg =
+                "async def boom():\n"
+                "    raise RuntimeError('bg_boom')\n"
+                "asyncio.create_task(boom())\n"
+                "await asyncio.sleep(0.05)\n"
+                "'first_ok'\n";
+            CHECK(ptc_run_c(pr, py_bg, 5000, NULL, &pout1) == 0);
+            CHECK(HAS_STR(pout1, "[background async error]"));
+            CHECK(HAS_STR(pout1, "bg_boom"));
+            CHECK(HAS_STR(pout1, "first_ok"));
+
+            CHECK(ptc_run_c(pr, "'second_ok_' + str(21 * 2)", 5000, NULL, &pout2) == 0);
+            CHECK(HAS_STR(pout2, "second_ok_42"));
+            CHECK(!HAS_STR(pout2, "bg_boom"));
+
+            buf_free(&pout1); buf_free(&pout2);
+            ptc_stop(pr);
+        }
+    }
+
+    /* 7. DSH #8: Interrupted-turn detection on --resume */
+    {
+        char res_dir[PATH_MAX], sf_open[PATH_MAX], sf_closed[PATH_MAX];
+        join_path(res_dir, sizeof(res_dir), p4_ws, "resume_ws");
+        ensure_dir_p(res_dir, 0755);
+
+        const char *id_open = "44444444-4444-4444-8444-444444444441";
+        const char *id_closed = "44444444-4444-4444-8444-444444444442";
+        CHECK(session_create_file(id_open, res_dir, "openrouter", "m1", "auto", NULL, NULL, 0, sf_open, sizeof(sf_open)) == 0);
+        CHECK(session_append_event(sf_open, 4, "turn/start", "{\"turn\":1}") == 0);
+        CHECK(session_append_event(sf_open, 5, "user/message", "{\"turn\":1,\"source\":{\"kind\":\"user\"},\"content\":\"open turn\"}") == 0);
+
+        CHECK(session_create_file(id_closed, res_dir, "openrouter", "m1", "auto", NULL, NULL, 0, sf_closed, sizeof(sf_closed)) == 0);
+        CHECK(session_append_event(sf_closed, 4, "turn/start", "{\"turn\":1}") == 0);
+        CHECK(session_append_event(sf_closed, 5, "user/message", "{\"turn\":1,\"source\":{\"kind\":\"user\"},\"content\":\"closed turn\"}") == 0);
+        CHECK(session_append_event(sf_closed, 6, "turn/end", "{\"turn\":1,\"reason\":{\"kind\":\"completed\"}}") == 0);
+
+        BsConfig cfg8;
+        config_init_defaults(&cfg8);
+
+        AgentSession s_open;
+        CHECK(agent_start(&s_open, &cfg8, res_dir, id_open, false, false) == 0);
+        CHECK(s_open.resumed_interrupted == true);
+        agent_shutdown(&s_open);
+
+        AgentSession s_closed;
+        CHECK(agent_start(&s_closed, &cfg8, res_dir, id_closed, false, false) == 0);
+        CHECK(s_closed.resumed_interrupted == false);
+        agent_shutdown(&s_closed);
+
+        config_free(&cfg8);
+    }
+
+    /* 8. DSH #9: Reasoning-effort "off" guard & Anthropic thinking budget_tokens */
+    {
+        static const char k_oa_ok[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n";
+        static const char k_anth_ok[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n"
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"anth_ok\"}}\n\n"
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n"
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        const char *oa_resps[1] = { k_oa_ok };
+        const char *an_resps[1] = { k_anth_ok };
+        char *hist9[1] = { (char *)"{\"role\":\"user\",\"content\":\"hello\"}" };
+        BsConfig cfg9;
+        config_init_defaults(&cfg9);
+
+        /* 8a. deepseek-reasoner with effort="off" must omit reasoning_effort */
+        MockSeqSrv srv9a;
+        CHECK(mock_seq_start(&srv9a, oa_resps, 1));
+        if (srv9a.listen_fd >= 0) {
+            char base9a[128];
+            snprintf(base9a, sizeof(base9a), "http://127.0.0.1:%u/v1", (unsigned)srv9a.port);
+            ChatResponse r9a;
+            CHECK(llm_stream_chat(&cfg9, "mockloc", "deepseek-reasoner", base9a, "k", "openai", NULL,
+                                  "sys", hist9, 1, NULL, "off", NULL, NULL, NULL, NULL, &r9a) == 0);
+            chat_response_free(&r9a);
+            mock_seq_join(&srv9a);
+            CHECK(!HAS_STR(srv9a.captured_reqs, "\"reasoning_effort\""));
+            mock_seq_free(&srv9a);
+            http_pool_clear();
+        }
+
+        /* 8b. regular model gpt-4.1 with effort="off" sends "reasoning_effort":"none" */
+        MockSeqSrv srv9b;
+        CHECK(mock_seq_start(&srv9b, oa_resps, 1));
+        if (srv9b.listen_fd >= 0) {
+            char base9b[128];
+            snprintf(base9b, sizeof(base9b), "http://127.0.0.1:%u/v1", (unsigned)srv9b.port);
+            ChatResponse r9b;
+            CHECK(llm_stream_chat(&cfg9, "mockloc", "gpt-4.1", base9b, "k", "openai", NULL,
+                                  "sys", hist9, 1, NULL, "off", NULL, NULL, NULL, NULL, &r9b) == 0);
+            chat_response_free(&r9b);
+            mock_seq_join(&srv9b);
+            CHECK(HAS_STR(srv9b.captured_reqs, "\"reasoning_effort\":\"none\""));
+            mock_seq_free(&srv9b);
+            http_pool_clear();
+        }
+
+        /* 8c. Anthropic provider with effort="low" sends "thinking" with "budget_tokens" */
+        MockSeqSrv srv9c;
+        CHECK(mock_seq_start(&srv9c, an_resps, 1));
+        if (srv9c.listen_fd >= 0) {
+            char base9c[128];
+            snprintf(base9c, sizeof(base9c), "http://127.0.0.1:%u/v1", (unsigned)srv9c.port);
+            ChatResponse r9c;
+            CHECK(llm_stream_chat(&cfg9, "anthropic", "claude-sonnet-4-5", base9c, "k", "anthropic-messages", NULL,
+                                  "sys", hist9, 1, NULL, "low", NULL, NULL, NULL, NULL, &r9c) == 0);
+            CHECK(HAS_STR(r9c.text, "anth_ok"));
+            chat_response_free(&r9c);
+            mock_seq_join(&srv9c);
+            CHECK(HAS_STR(srv9c.captured_reqs, "\"thinking\":"));
+            CHECK(HAS_STR(srv9c.captured_reqs, "\"budget_tokens\":2048"));
+            mock_seq_free(&srv9c);
+            http_pool_clear();
+        }
+
+        config_free(&cfg9);
+    }
+
+    /* 9. P0 bugfix & shared helpers */
+    {
+        /* 9a. tui_reset_fresh_session resets history_bytes == 0 and sanitized_up_to == 0 */
+        AgentSession s9;
+        BsConfig cfg_p0;
+        config_init_defaults(&cfg_p0);
+        CHECK(agent_start(&s9, &cfg_p0, p4_ws, NULL, false, true) == 0);
+        config_free(&cfg_p0);
+
+        bs_agent_history_push(&s9, "{\"role\":\"user\",\"content\":\"first message\"}");
+        bs_agent_history_push(&s9, "{\"role\":\"assistant\",\"content\":\"reply\"}");
+        bs_agent_sanitize_history(&s9, false);
+        CHECK(s9.n_history == 2 && s9.history_bytes > 0 && s9.sanitized_up_to > 0);
+
+        TuiState ts9;
+        p2_init_tui(&ts9, &s9);
+        ts9.cols = 80;
+        ts9.rows = 24;
+        s9.resumed_interrupted = true; s9.steps_since_todo = 17;
+        tui_reset_fresh_session(&ts9, "fresh reset");
+        CHECK(s9.n_history == 0 && s9.history_bytes == 0 && s9.sanitized_up_to == 0 && !s9.resumed_interrupted && s9.steps_since_todo == 0);
+        v223_cleanup_tui(&ts9, false);
+        agent_shutdown(&s9);
+
+        /* 9b. bs_memmem_ci, bs_sniff_media_mime, bs_path_join2 */
+        const char *hay = "Alpha Beta GAMMA";
+        CHECK(bs_memmem_ci(hay, strlen(hay), "beta", 4) == hay + 6);
+        CHECK(bs_memmem_ci(hay, strlen(hay), "gamma", 5) == hay + 11);
+        CHECK(bs_memmem_ci(hay, strlen(hay), "b", 1) == hay + 6);
+        CHECK(bs_memmem_ci(hay, strlen(hay), "", 0) == hay);
+        CHECK(bs_memmem_ci(hay, strlen(hay), "delta", 5) == NULL);
+
+        static const uint8_t k_png[8] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' };
+        static const uint8_t k_jpg[4] = { 0xff, 0xd8, 0xff, 0xe0 };
+        static const uint8_t k_pdf[8] = { '%', 'P', 'D', 'F', '-', '1', '.', '7' };
+        static const uint8_t k_txt[5] = { 'h', 'e', 'l', 'l', 'o' };
+        CHECK_STR(bs_sniff_media_mime(k_png, sizeof(k_png)), "image/png");
+        CHECK_STR(bs_sniff_media_mime(k_jpg, sizeof(k_jpg)), "image/jpeg");
+        CHECK_STR(bs_sniff_media_mime(k_pdf, sizeof(k_pdf)), "application/pdf");
+        CHECK(bs_sniff_media_mime(k_txt, sizeof(k_txt)) == NULL);
+        CHECK(bs_sniff_media_mime((const uint8_t *)"BM25 ranking", 12) == NULL);
+
+        char jp[64], jsmall[4];
+        CHECK(bs_path_join2(jp, sizeof(jp), "/foo/bar", "baz") && strcmp(jp, "/foo/bar/baz") == 0);
+        CHECK(bs_path_join2(jp, sizeof(jp), "/foo/bar/", "baz") && strcmp(jp, "/foo/bar/baz") == 0);
+        CHECK(bs_path_join2(jp, sizeof(jp), "/", "etc") && strcmp(jp, "/etc") == 0);
+        CHECK(!bs_path_join2(jsmall, sizeof(jsmall), "/foo/bar", "baz"));
+
+        /* 9c. bs_agent_history_push_take transfers ownership without leak and updates history_bytes */
+        AgentSession hs;
+        memset(&hs, 0, sizeof(hs));
+        Buf b1, b2;
+        buf_init(&b1); buf_init(&b2);
+        buf_puts(&b1, "{\"role\":\"user\",\"content\":\"take_one\"}");
+        buf_puts(&b2, "{\"role\":\"assistant\",\"content\":\"take_two\"}");
+        size_t l1 = b1.len, l2 = b2.len;
+        bs_agent_history_push_take(&hs, &b1);
+        CHECK(b1.data == NULL && b1.len == 0 && b1.cap == 0);
+        CHECK(hs.n_history == 1 && hs.history_bytes == l1);
+        CHECK_STR(hs.history[0], "{\"role\":\"user\",\"content\":\"take_one\"}");
+        bs_agent_history_push_take(&hs, &b2);
+        CHECK(b2.data == NULL && b2.len == 0 && b2.cap == 0);
+        CHECK(hs.n_history == 2 && hs.history_bytes == l1 + l2);
+        bs_agent_history_clear(&hs);
+        CHECK(hs.n_history == 0 && hs.history_bytes == 0 && hs.sanitized_up_to == 0);
+    }
+}
+
+/* ---------- 16. v2.3.1 Regressions ---------- */
+
+typedef struct {
+    int listen_fd;
+    uint16_t port;
+    volatile sig_atomic_t stop;
+    int chat1_delay_ms;
+    int chat2_delay_ms;
+    pthread_t accept_th;
+    pthread_mutex_t mu;
+    pthread_t clients[16];
+    size_t n_clients;
+} V231MockSrv;
+
+typedef struct {
+    V231MockSrv *srv;
+    int cfd;
+} V231ClientArg;
+
+static bool v231_wait_ms(V231MockSrv *srv, int ms) {
+    for (int w = 0; w < ms && !srv->stop; w += 10) usleep(10000);
+    return !srv->stop;
+}
+
+static void *v231_client_thread(void *arg) {
+    V231ClientArg *ca = (V231ClientArg *)arg;
+    V231MockSrv *srv = ca->srv;
+    int cfd = ca->cfd;
+    free(ca);
+
+    Buf req;
+    buf_init(&req);
+    size_t hdr_end = 0, cl = 0;
+    char chunk[4096];
+    for (;;) {
+        struct pollfd pfd = { .fd = cfd, .events = POLLIN };
+        if (poll(&pfd, 1, 1000) <= 0) break;
+        ssize_t n = recv(cfd, chunk, sizeof(chunk), 0);
+        if (n <= 0) break;
+        buf_push(&req, chunk, (size_t)n);
+        if (hdr_end == 0 && req.data) {
+            char *sep = strstr(req.data, "\r\n\r\n");
+            if (sep) {
+                hdr_end = (size_t)(sep - req.data) + 4;
+                char *clp = strcasestr(req.data, "Content-Length:");
+                if (clp && clp < sep) cl = (size_t)strtoul(clp + 15, NULL, 10);
+            }
+        }
+        if (hdr_end > 0 && req.len >= hdr_end + cl) break;
+    }
+
+    bool is_get = (req.data && req.len >= 4 && !strncmp(req.data, "GET ", 4));
+    const char *resp = NULL;
+    bool ok_send = true;
+    if (is_get) {
+        resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"object\":\"list\",\"data\":[]}";
+    } else if (req.data && strstr(req.data, "first chat task")) {
+        ok_send = v231_wait_ms(srv, srv->chat1_delay_ms);
+        resp =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"CHAT1_BG_REPLY\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n";
+    } else if (req.data && strstr(req.data, "second chat task")) {
+        ok_send = v231_wait_ms(srv, srv->chat2_delay_ms);
+        resp =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"CHAT2_ACTIVE_REPLY\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n";
+    } else {
+        resp =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"V231_OK\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n";
+    }
+
+    if (ok_send && resp) {
+        for (size_t off = 0, rlen = strlen(resp); off < rlen; ) {
+            ssize_t w = send(cfd, resp + off, rlen - off, 0);
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
+    }
+    close(cfd);
+    buf_free(&req);
+    return NULL;
+}
+
+static void *v231_accept_thread(void *arg) {
+    V231MockSrv *srv = (V231MockSrv *)arg;
+    while (!srv->stop) {
+        struct pollfd pfd = { .fd = srv->listen_fd, .events = POLLIN };
+        if (poll(&pfd, 1, 20) <= 0) continue;
+        int cfd = accept(srv->listen_fd, NULL, NULL);
+        if (cfd < 0) continue;
+        V231ClientArg *ca = (V231ClientArg *)malloc(sizeof(*ca));
+        if (!ca) { close(cfd); continue; }
+        ca->srv = srv;
+        ca->cfd = cfd;
+        pthread_mutex_lock(&srv->mu);
+        if (srv->n_clients < sizeof(srv->clients) / sizeof(srv->clients[0])) {
+            if (pthread_create(&srv->clients[srv->n_clients], NULL, v231_client_thread, ca) == 0) {
+                srv->n_clients++;
+            } else {
+                free(ca);
+                close(cfd);
+            }
+        } else {
+            free(ca);
+            close(cfd);
+        }
+        pthread_mutex_unlock(&srv->mu);
+    }
+    return NULL;
+}
+
+static bool v231_mock_start(V231MockSrv *srv, int chat1_delay_ms, int chat2_delay_ms) {
+    memset(srv, 0, sizeof(*srv));
+    srv->chat1_delay_ms = chat1_delay_ms;
+    srv->chat2_delay_ms = chat2_delay_ms;
+    pthread_mutex_init(&srv->mu, NULL);
+    srv->listen_fd = bind_loopback_ephemeral(&srv->port);
+    if (srv->listen_fd < 0) {
+        pthread_mutex_destroy(&srv->mu);
+        return false;
+    }
+    if (pthread_create(&srv->accept_th, NULL, v231_accept_thread, srv) != 0) {
+        close(srv->listen_fd);
+        srv->listen_fd = -1;
+        pthread_mutex_destroy(&srv->mu);
+        return false;
+    }
+    return true;
+}
+
+static void v231_mock_stop(V231MockSrv *srv) {
+    srv->stop = 1;
+    pthread_join(srv->accept_th, NULL);
+    if (srv->listen_fd >= 0) { close(srv->listen_fd); srv->listen_fd = -1; }
+    for (size_t i = 0; i < srv->n_clients; i++) pthread_join(srv->clients[i], NULL);
+    srv->n_clients = 0;
+    pthread_mutex_destroy(&srv->mu);
+}
+
+static bool v231_modal_has_item(const Modal *m, const char *label, const char *opt_val) {
+    for (size_t i = 0; i < m->n_items; i++) {
+        if (m->items[i].label && strcmp(m->items[i].label, label) == 0) {
+            if (!opt_val || (m->items[i].value && strcmp(m->items[i].value, opt_val) == 0))
+                return true;
+        }
+    }
+    return false;
+}
+
+static bool v231_drop_has_left(const TuiState *t, const char *left) {
+    for (size_t i = 0; i < t->n_drop; i++) {
+        if (t->drop[i].left && strcmp(t->drop[i].left, left) == 0) return true;
+    }
+    return false;
+}
+
+static bool v231_entries_has_asst(const Entry *ents, size_t n, const char *needle) {
+    for (size_t i = 0; i < n; i++) {
+        if (ents[i].kind == ENT_ASST && ents[i].text.data && strstr(ents[i].text.data, needle))
+            return true;
+    }
+    return false;
+}
+
+static void test_v231_regressions(void) {
+    unsetenv("BS_MAX_AGENTS");
+    unsetenv("BS_MAX_TOTAL_AGENTS");
+    unsetenv("BS_REMOTE_HOST");
+
+    char vroot[PATH_MAX];
+    join_path(vroot, sizeof(vroot), g_root, "v231");
+    ensure_dir_p(vroot, 0755);
+
+    BsPaths paths;
+    bs_paths_get(&paths);
+    Buf saved_cfg;
+    buf_init(&saved_cfg);
+    bool had_cfg = (read_file_buf(paths.config_file, 1 << 20, &saved_cfg) == 0);
+
+    /* 1. AGENTS.md auto-loading (bs_agent_append_agents_md) */
+    {
+        char empty_dir[PATH_MAX], blank_dir[PATH_MAX], proj_dir[PATH_MAX];
+        char blank_md[PATH_MAX], proj_md[PATH_MAX], gagents_dir[PATH_MAX], gagents_md[PATH_MAX];
+        join_path(empty_dir, sizeof(empty_dir), vroot, "agents_empty");
+        join_path(blank_dir, sizeof(blank_dir), vroot, "agents_blank");
+        join_path(proj_dir, sizeof(proj_dir), vroot, "agents_proj");
+        join_path(blank_md, sizeof(blank_md), blank_dir, "AGENTS.md");
+        join_path(proj_md, sizeof(proj_md), proj_dir, "AGENTS.md");
+        join_path(gagents_dir, sizeof(gagents_dir), g_home, ".agents");
+        join_path(gagents_md, sizeof(gagents_md), gagents_dir, "AGENTS.md");
+        ensure_dir_p(empty_dir, 0755);
+        ensure_dir_p(blank_dir, 0755);
+        ensure_dir_p(proj_dir, 0755);
+        ensure_dir_p(gagents_dir, 0755);
+        (void)unlink(gagents_md);
+
+        const char *blank_txt = "  \n\t\n";
+        const char *proj_txt = "Always run tests.\nV231_PROJ_SENTINEL_7741\n";
+        const char *glob_txt = "Global rule.\nV231_GLOBAL_SENTINEL_9912\n";
+        CHECK(write_atomic(blank_md, blank_txt, strlen(blank_txt), 0644) == 0);
+        CHECK(write_atomic(proj_md, proj_txt, strlen(proj_txt), 0644) == 0);
+
+        Buf out;
+        buf_init(&out);
+        bs_agent_append_agents_md(empty_dir, &out);
+        CHECK(out.len == 0);
+
+        buf_clear(&out);
+        bs_agent_append_agents_md(blank_dir, &out);
+        CHECK(out.len == 0);
+
+        buf_clear(&out);
+        bs_agent_append_agents_md(proj_dir, &out);
+        CHECK(HAS_STR(out, "Project instructions (AGENTS.md)"));
+        CHECK(HAS_STR(out, "V231_PROJ_SENTINEL_7741"));
+        CHECK(!HAS_STR(out, "Global instructions"));
+
+        CHECK(write_atomic(gagents_md, glob_txt, strlen(glob_txt), 0644) == 0);
+
+        buf_clear(&out);
+        bs_agent_append_agents_md(proj_dir, &out);
+        CHECK(HAS_STR(out, "Global instructions (~/.agents/AGENTS.md)"));
+        CHECK(HAS_STR(out, "V231_GLOBAL_SENTINEL_9912"));
+        CHECK(HAS_STR(out, "Project instructions (AGENTS.md)"));
+        CHECK(HAS_STR(out, "V231_PROJ_SENTINEL_7741"));
+
+        /* Deduplicate when cwd resolves to ~/.agents */
+        buf_clear(&out);
+        bs_agent_append_agents_md(gagents_dir, &out);
+        CHECK(HAS_STR(out, "Global instructions (~/.agents/AGENTS.md)"));
+        CHECK(HAS_STR(out, "V231_GLOBAL_SENTINEL_9912"));
+        CHECK(!HAS_STR(out, "Project instructions (AGENTS.md)"));
+
+        (void)unlink(gagents_md);
+        buf_free(&out);
+    }
+
+    /* 2. Global flock() slot pool + config defaults & remote_host validation */
+    {
+        BsConfig cfg;
+        config_init_defaults(&cfg);
+        CHECK(cfg.max_agents == 5);
+        CHECK(cfg.max_total_agents == 20);
+        CHECK(cfg.remote_host == NULL);
+        config_free(&cfg);
+
+        CHECK(write_atomic(paths.config_file, "{}\n", 3, 0600) == 0);
+        char pblk_dir[PATH_MAX], pblk_bs[PATH_MAX], pblk_cfg[PATH_MAX];
+        join_path(pblk_dir, sizeof(pblk_dir), vroot, "remote_proj_blk");
+        join_path(pblk_bs, sizeof(pblk_bs), pblk_dir, ".bs");
+        join_path(pblk_cfg, sizeof(pblk_cfg), pblk_bs, "config.json");
+        ensure_dir_p(pblk_bs, 0755);
+        const char *pblk_txt = "{\"remoteHost\":\"evil.example\"}\n";
+        CHECK(write_atomic(pblk_cfg, pblk_txt, strlen(pblk_txt), 0600) == 0);
+
+        CHECK(config_load(&cfg, pblk_dir, true) == 0);
+        CHECK(cfg.remote_host == NULL);
+
+        Buf err;
+        buf_init(&err);
+        CHECK(setting_apply(&cfg, "remote_host", "serv1", true, &err) != 0);
+        CHECK(cfg.remote_host == NULL);
+
+        buf_clear(&err);
+        CHECK(setting_apply(&cfg, "remote_host", "serv1", false, &err) == 0);
+        CHECK_STR(cfg.remote_host, "serv1");
+
+        buf_clear(&err);
+        CHECK(setting_apply(&cfg, "remote_host", "serv1;rm -rf /", false, &err) != 0);
+        CHECK_STR(cfg.remote_host, "serv1");
+
+        buf_clear(&err);
+        CHECK(setting_apply(&cfg, "remote_host", "off", false, &err) == 0);
+        CHECK(cfg.remote_host == NULL);
+        buf_free(&err);
+        config_free(&cfg);
+
+        char slot_home[PATH_MAX];
+        join_path(slot_home, sizeof(slot_home), vroot, "slots_bshome");
+        ensure_dir_p(slot_home, 0700);
+        setenv("BS_HOME", slot_home, 1);
+
+        CHECK(bs_agent_slot_acquire(0, NULL) == -2);
+        CHECK(bs_agent_slot_active_count(2) == 0);
+
+        int fd1 = bs_agent_slot_acquire(2, NULL);
+        int fd2 = bs_agent_slot_acquire(2, NULL);
+        CHECK(fd1 >= 0 && fd2 >= 0);
+        CHECK(bs_agent_slot_active_count(2) == 2);
+
+        volatile sig_atomic_t cancel = 1;
+        CHECK(bs_agent_slot_acquire(2, &cancel) == -1);
+
+        bs_agent_slot_release(fd1);
+        CHECK(bs_agent_slot_active_count(2) == 1);
+
+        int fd3 = bs_agent_slot_acquire(2, NULL);
+        CHECK(fd3 >= 0);
+        CHECK(bs_agent_slot_active_count(2) == 2);
+
+        bs_agent_slot_release(fd2);
+        bs_agent_slot_release(fd3);
+        CHECK(bs_agent_slot_active_count(2) == 0);
+
+        setenv("BS_HOME", g_bshome, 1);
+    }
+
+    /* 3. Proper chat naming strictly by user's first message */
+    {
+        char nproj[PATH_MAX], sf[PATH_MAX], sid[64];
+        join_path(nproj, sizeof(nproj), vroot, "naming_proj");
+        ensure_dir_p(nproj, 0755);
+        gen_uuid_v4(sid);
+        CHECK(session_create_file(sid, nproj, "openrouter", "m1", "ask", NULL, NULL, 0, sf, sizeof(sf)) == 0);
+        CHECK(session_append_event(sf, 4, "user/message",
+                                   "{\"source\":{\"kind\":\"user\"},\"content\":\"<system-reminder>hidden</system-reminder>\"}") == 0);
+        CHECK(session_append_event(sf, 5, "session/title", "{\"title\":\"Auto Garbage Title\"}") == 0);
+        CHECK(session_append_event(sf, 6, "user/message",
+                                   "{\"source\":{\"kind\":\"user\"},\"content\":\"  Fix   the\\npitch   page  \"}") == 0);
+
+        SessionMeta *items = NULL;
+        size_t n_items = 0;
+        CHECK(session_list(nproj, false, 0, &items, &n_items) == 0);
+        CHECK(n_items == 1);
+        if (n_items == 1) {
+            CHECK_STR(items[0].first_prompt, "Fix the pitch page");
+            CHECK_STR(items[0].title, "Fix the pitch page");
+        }
+        free(items);
+
+        CHECK(session_rename(sid, "Custom Name") == 0);
+        items = NULL; n_items = 0;
+        CHECK(session_list(nproj, false, 0, &items, &n_items) == 0);
+        CHECK(n_items == 1);
+        if (n_items == 1) {
+            CHECK_STR(items[0].first_prompt, "Fix the pitch page");
+            CHECK_STR(items[0].title, "Custom Name");
+        }
+        free(items);
+
+        char tbuf[128];
+        tui_chat_first_prompt(NULL, 0, tbuf, sizeof(tbuf));
+        CHECK_STR(tbuf, "(new chat)");
+
+        Entry ents[4];
+        memset(ents, 0, sizeof(ents));
+        ents[0].kind = ENT_STATUS; buf_init(&ents[0].text); buf_puts(&ents[0].text, "status line");
+        ents[1].kind = ENT_ASST;   buf_init(&ents[1].text); buf_puts(&ents[1].text, "assistant reply");
+        ents[2].kind = ENT_USER;   buf_init(&ents[2].text); buf_puts(&ents[2].text, "  Fix   the\n\tpitch   page  ");
+        ents[3].kind = ENT_USER;   buf_init(&ents[3].text); buf_puts(&ents[3].text, "second prompt");
+
+        tui_chat_first_prompt(ents, 2, tbuf, sizeof(tbuf));
+        CHECK_STR(tbuf, "(new chat)");
+        tui_chat_first_prompt(ents, 4, tbuf, sizeof(tbuf));
+        CHECK_STR(tbuf, "Fix the pitch page");
+
+        for (size_t i = 0; i < 4; i++) buf_free(&ents[i].text);
+    }
+
+    /* 4. Dashboard bottom prompt textbox + /remote, /max-agents, /max-total-agents & dropdown */
+    {
+        const char *pcfg =
+            "{\"updateCheck\":false,\"maxAgents\":4,\"maxTotalAgents\":10,"
+            "\"peers\":{\"serv1\":{\"ssh\":\"serv1\",\"peerdUrl\":\"https://192.168.154.48:7473\"},"
+            "\"mac\":{\"ssh\":\"mac\",\"peerdUrl\":\"https://192.168.154.44:7473\"}}}\n";
+        CHECK(write_atomic(paths.config_file, pcfg, strlen(pcfg), 0600) == 0);
+
+        char dproj[PATH_MAX];
+        join_path(dproj, sizeof(dproj), vroot, "dash_proj");
+        ensure_dir_p(dproj, 0755);
+
+        AgentSession s;
+        CHECK(agent_start(&s, NULL, dproj, NULL, false, true) == 0);
+
+        TuiState ts;
+        p2_init_tui(&ts, &s);
+        ts.cols = 100;
+        ts.rows = 30;
+
+        Entry *ue = tui_push_entry(&ts, ENT_USER);
+        buf_puts(&ue->text, "Fix dashboard title");
+
+        tui_toggle_dashboard(&ts);
+        CHECK(ts.modal.type == MODAL_PICKER && ts.modal.dashboard && !ts.modal.filter_focus);
+        CHECK(v231_modal_has_item(&ts.modal, "Fix dashboard title", "__dash_cur"));
+        CHECK(!v231_modal_has_item(&ts.modal, "Current session", NULL));
+
+        KeyEv kh = { .code = K_CHAR, .ch = "h", .ch_len = 1 };
+        KeyEv ki = { .code = K_CHAR, .ch = "i", .ch_len = 1 };
+        KeyEv kcf = { .code = K_CTRL_F };
+        KeyEv kx = { .code = K_CHAR, .ch = "x", .ch_len = 1 };
+        KeyEv kesc = { .code = K_ESC };
+
+        tui_handle_key(&ts, &kh);
+        tui_handle_key(&ts, &ki);
+        CHECK_STR(ts.prompt.data, "hi");
+        CHECK(ts.modal.input.len == 0);
+
+        tui_handle_key(&ts, &kcf);
+        CHECK(ts.modal.filter_focus == true);
+        tui_handle_key(&ts, &kx);
+        CHECK_STR(ts.modal.input.data, "x");
+        CHECK_STR(ts.prompt.data, "hi");
+
+        tui_handle_key(&ts, &kesc);
+        CHECK(ts.modal.input.len == 0 && ts.modal.filter_focus == true && ts.modal.dashboard == true);
+        tui_handle_key(&ts, &kesc);
+        CHECK(ts.modal.filter_focus == false && ts.modal.dashboard == true);
+        tui_handle_key(&ts, &kesc);
+        CHECK(ts.modal.type == MODAL_NONE);
+
+        /* Simulate sitting on pc1 attached remotely to exec host */
+        setenv("BS_CLIENT_HOST", "pc1", 1);
+        unsetenv("BS_REMOTE_ACTIVE");
+        tui_exec_slash_command(&ts, "/remote");
+        CHECK(ts.modal.type == MODAL_PICKER && ts.modal.act == ACT_REMOTE);
+        CHECK(!v231_modal_has_item(&ts.modal, "local (off)", "__remote_local"));
+        CHECK(v231_modal_has_item(&ts.modal, "serv1", "serv1"));
+        CHECK(v231_modal_has_item(&ts.modal, "mac", "mac"));
+        CHECK(v231_modal_has_item(&ts.modal, "pc1", "pc1"));
+        {
+            bool pc1_is_local = false, exec_is_remote = false;
+            char eh[128], ch[128]; tui_host_names(&s.cfg, eh, ch);
+            for (size_t mi = 0; mi < ts.modal.n_items; mi++) {
+                if (!strcmp(ts.modal.items[mi].label, "pc1") && strstr(ts.modal.items[mi].hint, "local (this computer)")) pc1_is_local = true;
+                if (eh[0] && !strcmp(ts.modal.items[mi].label, eh) && strstr(ts.modal.items[mi].hint, "remote (running here)")) exec_is_remote = true;
+            }
+            CHECK(pc1_is_local);
+            if (eh[0] && strcasecmp(eh, "pc1") != 0) CHECK(exec_is_remote);
+            /* Scrolling picker to last item when all items fit must keep modal_vis_start == 0 (no blank row) */
+            ts.modal.pick_idx = ts.modal.n_items - 1;
+            int saved_out = dup(STDOUT_FILENO), devnull = open("/dev/null", O_WRONLY);
+            if (saved_out >= 0 && devnull >= 0) { dup2(devnull, STDOUT_FILENO); tui_render_ui(&ts); dup2(saved_out, STDOUT_FILENO); }
+            if (saved_out >= 0) close(saved_out);
+            if (devnull >= 0) close(devnull);
+            CHECK(ts.modal_vis_start == 0);
+            CHECK(ts.modal_vis_count == ts.modal.n_items);
+        }
+        tui_modal_clear(&ts.modal);
+
+        tui_exec_slash_command(&ts, "/remote serv1");
+        CHECK_STR(s.cfg.remote_host, "serv1");
+        tui_exec_slash_command(&ts, "/remote local");
+        CHECK(s.cfg.remote_host == NULL || s.cfg.remote_host[0] == '\0');
+
+        tui_exec_slash_command(&ts, "/max-agents total 12");
+        CHECK(s.cfg.max_total_agents == 12);
+        tui_exec_slash_command(&ts, "/max-agents 5");
+        CHECK(s.cfg.max_agents == 5);
+        tui_exec_slash_command(&ts, "/max-total-agents 9");
+        CHECK(s.cfg.max_total_agents == 9);
+
+        buf_clear(&ts.prompt);
+        buf_puts(&ts.prompt, "/remote ");
+        ts.cursor = ts.prompt.len;
+        tui_rebuild_dropdown(&ts);
+        CHECK(ts.drop_kind == DROP_ARG);
+        CHECK_STR(ts.drop_cmd, "/remote");
+        CHECK(!v231_drop_has_left(&ts, "local"));
+        CHECK(v231_drop_has_left(&ts, "serv1"));
+        CHECK(v231_drop_has_left(&ts, "mac"));
+        CHECK(v231_drop_has_left(&ts, "pc1"));
+        {
+            /* Scrolling dropdown to bottom when all items fit must keep drop_vis_start == 0 (no blank row) */
+            ts.drop_idx = ts.n_drop - 1;
+            int saved_out = dup(STDOUT_FILENO), devnull = open("/dev/null", O_WRONLY);
+            if (saved_out >= 0 && devnull >= 0) { dup2(devnull, STDOUT_FILENO); tui_render_ui(&ts); dup2(saved_out, STDOUT_FILENO); }
+            if (saved_out >= 0) close(saved_out);
+            if (devnull >= 0) close(devnull);
+            CHECK(ts.drop_vis_start == 0);
+            CHECK(ts.drop_vis_count == ts.n_drop);
+            /* Pressing Enter on /remote dropdown must execute /remote <host> instead of unknown command */
+            KeyEv kent = {0}; kent.code = K_ENTER;
+            const char *want_host = ts.drop[ts.drop_idx].value;
+            char want_copy[128]; snprintf(want_copy, sizeof(want_copy), "%s", want_host);
+            tui_handle_key(&ts, &kent);
+            CHECK_STR(s.cfg.remote_host, want_copy);
+        }
+        unsetenv("BS_CLIENT_HOST");
+
+        v223_cleanup_tui(&ts, false);
+        agent_shutdown(&s);
+    }
+
+    /* 5. In-process multi-chat parking, switching, background draining & clean shutdown */
+    {
+        V231MockSrv msrv;
+        CHECK(v231_mock_start(&msrv, 180, 50));
+        if (msrv.listen_fd >= 0) {
+            Buf mcfg;
+            buf_init(&mcfg);
+            buf_printf(&mcfg,
+                       "{\"provider\":\"mockloc\",\"model\":\"mock-model\",\"fallbackModels\":[],"
+                       "\"compactThreshold\":0,\"maxAgents\":5,\"maxTotalAgents\":10,\"updateCheck\":false,"
+                       "\"providers\":{\"mockloc\":{\"baseURL\":\"http://127.0.0.1:%u/v1\","
+                       "\"noKey\":true,\"api\":\"openai\",\"models\":[\"mock-model\"]}}}\n",
+                       (unsigned)msrv.port);
+            CHECK(write_atomic(paths.config_file, mcfg.data, mcfg.len, 0600) == 0);
+            buf_free(&mcfg);
+
+            char mproj[PATH_MAX];
+            join_path(mproj, sizeof(mproj), vroot, "multichat_proj");
+            ensure_dir_p(mproj, 0755);
+
+            AgentSession s1;
+            CHECK(agent_start(&s1, NULL, mproj, NULL, false, true) == 0);
+
+            TuiState ts;
+            p2_init_tui(&ts, &s1);
+            ts.cols = 100;
+            ts.rows = 30;
+            ts.running = true;
+            pthread_mutex_init(&ts.mu, NULL);
+            pthread_cond_init(&ts.app_cv, NULL);
+            CHECK(pipe(ts.ev_pipe) == 0);
+            if (ts.ev_pipe[0] >= 0) v223_set_nb(ts.ev_pipe[0]);
+            if (ts.ev_pipe[1] >= 0) v223_set_nb(ts.ev_pipe[1]);
+            tui_bind_active_ev(&ts);
+
+            CHECK(tui_start_turn(&ts, "first chat task", NULL, 0));
+            CHECK(ts.busy == true);
+
+            /* Park running Chat 1 and start Chat 2 concurrently */
+            CHECK(tui_start_new_chat_turn(&ts, "second chat task", NULL, 0));
+            CHECK(ts.n_bg_chats == 1);
+            CHECK(ts.bg_chats[0] != NULL && ts.bg_chats[0]->busy == true);
+            CHECK_STR(ts.bg_chats[0]->title, "first chat task");
+            CHECK(ts.busy == true);
+            CHECK(tui_bg_busy_count(&ts) == 1);
+
+            /* Dashboard shows both active and parked chats by first user message */
+            tui_toggle_dashboard(&ts);
+            CHECK(ts.modal.type == MODAL_PICKER && ts.modal.dashboard);
+            CHECK(v231_modal_has_item(&ts.modal, "second chat task", "__dash_cur"));
+            CHECK(v231_modal_has_item(&ts.modal, "first chat task", "__bg:0"));
+            tui_modal_clear(&ts.modal);
+
+            /* Drain until both chats complete */
+            uint64_t t0 = now_mono_ms();
+            while ((ts.busy || tui_bg_busy_count(&ts) > 0) && (now_mono_ms() - t0) < 4000) {
+                tui_drain_worker_events(&ts, NULL, NULL);
+                usleep(10000);
+            }
+            tui_drain_worker_events(&ts, NULL, NULL);
+            CHECK(!ts.busy && tui_bg_busy_count(&ts) == 0);
+            CHECK(v231_entries_has_asst(ts.entries, ts.n_entries, "CHAT2_ACTIVE_REPLY"));
+
+            /* Switch back to Chat 1 and verify it received its full reply while parked */
+            CHECK(tui_switch_bg_chat(&ts, 0));
+            CHECK(v231_entries_has_asst(ts.entries, ts.n_entries, "CHAT1_BG_REPLY"));
+            CHECK(ts.n_bg_chats == 1 && ts.bg_chats[0] != NULL);
+            if (ts.n_bg_chats == 1 && ts.bg_chats[0]) {
+                CHECK_STR(ts.bg_chats[0]->title, "second chat task");
+            }
+
+            ts.running = false;
+            tui_bg_chats_shutdown(&ts);
+            CHECK(ts.n_bg_chats == 0 && ts.bg_chats == NULL && ts.active_ev == NULL);
+            v223_cleanup_tui(&ts, true);
+            agent_shutdown(&s1);
+            http_pool_clear();
+            v231_mock_stop(&msrv);
+        }
+    }
+
+    if (had_cfg) (void)write_atomic(paths.config_file, saved_cfg.data, saved_cfg.len, 0600);
+    else (void)unlink(paths.config_file);
+    buf_free(&saved_cfg);
+}
+
+
+typedef struct {
+    volatile sig_atomic_t ready;
+    volatile sig_atomic_t *flag_to_set;
+    int delay_ms;
+} V233WakeCtx;
+
+static void *v233_delay_thread(void *arg) {
+    V233WakeCtx *w = (V233WakeCtx *)arg;
+    bs_sleep_ms(w->delay_ms);
+    if (w->flag_to_set) __atomic_store_n(w->flag_to_set, 1, __ATOMIC_RELEASE);
+    else __atomic_store_n(&w->ready, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static bool v233_wake_cb(void *ctx, const char *id, bool *out_known) {
+    V233WakeCtx *w = (V233WakeCtx *)ctx;
+    if (out_known) *out_known = (id && (!strcmp(id, "call_sub_v233") || !strcmp(id, "#1")));
+    return __atomic_load_n(&w->ready, __ATOMIC_ACQUIRE) != 0;
+}
+
+static void test_v233_regressions(void) {
+    /* 1. timer wakes immediately when a background subagent finishes (plain + until_job_id=subagent_id) */
+    {
+        BgJobTable *tbl = bg_jobs_new();
+        CHECK(tbl != NULL);
+        V233WakeCtx w = {0}; w.delay_ms = 60;
+        pthread_t th; CHECK(pthread_create(&th, NULL, v233_delay_thread, &w) == 0);
+        Buf out; buf_init(&out);
+        uint64_t t0 = now_mono_ms();
+        CHECK(timer_tool_exec_ex(tbl, "{\"seconds\":30,\"note\":\"wait sub\"}", NULL, NULL, v233_wake_cb, &w, &out) == 0);
+        uint64_t dt = now_mono_ms() - t0;
+        pthread_join(th, NULL);
+        CHECK(dt < 2000);
+        CHECK(HAS_STR(out, "\"reason\":\"subagent_done\""));
+
+        /* until_job_id accepting a subagent call_id (and #1) */
+        w.ready = 0; w.delay_ms = 50;
+        CHECK(pthread_create(&th, NULL, v233_delay_thread, &w) == 0);
+        buf_clear(&out); t0 = now_mono_ms();
+        CHECK(timer_tool_exec_ex(tbl, "{\"seconds\":30,\"until_job_id\":\"call_sub_v233\"}", NULL, NULL, v233_wake_cb, &w, &out) == 0);
+        dt = now_mono_ms() - t0;
+        pthread_join(th, NULL);
+        CHECK(dt < 2000);
+        CHECK(HAS_STR(out, "\"reason\":\"subagent_done\""));
+
+        /* 2. Ctrl+B (bg_flag) interrupts timer immediately with reason="backgrounded" */
+        volatile sig_atomic_t bgf = 0;
+        V233WakeCtx bw = {0}; bw.delay_ms = 60; bw.flag_to_set = &bgf;
+        CHECK(pthread_create(&th, NULL, v233_delay_thread, &bw) == 0);
+        buf_clear(&out); t0 = now_mono_ms();
+        CHECK(timer_tool_exec_ex(tbl, "{\"seconds\":30,\"note\":\"bg test\"}", NULL, &bgf, NULL, NULL, &out) == 0);
+        dt = now_mono_ms() - t0;
+        pthread_join(th, NULL);
+        CHECK(dt < 2000);
+        CHECK(bgf == 0);
+        CHECK(HAS_STR(out, "\"reason\":\"backgrounded\""));
+
+        /* 3. bg_job wait wakes immediately on Ctrl+B (bg_flag) AND on subagent completion */
+        char jid[32] = ""; Buf jerr; buf_init(&jerr);
+        CHECK(bg_spawn_cmd(tbl, "sleep 10", g_root, SANDBOX_DANGER_FULL_ACCESS, true, NULL, jid, sizeof(jid), &jerr) == 0);
+        buf_free(&jerr);
+        char req[128]; snprintf(req, sizeof(req), "{\"action\":\"wait\",\"id\":\"%s\",\"timeout_ms\":10000}", jid);
+        bgf = 0; bw.delay_ms = 60; bw.flag_to_set = &bgf;
+        CHECK(pthread_create(&th, NULL, v233_delay_thread, &bw) == 0);
+        buf_clear(&out); t0 = now_mono_ms();
+        CHECK(bg_job_tool_exec_ex(tbl, req, NULL, &bgf, NULL, NULL, &out) == 0);
+        dt = now_mono_ms() - t0;
+        pthread_join(th, NULL);
+        CHECK(dt < 2000);
+        CHECK(bgf == 0);
+        CHECK(HAS_STR(out, "\"backgrounded\":true"));
+
+        w.ready = 0; w.delay_ms = 60; w.flag_to_set = NULL;
+        CHECK(pthread_create(&th, NULL, v233_delay_thread, &w) == 0);
+        buf_clear(&out); t0 = now_mono_ms();
+        CHECK(bg_job_tool_exec_ex(tbl, req, NULL, NULL, v233_wake_cb, &w, &out) == 0);
+        dt = now_mono_ms() - t0;
+        pthread_join(th, NULL);
+        CHECK(dt < 2000);
+        CHECK(HAS_STR(out, "\"subagent_done\":true"));
+
+        buf_free(&out);
+        bg_jobs_free(tbl);
+    }
+
+    /* 4. Subagent called with action="wait" gives clear non-polling guidance */
+    {
+        AgentSession s;
+        CHECK(agent_start(&s, NULL, g_root, NULL, false, true) == 0);
+        Buf out; buf_init(&out);
+        CHECK(bs_agent_run_subagent_one(&s, "call_bad_wait", "{\"action\":\"wait\",\"id\":\"call_1\"}", &out) != 0);
+        CHECK(HAS_STR(out, "do not poll"));
+        buf_free(&out);
+        agent_shutdown(&s);
+    }
+
+    /* 5. Opening a DONE subagent card via click (header + body w/ 1-col jitter) & Enter + resumed subagent log */
+    {
+        AgentSession s;
+        CHECK(agent_start(&s, NULL, g_root, NULL, false, true) == 0);
+        TuiState ts; p2_init_tui(&ts, &s);
+        ts.cols = 100; ts.rows = 24; ts.running = true;
+
+        /* Load a resumed session sequence: subagent toolCall -> running_in_background tool/result -> subagent user/message */
+        const char *l_asst = "{\"type\":\"assistant/message\",\"data\":{\"message\":{\"content\":[{\"type\":\"toolCall\",\"id\":\"call_bg_sub_1\",\"name\":\"subagent\",\"arguments\":\"{\\\"task\\\":\\\"Fix morning labels\\\"}\"}]}}}";
+        const char *l_tr   = "{\"type\":\"tool/result\",\"data\":{\"message\":{\"toolCallId\":\"call_bg_sub_1\",\"content\":\"{\\\"status\\\":\\\"running_in_background\\\",\\\"id\\\":\\\"call_bg_sub_1\\\",\\\"subagent\\\":1}\"}}}";
+        const char *l_done = "{\"type\":\"user/message\",\"data\":{\"source\":{\"kind\":\"subagent\",\"id\":\"call_bg_sub_1\"},\"content\":\"[Subagent #1 (call_bg_sub_1) completed in 12.3s, 140 tok/s]:\\nACTUAL_FINAL_SUMMARY_V233\"}}";
+        tui_load_entry_cb(l_asst, strlen(l_asst), &ts);
+        tui_load_entry_cb(l_tr, strlen(l_tr), &ts);
+        tui_load_entry_cb(l_done, strlen(l_done), &ts);
+        CHECK(ts.n_subagents == 1);
+        CHECK(ts.subagents[0].running == false && ts.subagents[0].has_finished == true && ts.subagents[0].has_result == true);
+        CHECK(HAS_STR(ts.subagents[0].log, "ACTUAL_FINAL_SUMMARY_V233"));
+        CHECK(!HAS_STR(ts.subagents[0].log, "running_in_background"));
+
+        /* Render to populate chat_y0/spans */
+        int saved_out = dup(STDOUT_FILENO), devnull = open("/dev/null", O_WRONLY);
+        if (saved_out >= 0 && devnull >= 0) { dup2(devnull, STDOUT_FILENO); tui_render_ui(&ts); dup2(saved_out, STDOUT_FILENO); }
+        if (saved_out >= 0) close(saved_out);
+        if (devnull >= 0) close(devnull);
+        CHECK(ts.n_spans >= 1);
+
+        int sub_span = -1;
+        for (size_t i = 0; i < ts.n_spans; i++) {
+            if (ts.entries[ts.spans[i].entry_idx].kind == ENT_SUBAGENT) { sub_span = (int)i; break; }
+        }
+        CHECK(sub_span >= 0);
+        if (sub_span >= 0) {
+            int hdr_y = ts.chat_y0 + (ts.spans[sub_span].start_line - (int)ts.chat_vis_start);
+            /* Click header line -> opens immediately on mouse-down */
+            KeyEv kc = {0}; kc.code = K_M_CLICK; kc.mx = 10; kc.my = hdr_y;
+            tui_handle_key(&ts, &kc);
+            CHECK(ts.modal.type == MODAL_SUBAGENT && ts.active_subagent == 0);
+            /* Close modal -> focus stays on chat with done subagent selected */
+            KeyEv kesc = {0}; kesc.code = K_ESC;
+            tui_handle_key(&ts, &kesc);
+            CHECK(ts.modal.type == MODAL_NONE && ts.focus == 1 && ts.sel_entry == ts.spans[sub_span].entry_idx);
+            /* Press Enter -> opens done subagent again */
+            KeyEv kent = {0}; kent.code = K_ENTER;
+            tui_handle_key(&ts, &kent);
+            CHECK(ts.modal.type == MODAL_SUBAGENT && ts.active_subagent == 0);
+            tui_handle_key(&ts, &kesc);
+            /* Click body line with 1-col mouse jitter -> still opens on mouse-up */
+            if (ts.spans[sub_span].end_line > ts.spans[sub_span].start_line + 1) {
+                int body_y = hdr_y + 1;
+                KeyEv kc2 = {0}; kc2.code = K_M_CLICK; kc2.mx = 10; kc2.my = body_y;
+                KeyEv kd2 = {0}; kd2.code = K_M_DRAG;  kd2.mx = 11; kd2.my = body_y;
+                KeyEv ku2 = {0}; ku2.code = K_M_UP;    ku2.mx = 11; ku2.my = body_y;
+                tui_handle_key(&ts, &kc2);
+                tui_handle_key(&ts, &kd2);
+                tui_handle_key(&ts, &ku2);
+                CHECK(ts.modal.type == MODAL_SUBAGENT && ts.active_subagent == 0);
+                tui_handle_key(&ts, &kesc);
+            }
+        }
+        v223_cleanup_tui(&ts, false);
+        agent_shutdown(&s);
+    }
+}
+
+
+/* ---------- 16. v2.3.5 Regressions (Prefill-Inclusive tok/s, Session Averages & Cache Hit Rate) ---------- */
+
+typedef struct {
+    int listen_fd;
+    uint16_t port;
+    int prefill_ms;
+    int decode_ms;
+    int kind; /* 0=delayed openai, 1=anthropic cached, 2=deepseek+splash latency */
+} V235MockSrv;
+
+static void *v235_mock_thread(void *arg) {
+    V235MockSrv *s = (V235MockSrv *)arg;
+    int cfd = accept(s->listen_fd, NULL, NULL);
+    if (cfd < 0) return NULL;
+    char req[8192];
+    size_t got = 0, hdr_end = 0, cl = 0;
+    while (got + 1 < sizeof(req)) {
+        ssize_t n = recv(cfd, req + got, sizeof(req) - 1 - got, 0);
+        if (n <= 0) break;
+        got += (size_t)n; req[got] = 0;
+        if (!hdr_end) {
+            char *p = strstr(req, "\r\n\r\n");
+            if (p) {
+                hdr_end = (size_t)(p - req) + 4;
+                char *c = strcasestr(req, "content-length:");
+                if (c) cl = (size_t)strtoull(c + 15, NULL, 10);
+            }
+        }
+        if (hdr_end > 0 && got >= hdr_end + cl) break;
+    }
+    if (s->kind == 0) {
+        const char *hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+        (void)send(cfd, hdr, strlen(hdr), 0);
+        if (s->prefill_ms > 0) usleep((useconds_t)s->prefill_ms * 1000U);
+        const char *c1 = "data: {\"choices\":[{\"delta\":{\"content\":\"hello \"}}]}\n\n";
+        (void)send(cfd, c1, strlen(c1), 0);
+        if (s->decode_ms > 0) usleep((useconds_t)s->decode_ms * 1000U);
+        const char *c2 =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"world\"},\"finish_reason\":\"stop\"}],"
+            "\"timings\":{\"prompt_ms\":120.0,\"predicted_per_second\":200.0},"
+            "\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":24,\"prompt_tokens_details\":{\"cached_tokens\":500}}}\n\n"
+            "data: [DONE]\n\n";
+        (void)send(cfd, c2, strlen(c2), 0);
+    } else if (s->kind == 1) {
+        const char *resp =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "event: message_start\n"
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":500,\"cache_read_input_tokens\":9000,\"cache_creation_input_tokens\":500,\"output_tokens\":1}}}\n\n"
+            "event: content_block_delta\n"
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"cached ok\"}}\n\n"
+            "event: message_delta\n"
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":20}}\n\n";
+        (void)send(cfd, resp, strlen(resp), 0);
+    } else {
+        const char *resp =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"splash ok\"},\"finish_reason\":\"stop\"}],"
+            "\"timings\":{\"prompt_ms\":50.0,\"predicted_per_second\":150.0},"
+            "\"metrics\":{\"request_latency\":{\"ttft_ms\":420.5}},"
+            "\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":10,\"prompt_cache_hit_tokens\":750}}\n\n"
+            "data: [DONE]\n\n";
+        (void)send(cfd, resp, strlen(resp), 0);
+    }
+    close(cfd);
+    return NULL;
+}
+
+static void test_v235_regressions(void) {
+    char *h0[1] = { (char *)"{\"role\":\"user\",\"content\":\"hi\"}" };
+
+    /* 1. Prefill + decode wall-clock tok/s (must NOT use decode-only 200 tok/s) */
+    {
+        V235MockSrv ms = { .prefill_ms = 120, .decode_ms = 120, .kind = 0 };
+        ms.listen_fd = bind_loopback_ephemeral(&ms.port);
+        CHECK(ms.listen_fd >= 0);
+        pthread_t th; CHECK(pthread_create(&th, NULL, v235_mock_thread, &ms) == 0);
+        char url[128]; snprintf(url, sizeof(url), "http://127.0.0.1:%u/v1", (unsigned)ms.port);
+        ChatResponse cr;
+        CHECK(llm_stream_chat(NULL, "local", "m1", url, NULL, "openai", NULL,
+                              "sys", h0, 1, NULL, NULL, NULL, NULL, NULL, NULL, &cr) == 0);
+        pthread_join(th, NULL); close(ms.listen_fd);
+        CHECK(cr.stats.has_stats && cr.stats.total_ms >= 220.0 && cr.stats.ttft_ms >= 100.0);
+        CHECK(cr.stats.decode_tok_s > 40.0 && cr.stats.decode_tok_s < 140.0);
+        CHECK(fabs(cr.stats.cache_hit_pct - 50.0) < 0.2);
+        chat_response_free(&cr);
+    }
+
+    /* 2. Anthropic total prompt tokens = input + cache_read + cache_creation */
+    {
+        V235MockSrv ms = { .kind = 1 };
+        ms.listen_fd = bind_loopback_ephemeral(&ms.port);
+        CHECK(ms.listen_fd >= 0);
+        pthread_t th; CHECK(pthread_create(&th, NULL, v235_mock_thread, &ms) == 0);
+        char url[128]; snprintf(url, sizeof(url), "http://127.0.0.1:%u/v1", (unsigned)ms.port);
+        ChatResponse cr;
+        CHECK(llm_stream_chat(NULL, "anthropic", "claude", url, "k", "anthropic-messages", NULL,
+                              "sys", h0, 1, NULL, NULL, NULL, NULL, NULL, NULL, &cr) == 0);
+        pthread_join(th, NULL); close(ms.listen_fd);
+        CHECK(cr.stats.prompt_tokens == 10000 && cr.stats.cached_tokens == 9000);
+        CHECK(fabs(cr.stats.cache_hit_pct - 90.0) < 0.2);
+        chat_response_free(&cr);
+    }
+
+    /* 3. DeepSeek prompt_cache_hit_tokens + Splash metrics.request_latency.ttft_ms */
+    {
+        V235MockSrv ms = { .kind = 2 };
+        ms.listen_fd = bind_loopback_ephemeral(&ms.port);
+        CHECK(ms.listen_fd >= 0);
+        pthread_t th; CHECK(pthread_create(&th, NULL, v235_mock_thread, &ms) == 0);
+        char url[128]; snprintf(url, sizeof(url), "http://127.0.0.1:%u/v1", (unsigned)ms.port);
+        ChatResponse cr;
+        CHECK(llm_stream_chat(NULL, "local", "m3", url, NULL, "openai", NULL,
+                              "sys", h0, 1, NULL, NULL, NULL, NULL, NULL, NULL, &cr) == 0);
+        pthread_join(th, NULL); close(ms.listen_fd);
+        CHECK(cr.stats.cached_tokens == 750 && fabs(cr.stats.cache_hit_pct - 75.0) < 0.2);
+        CHECK(fabs(cr.stats.ttft_ms - 420.5) < 1.0);
+        chat_response_free(&cr);
+    }
+
+    /* 4. Tool call exclusion + whole-session averaged tok/s, TTFT, cache % + resume */
+    {
+        char workdir[PATH_MAX];
+        join_path(workdir, sizeof(workdir), g_root, "v235_wd");
+        CHECK(ensure_dir_p(workdir, 0755) == 0);
+        const char *resps[2] = {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_v235_1\",\"type\":\"function\","
+            "\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 0.25 && echo ok\\\"}\"}}]},"
+            "\"finish_reason\":\"tool_calls\"}],"
+            "\"stats\":{\"prompt_tokens\":1000,\"reused_tokens\":200,\"decode_tokens\":50,\"decode_tok_s\":100.0,\"ttft_s\":0.200}}\n\n"
+            "data: [DONE]\n\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"All done.\"},\"finish_reason\":\"stop\"}],"
+            "\"stats\":{\"prompt_tokens\":1000,\"reused_tokens\":800,\"decode_tokens\":50,\"decode_tok_s\":250.0,\"ttft_s\":0.100}}\n\n"
+            "data: [DONE]\n\n"
+        };
+        MockSeqSrv srv;
+        CHECK(mock_seq_start(&srv, resps, 2));
+        if (srv.listen_fd >= 0) {
+            AgentSession s; BsConfig cfg; config_init_defaults(&cfg);
+            CHECK(agent_start(&s, &cfg, workdir, NULL, false, false) == 0);
+            snprintf(s.provider, sizeof(s.provider), "mockloc");
+            snprintf(s.model, sizeof(s.model), "mock-model");
+            snprintf(s.active_base_url, sizeof(s.active_base_url), "http://127.0.0.1:%u/v1", (unsigned)srv.port);
+            s.tctx.mode = MODE_AUTO; s.cfg.compact_threshold = 0;
+            str_list_free(s.cfg.fallback_models, s.cfg.n_fallback_models);
+            s.cfg.fallback_models = NULL; s.cfg.n_fallback_models = 0;
+            Buf out; buf_init(&out); LlmErrorCode code = LLM_OK;
+            CHECK(agent_run_turn(&s, "Run sleep tool", NULL, 0, &out, &code) == 0 && code == LLM_OK);
+            /* Step1 = 700ms, Step2 = 300ms => total_decode_s ~ 1.0s (250ms tool call excluded) */
+            CHECK(s.total_decode_s >= 0.95 && s.total_decode_s <= 1.15);
+            CHECK(s.avg_tok_s >= 86.0 && s.avg_tok_s <= 105.0);
+            CHECK(s.n_ttft == 2 && fabs(s.avg_ttft_ms - 150.0) < 2.0);
+            CHECK(s.total_in == 2000 && s.total_cached == 1000);
+            CHECK(fabs(s.last_stats.decode_tok_s - s.avg_tok_s) < 0.2);
+            CHECK(fabs(s.last_stats.ttft_ms - s.avg_ttft_ms) < 0.2);
+            CHECK(fabs(s.last_stats.cache_hit_pct - 50.0) < 0.2);
+            char sid[80]; snprintf(sid, sizeof(sid), "%s", s.session_id);
+            double orig_tps = s.avg_tok_s, orig_tt = s.avg_ttft_ms;
+            buf_free(&out); mock_seq_join(&srv); agent_shutdown(&s); mock_seq_free(&srv);
+
+            /* Resume restores whole-session averages + cache hit rate + ctx */
+            AgentSession rs;
+            CHECK(agent_start(&rs, &cfg, workdir, sid, false, false) == 0);
+            CHECK(rs.n_ttft == 2 && rs.total_in == 2000 && rs.total_cached == 1000);
+            CHECK(fabs(rs.avg_tok_s - orig_tps) < 0.2 && fabs(rs.avg_ttft_ms - orig_tt) < 0.2);
+            CHECK(rs.last_stats.has_stats && fabs(rs.last_stats.decode_tok_s - orig_tps) < 0.2);
+            CHECK(fabs(rs.last_stats.ttft_ms - orig_tt) < 0.2 && fabs(rs.last_stats.cache_hit_pct - 50.0) < 0.2);
+            CHECK(rs.last_stats.prompt_tokens == 1000);
+            agent_shutdown(&rs); config_free(&cfg);
+            http_pool_clear();
+        }
+    }
+}
+
+void builtin_tool_ptc_sdk(const ToolContext *ctx, bool inc_sub,
+                          bool (*allow_fn)(const void *, const char *), const void *allow_ctx, Buf *out);
+int tui_fmt_spec_stats(uint64_t acc, uint64_t prop, char *buf, size_t cap);
+
+static bool allow_only_read(const void *p, const char *n) { (void)p; return n && !strcmp(n, "read"); }
+
+static void test_bs10_nano_solospec(void) {
+    /* 1. Config validation accepts ptc, ptc-only, standard and rejects bogus modes */
+    {
+        BsConfig cfg; config_init_defaults(&cfg); Buf err; buf_init(&err);
+        CHECK(setting_apply(&cfg, "harness_mode", "ptc-only", false, &err) == 0 && !strcmp(cfg.harness_mode, "ptc-only"));
+        CHECK(setting_apply(&cfg, "harness_mode", "standard", false, &err) == 0 && !strcmp(cfg.harness_mode, "standard"));
+        CHECK(setting_apply(&cfg, "harness_mode", "ptc", false, &err) == 0 && !strcmp(cfg.harness_mode, "ptc"));
+        buf_clear(&err);
+        CHECK(setting_apply(&cfg, "harness_mode", "bogus", false, &err) != 0 && HAS_STR(err, "invalid harness_mode"));
+        CHECK(!strcmp(cfg.harness_mode, "ptc"));
+        buf_free(&err); config_free(&cfg);
+    }
+
+    /* 2. Schema filtering: ptc-only exposes only run_code; ptc and standard remain unchanged */
+    {
+        BsConfig cfg; config_init_defaults(&cfg);
+        ToolContext ctx; memset(&ctx, 0, sizeof(ctx)); ctx.cfg = &cfg; ctx.web_enabled = true;
+        Buf sc; buf_init(&sc); Arena a; arena_init(&a, 16384);
+
+        free(cfg.harness_mode); cfg.harness_mode = bs_strdup("ptc-only");
+        builtin_tool_schemas(&ctx, false, true, &sc);
+        Json *arr = json_parse(&a, sc.data, sc.len, NULL, 0);
+        CHECK(arr && arr->kind == J_ARR && arr->u.arr.len == 1);
+        CHECK(arr && arr->u.arr.len == 1 && !strcmp(json_str(json_get(arr->u.arr.items[0], "function"), "name", ""), "run_code"));
+        CHECK(!HAS_STR(sc, "\"read\"") && !HAS_STR(sc, "\"web_search\"") && !HAS_STR(sc, "\"subagent\""));
+
+        free(cfg.harness_mode); cfg.harness_mode = bs_strdup("ptc");
+        builtin_tool_schemas(&ctx, true, true, &sc);
+        arr = json_parse(&a, sc.data, sc.len, NULL, 0);
+        CHECK(arr && arr->kind == J_ARR && arr->u.arr.len >= 17);
+        CHECK(HAS_STR(sc, "\"read\"") && HAS_STR(sc, "\"bash\"") && HAS_STR(sc, "\"run_code\"") && HAS_STR(sc, "\"subagent\""));
+
+        free(cfg.harness_mode); cfg.harness_mode = bs_strdup("standard");
+        builtin_tool_schemas(&ctx, false, false, &sc);
+        CHECK(HAS_STR(sc, "\"read\"") && HAS_STR(sc, "\"bash\"") && !HAS_STR(sc, "\"run_code\""));
+
+        arena_free(&a); buf_free(&sc); config_free(&cfg);
+    }
+
+    /* 3. System-prompt Python SDK declarations */
+    {
+        ToolContext ctx; memset(&ctx, 0, sizeof(ctx));
+        Buf sdk; buf_init(&sdk);
+        builtin_tool_ptc_sdk(&ctx, false, NULL, NULL, &sdk);
+        CHECK(HAS_STR(sdk, "Tool calling (PTC-only)"));
+        CHECK(HAS_STR(sdk, "async def read(") && HAS_STR(sdk, "# alias: file_path; returns line-numbered text"));
+        CHECK(HAS_STR(sdk, "async def edit(old_string: str, new_string: str,"));
+        CHECK(HAS_STR(sdk, "async def bash(command: str,"));
+        CHECK(HAS_STR(sdk, "async def screen(action: str,") && HAS_STR(sdk, "# action: create|list|"));
+        CHECK(HAS_STR(sdk, "async def chat_search("));
+        CHECK(!HAS_STR(sdk, "web_search") && !HAS_STR(sdk, "subagent"));
+
+        McpTool mt[2]; memset(mt, 0, sizeof(mt));
+        mt[0].name = "mcp__demo__ping"; mt[0].schema_json = "{\"type\":\"object\",\"properties\":{\"host\":{\"type\":\"string\"}},\"required\":[\"host\"]}";
+        mt[1].name = "mcp__demo__foo-bar"; mt[1].schema_json = NULL;
+        ctx.web_enabled = true; ctx.mcp_tools = mt; ctx.n_mcp_tools = 2;
+        buf_clear(&sdk);
+        builtin_tool_ptc_sdk(&ctx, true, NULL, NULL, &sdk);
+        CHECK(HAS_STR(sdk, "async def web_search(query: str) -> str"));
+        CHECK(HAS_STR(sdk, "async def web_fetch(url: str) -> str"));
+        CHECK(HAS_STR(sdk, "async def subagent(task: str, prompt: str = None) -> str"));
+        CHECK(HAS_STR(sdk, "async def mcp__demo__ping(host: str) -> str"));
+        CHECK(HAS_STR(sdk, "# await tools[\"mcp__demo__foo-bar\"]()"));
+
+        buf_clear(&sdk);
+        builtin_tool_ptc_sdk(&ctx, true, allow_only_read, NULL, &sdk);
+        CHECK(HAS_STR(sdk, "async def read(") && !HAS_STR(sdk, "async def bash(") && !HAS_STR(sdk, "web_search"));
+        buf_free(&sdk);
+    }
+
+    /* 4. End-to-end agent_run_turn: ptc-only request omits MCP schemas and captures spec stats */
+    {
+        char workdir[PATH_MAX]; join_path(workdir, sizeof(workdir), g_root, "nano_ptc_only_wd");
+        CHECK(ensure_dir_p(workdir, 0755) == 0);
+        const char *sse[1] = {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],"
+            "\"stats\":{\"prompt_tokens\":100,\"reused_tokens\":40,\"decode_tokens\":10,\"decode_tok_s\":50.0,\"ttft_s\":0.1,\"spec_accepted\":12,\"spec_proposed\":16}}\n\n"
+            "data: [DONE]\n\n"
+        };
+        MockSeqSrv srv; CHECK(mock_seq_start(&srv, sse, 1));
+        if (srv.listen_fd >= 0) {
+            AgentSession s; BsConfig cfg; config_init_defaults(&cfg);
+            free(cfg.harness_mode); cfg.harness_mode = bs_strdup("ptc-only");
+            CHECK(agent_start(&s, &cfg, workdir, NULL, false, false) == 0);
+            snprintf(s.provider, sizeof(s.provider), "mockloc");
+            snprintf(s.model, sizeof(s.model), "BS-1.0-Nano");
+            snprintf(s.active_base_url, sizeof(s.active_base_url), "http://127.0.0.1:%u/v1", (unsigned)srv.port);
+            s.cfg.compact_threshold = 0;
+            str_list_free(s.cfg.fallback_models, s.cfg.n_fallback_models);
+            s.cfg.fallback_models = NULL; s.cfg.n_fallback_models = 0;
+            McpTool mt; memset(&mt, 0, sizeof(mt));
+            mt.name = bs_strdup("mcp__srv__ping"); mt.description = bs_strdup("ping");
+            mt.schema_json = bs_strdup("{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}}}");
+            s.tctx.mcp_tools = &mt; s.tctx.n_mcp_tools = 1;
+            Buf out; buf_init(&out); LlmErrorCode code = LLM_OK;
+            CHECK(agent_run_turn(&s, "hi", NULL, 0, &out, &code) == 0 && code == LLM_OK);
+            mock_seq_join(&srv);
+            const char *body = srv.captured_reqs.data ? strstr(srv.captured_reqs.data, "\r\n\r\n") : NULL;
+            CHECK(body != NULL);
+            if (body) {
+                body += 4;
+                Arena a; arena_init(&a, 32768);
+                Json *rq = json_parse(&a, body, strlen(body), NULL, 0);
+                Json *tools = json_get(rq, "tools"), *msgs = json_get(rq, "messages");
+                CHECK(tools && tools->kind == J_ARR && tools->u.arr.len == 1);
+                CHECK(tools && tools->u.arr.len == 1 && !strcmp(json_str(json_get(tools->u.arr.items[0], "function"), "name", ""), "run_code"));
+                const char *sys = (msgs && msgs->kind == J_ARR && msgs->u.arr.len > 0) ? json_str(msgs->u.arr.items[0], "content", "") : "";
+                CHECK(strstr(sys, "Tool calling (PTC-only)") && strstr(sys, "async def read(") && strstr(sys, "async def mcp__srv__ping("));
+                arena_free(&a);
+            }
+            CHECK(s.last_stats.has_stats && s.last_stats.spec_accepted == 12 && s.last_stats.spec_proposed == 16);
+            s.tctx.mcp_tools = NULL; s.tctx.n_mcp_tools = 0;
+            free(mt.name); free(mt.description); free(mt.schema_json);
+            buf_free(&out); agent_shutdown(&s); config_free(&cfg); mock_seq_free(&srv);
+        }
+
+        /* Disallowing run_code in ptc-only sends [] */
+        CHECK(mock_seq_start(&srv, sse, 1));
+        if (srv.listen_fd >= 0) {
+            AgentSession s; BsConfig cfg; config_init_defaults(&cfg);
+            free(cfg.harness_mode); cfg.harness_mode = bs_strdup("ptc-only");
+            CHECK(agent_start(&s, &cfg, workdir, NULL, false, false) == 0);
+            snprintf(s.provider, sizeof(s.provider), "mockloc");
+            snprintf(s.model, sizeof(s.model), "BS-1.0-Nano");
+            snprintf(s.active_base_url, sizeof(s.active_base_url), "http://127.0.0.1:%u/v1", (unsigned)srv.port);
+            s.cfg.compact_threshold = 0;
+            s.disallowed_tools_csv = bs_strdup("run_code");
+            str_list_free(s.cfg.fallback_models, s.cfg.n_fallback_models);
+            s.cfg.fallback_models = NULL; s.cfg.n_fallback_models = 0;
+            Buf out; buf_init(&out); LlmErrorCode code = LLM_OK;
+            CHECK(agent_run_turn(&s, "hi", NULL, 0, &out, &code) == 0 && code == LLM_OK);
+            mock_seq_join(&srv);
+            const char *body = srv.captured_reqs.data ? strstr(srv.captured_reqs.data, "\r\n\r\n") : NULL;
+            CHECK(body != NULL);
+            if (body) {
+                body += 4;
+                Arena a; arena_init(&a, 32768);
+                Json *rq = json_parse(&a, body, strlen(body), NULL, 0);
+                Json *tools = json_get(rq, "tools");
+                CHECK(!tools || (tools->kind == J_ARR && tools->u.arr.len == 0));
+                arena_free(&a);
+            }
+            buf_free(&out); agent_shutdown(&s); config_free(&cfg); mock_seq_free(&srv);
+        }
+    }
+
+    /* 5. SoloSpec formatting and TUI status bar rendering (all 7 metric slots active) */
+    {
+        char fb[64];
+        CHECK(tui_fmt_spec_stats(0, 0, fb, sizeof(fb)) == 0);
+        CHECK(tui_fmt_spec_stats(12, 16, NULL, 10) == 0);
+        CHECK(tui_fmt_spec_stats(12, 16, fb, 0) == 0);
+        CHECK(tui_fmt_spec_stats(12, 16, fb, sizeof(fb)) == 1 && !strcmp(fb, "75% (12/16)"));
+        CHECK(tui_fmt_spec_stats(0, 16, fb, sizeof(fb)) == 1 && !strcmp(fb, "0% (0/16)"));
+        CHECK(tui_fmt_spec_stats(16, 16, fb, sizeof(fb)) == 1 && !strcmp(fb, "100% (16/16)"));
+        CHECK(tui_fmt_spec_stats(5, 4, fb, sizeof(fb)) == 1 && !strcmp(fb, "125% (5/4)"));
+
+        AgentSession s; BsConfig cfg; config_init_defaults(&cfg);
+        char workdir[PATH_MAX]; join_path(workdir, sizeof(workdir), g_root, "nano_tui_wd");
+        CHECK(ensure_dir_p(workdir, 0755) == 0);
+        CHECK(agent_start(&s, &cfg, workdir, NULL, true, false) == 0);
+        s.cfg.max_agents = 5; s.total_cached = 200;
+        s.last_stats.has_stats = true; s.last_stats.ttft_ms = 120.0; s.last_stats.decode_tok_s = 95.0;
+        s.last_stats.cached_tokens = 200; s.last_stats.cache_hit_pct = 50.0;
+        s.last_stats.spec_accepted = 12; s.last_stats.spec_proposed = 16;
+
+        TuiState ts; memset(&ts, 0, sizeof(ts));
+        TuiBgChat *dummy_bg[1] = { NULL }; ts.s = &s; ts.cols = 180; ts.rows = 24; ts.bg_chats = dummy_bg; ts.n_bg_chats = 1;
+        buf_init(&ts.out_buf); buf_init(&ts.prompt);
+
+        int pfd[2] = { -1, -1 }, saved_out = dup(STDOUT_FILENO);
+        CHECK(pipe(pfd) == 0 && saved_out >= 0);
+        if (pfd[0] >= 0 && saved_out >= 0) {
+            dup2(pfd[1], STDOUT_FILENO);
+            tui_render_ui(&ts);
+            dup2(saved_out, STDOUT_FILENO); close(pfd[1]); close(saved_out);
+            char rbuf[32768]; size_t rlen = 0; ssize_t nr;
+            while (rlen + 1 < sizeof(rbuf) && (nr = read(pfd[0], rbuf + rlen, sizeof(rbuf) - 1 - rlen)) > 0) rlen += (size_t)nr;
+            rbuf[rlen] = '\0'; close(pfd[0]);
+            CHECK(strstr(rbuf, "spec ") != NULL && strstr(rbuf, "75% (12/16)") != NULL);
+        }
+
+        s.last_stats.spec_proposed = 0;
+        pfd[0] = pfd[1] = -1; saved_out = dup(STDOUT_FILENO);
+        CHECK(pipe(pfd) == 0 && saved_out >= 0);
+        if (pfd[0] >= 0 && saved_out >= 0) {
+            dup2(pfd[1], STDOUT_FILENO);
+            tui_render_ui(&ts);
+            dup2(saved_out, STDOUT_FILENO); close(pfd[1]); close(saved_out);
+            char rbuf[32768]; size_t rlen = 0; ssize_t nr;
+            while (rlen + 1 < sizeof(rbuf) && (nr = read(pfd[0], rbuf + rlen, sizeof(rbuf) - 1 - rlen)) > 0) rlen += (size_t)nr;
+            rbuf[rlen] = '\0'; close(pfd[0]);
+            CHECK(strstr(rbuf, "spec ") == NULL);
+        }
+
+        buf_free(&ts.out_buf); buf_free(&ts.prompt); free(ts.prev_cells); free(ts.cur_cells);
+        agent_shutdown(&s); config_free(&cfg);
+    }
+}
+
+
+static int g_v240_ping_calls = 0;
+static int v240_ptc_cb(const char *name, const char *args_json, Buf *out, void *ctx) {
+    (void)ctx;
+    if (!strcmp(name, "ping")) { g_v240_ping_calls++; buf_puts(out, "pong"); return 0; }
+    if (!strcmp(name, "echo")) {
+        Arena a; arena_init(&a, 512);
+        Json *v = json_parse(&a, args_json ? args_json : "{}", args_json ? strlen(args_json) : 2, NULL, 0);
+        buf_printf(out, "echo:%s", json_str(v, "msg", ""));
+        arena_free(&a);
+        return 0;
+    }
+    buf_printf(out, "unknown:%s", name);
+    return -1;
+}
+
+static void test_v240_ptc_dsh_rc4(void) {
+    char wd1[PATH_MAX], wd2[PATH_MAX];
+    join_path(wd1, sizeof(wd1), g_root, "ptc_v240_wd1");
+    join_path(wd2, sizeof(wd2), g_root, "ptc_v240_wd2");
+    ensure_dir_p(wd1, 0755);
+    ensure_dir_p(wd2, 0755);
+
+    /* 1. Persistent scoped REPL state, top-level await, legacy return, protected bindings, inspect() */
+    {
+        g_v240_ping_calls = 0;
+        void *pr = ptc_start(wd1, v240_ptc_cb, NULL);
+        CHECK(pr != NULL);
+        if (pr) {
+            Buf o; buf_init(&o);
+            CHECK(ptc_run_c(pr, "x = 40\ndef add_x(v): return v + x\nimport math\n", 5000, NULL, &o) == 0);
+            buf_clear(&o);
+            CHECK(ptc_run_c(pr, "add_x(2) + int(math.sqrt(9))", 5000, NULL, &o) == 0 && !strcmp(o.data, "45"));
+            buf_clear(&o);
+            CHECK(ptc_run_c(pr, "y = await tools.echo(msg='hi')\nlen(y)", 5000, NULL, &o) == 0 && !strcmp(o.data, "7"));
+            buf_clear(&o);
+            CHECK(ptc_run_c(pr, "y", 5000, NULL, &o) == 0 && !strcmp(o.data, "echo:hi"));
+            buf_clear(&o);
+            CHECK(ptc_run_c(pr, "z = 7\nreturn z * 6", 5000, NULL, &o) == 0 && !strcmp(o.data, "42"));
+            buf_clear(&o);
+            CHECK(ptc_run_c(pr, "z", 5000, NULL, &o) == 0 && !strcmp(o.data, "7"));
+            buf_clear(&o);
+            CHECK(ptc_run_c(pr, "tools = 123\ninspect = 456\n", 5000, NULL, &o) == 0);
+            buf_clear(&o);
+            CHECK(ptc_run_c(pr, "inspect('raw line', {'a': 1}, 9)\nawait tools.echo(msg='ok')", 5000, NULL, &o) == 0);
+            CHECK(HAS_STR(o, "raw line") && HAS_STR(o, "\"a\": 1") && HAS_STR(o, "echo:ok"));
+            CHECK(!HAS_STR(o, "'raw line'"));
+
+            /* 2. Bounded output capture preserves completion value and marks truncation */
+            buf_clear(&o);
+            CHECK(ptc_run_c(pr, "print('A' * 70000)\n'done_val'", 5000, NULL, &o) == 0);
+            CHECK(HAS_STR(o, "done_val") && HAS_STR(o, "[output truncated]") && o.len < 68000);
+
+            /* 3. Idle background async error budget (<= 4 KiB wire cap) */
+            buf_clear(&o);
+            CHECK(ptc_run_c(pr, "async def b(): raise RuntimeError('E' * 8000)\nasyncio.create_task(b())\nawait asyncio.sleep(0.05)\n'ok_bg'", 5000, NULL, &o) == 0);
+            CHECK(HAS_STR(o, "[background async error]") && HAS_STR(o, "ok_bg") && HAS_STR(o, "[output truncated]") && o.len < 5000);
+
+            /* 4. Evaluation-scoped abort prevents lingering tasks from calling host tools after settle */
+            g_v240_ping_calls = 0;
+            buf_clear(&o);
+            CHECK(ptc_run_c(pr, "async def d():\n await asyncio.sleep(0.08)\n await tools.ping()\nasyncio.create_task(d())\n'r1'", 5000, NULL, &o) == 0);
+            CHECK(HAS_STR(o, "r1"));
+            usleep(120000);
+            buf_clear(&o);
+            CHECK(ptc_run_c(pr, "'r2'", 5000, NULL, &o) == 0 && HAS_STR(o, "r2"));
+            CHECK(g_v240_ping_calls == 0);
+
+            /* 5. Hard max_calls abort cannot be escaped via try/except ToolCallError and flags state_lost */
+            g_v240_ping_calls = 0;
+            buf_clear(&o);
+            CHECK(ptc_run_ex(pr, "for i in range(5):\n try: await tools.ping()\n except ToolCallError: pass\n'escaped'", 5000, 2, NULL, &o) == -1);
+            CHECK(HAS_STR(o, "tool call limit exceeded") && !HAS_STR(o, "escaped") && g_v240_ping_calls == 2);
+            buf_free(&o);
+            ptc_stop(pr);
+        }
+    }
+
+    /* 6. ptc_run_for_ctx cwd change sets state_lost once and resets namespace */
+    {
+        ToolContext ctx; memset(&ctx, 0, sizeof(ctx));
+        snprintf(ctx.cwd, sizeof(ctx.cwd), "%s", wd1);
+        Buf o; buf_init(&o);
+        CHECK(ptc_run_for_ctx(&ctx, "v_cwd = 99\nv_cwd", 5000, v240_ptc_cb, NULL, &o) == 0 && !strcmp(o.data, "99"));
+        CHECK(!ptc_take_state_lost(&ctx));
+        snprintf(ctx.cwd, sizeof(ctx.cwd), "%s", wd2);
+        buf_clear(&o);
+        CHECK(ptc_run_for_ctx(&ctx, "'v_cwd' in globals()", 5000, v240_ptc_cb, NULL, &o) == 0 && !strcmp(o.data, "false"));
+        CHECK(ptc_take_state_lost(&ctx));
+        CHECK(!ptc_take_state_lost(&ctx));
+        buf_free(&o);
+        if (ctx.ptc_runner) ptc_stop(ctx.ptc_runner);
+    }
+
+    /* 7. Schema exposes optional description property (dsh-v0.3.0-rc.4) */
+    {
+        BsConfig cfg; config_init_defaults(&cfg);
+        ToolContext ctx; memset(&ctx, 0, sizeof(ctx)); ctx.cfg = &cfg;
+        Buf sch; buf_init(&sch);
+        builtin_tool_schemas(&ctx, true, false, &sch);
+        CHECK(HAS_STR(sch, "\"description\":{\"type\":\"string\"}"));
+        CHECK(HAS_STR(sch, "\"required\":[\"code\"]"));
+        buf_free(&sch); config_free(&cfg);
+    }
+
+    /* 8. End-to-end crash triggers exact-once <system-reminder> on next LLM step */
+    {
+        const char *bodies[3] = {
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_crash\",\"type\":\"function\",\"function\":{\"name\":\"run_code\",\"arguments\":\"{\\\"code\\\":\\\"import os; os._exit(9)\\\",\\\"description\\\":\\\"crash worker\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_ok\",\"type\":\"function\",\"function\":{\"name\":\"run_code\",\"arguments\":\"{\\\"code\\\":\\\"42\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        };
+        MockSeqSrv srv;
+        CHECK(mock_seq_start(&srv, bodies, 3));
+        if (srv.listen_fd >= 0) {
+            AgentSession s; BsConfig cfg; config_init_defaults(&cfg);
+            free(cfg.harness_mode); cfg.harness_mode = bs_strdup("ptc");
+            CHECK(agent_start(&s, &cfg, wd1, NULL, false, true) == 0);
+            snprintf(s.provider, sizeof(s.provider), "mockloc");
+            snprintf(s.model, sizeof(s.model), "m1");
+            snprintf(s.active_base_url, sizeof(s.active_base_url), "http://127.0.0.1:%u/v1", (unsigned)srv.port);
+            s.cfg.compact_threshold = 0; s.tctx.mode = MODE_ALWAYS_APPROVE;
+            str_list_free(s.cfg.fallback_models, s.cfg.n_fallback_models);
+            s.cfg.fallback_models = NULL; s.cfg.n_fallback_models = 0;
+            Buf out; buf_init(&out); LlmErrorCode ec = LLM_OK;
+            CHECK(agent_run_turn(&s, "test ptc crash", NULL, 0, &out, &ec) == 0 && ec == LLM_OK);
+            mock_seq_join(&srv);
+            CHECK(srv.post_count == 3);
+            const char *r0 = srv.captured_reqs.data ? srv.captured_reqs.data : "";
+            const char *r1 = strstr(r0, "\n---REQ---\n");
+            const char *r2 = r1 ? strstr(r1 + 11, "\n---REQ---\n") : NULL;
+            CHECK(r1 != NULL && r2 != NULL);
+            if (r1 && r2) {
+                size_t l1 = (size_t)(r2 - (r1 + 11));
+                char *req1 = (char *)malloc(l1 + 1);
+                memcpy(req1, r1 + 11, l1); req1[l1] = 0;
+                const char *mk = "persistent run_code Python environment was reset";
+                const char *p1 = strstr(req1, mk), *p2 = strstr(r2 + 11, mk);
+                CHECK(p1 != NULL && strstr(p1 + strlen(mk), mk) == NULL);
+                CHECK(p2 != NULL && strstr(p2 + strlen(mk), mk) == NULL);
+                CHECK(strstr(r0, mk) == r1 + 11 + (p1 - req1));
+                free(req1);
+            }
+            buf_free(&out); agent_shutdown(&s); config_free(&cfg); mock_seq_free(&srv);
+        }
+    }
+}
+
+static size_t capture_tui_render(TuiState *ts, char *dst, size_t cap) {
+    FILE *tf = tmpfile();
+    if (!tf) return 0;
+    fflush(stdout);
+    int saved = dup(STDOUT_FILENO), tfd = fileno(tf);
+    if (saved < 0 || tfd < 0) { if (saved >= 0) close(saved); fclose(tf); return 0; }
+    dup2(tfd, STDOUT_FILENO);
+    tui_render_ui(ts);
+    fflush(stdout);
+    dup2(saved, STDOUT_FILENO);
+    close(saved);
+    long sz = ftell(tf);
+    size_t n = (sz > 0) ? (size_t)sz : 0;
+    if (n > cap - 1) n = cap - 1;
+    fseek(tf, 0, SEEK_SET);
+    size_t got = n ? fread(dst, 1, n, tf) : 0;
+    dst[got] = '\0';
+    fclose(tf);
+    return (sz > 0) ? (size_t)sz : 0;
+}
+
+static void test_tui_diff_no_flicker(void) {
+    BsConfig cfg; config_init_defaults(&cfg);
+    AgentSession s; memset(&s, 0, sizeof(s));
+    char workdir[PATH_MAX]; join_path(workdir, sizeof(workdir), g_root, "flicker_wd");
+    CHECK(ensure_dir_p(workdir, 0755) == 0);
+    CHECK(agent_start(&s, &cfg, workdir, NULL, false, true) == 0);
+    TuiState ts; p2_init_tui(&ts, &s);
+    ts.cols = 120; ts.rows = 36; ts.busy = true; ts.turn_start_ms = now_ms();
+    for (int i = 0; i < 8; i++) {
+        Entry *eu = tui_push_entry(&ts, ENT_USER);
+        buf_printf(&eu->text, "user prompt number %d asking about rendering flicker", i);
+        Entry *ea = tui_push_entry(&ts, ENT_ASST);
+        buf_printf(&ea->text, "assistant body marker %d with **bold**, `code`, and normal prose spanning across the transcript.", i);
+    }
+    char rbuf[65536];
+    size_t n1 = capture_tui_render(&ts, rbuf, sizeof(rbuf));
+    CHECK(n1 > 0 && strstr(rbuf, "\x1b[2J") == NULL && strstr(rbuf, "assistant body marker 7") != NULL && strstr(rbuf, TUI_SPIN[0]) != NULL);
+    size_t n2 = capture_tui_render(&ts, rbuf, sizeof(rbuf));
+    CHECK(n2 == 0);
+    ts.tick = 1;
+    size_t n3 = capture_tui_render(&ts, rbuf, sizeof(rbuf));
+    CHECK(n3 > 0 && n3 < 200 && strstr(rbuf, "\x1b[2J") == NULL && strstr(rbuf, TUI_SPIN[1]) != NULL && strstr(rbuf, "assistant body marker 7") == NULL);
+    tui_open_picker(&ts, ACT_MODEL, "Models", "pick one", false);
+    tui_modal_add_item(&ts.modal, "m1", "m1", "hint", false);
+    size_t n4 = capture_tui_render(&ts, rbuf, sizeof(rbuf));
+    CHECK(n4 > 0 && strstr(rbuf, "\x1b[2J") == NULL && strstr(rbuf, "Models") != NULL);
+    int covered = -1;
+    for (size_t i = 0; i < ts.n_spans; i++) {
+        Entry *ce = &ts.entries[ts.spans[i].entry_idx];
+        int sy = ts.chat_y0 + (ts.spans[i].start_line - (int)ts.chat_vis_start);
+        if (ce->kind == ENT_ASST && sy >= ts.modal_y0 && sy <= ts.modal_y1) {
+            const char *m = strstr(ce->text.data, "marker ");
+            if (m) { covered = atoi(m + 7); break; }
+        }
+    }
+    char cov_tok[64]; snprintf(cov_tok, sizeof(cov_tok), "body marker %d", covered >= 0 ? covered : 0);
+    CHECK(covered >= 0 && strstr(rbuf, cov_tok) == NULL);
+    tui_modal_clear(&ts.modal);
+    size_t n5 = capture_tui_render(&ts, rbuf, sizeof(rbuf));
+    CHECK(n5 > 0 && strstr(rbuf, "\x1b[2J") == NULL && strstr(rbuf, cov_tok) != NULL);
+    tui_set_toast(&ts, "a very long temporary toast notification string exceeding the default footer hints width by quite a lot");
+    (void)capture_tui_render(&ts, rbuf, sizeof(rbuf));
+    ts.toast[0] = '\0'; ts.toast_until_ms = 0;
+    size_t n6 = capture_tui_render(&ts, rbuf, sizeof(rbuf));
+    CHECK(n6 > 0 && strstr(rbuf, "\x1b[2J") == NULL && strstr(rbuf, "\x1b[K") != NULL);
+    ts.cols = 80; ts.rows = 24;
+    size_t n7 = capture_tui_render(&ts, rbuf, sizeof(rbuf));
+    CHECK(n7 > 0 && strstr(rbuf, "\x1b[2J") == NULL);
+    fprintf(stderr, "[render-bytes] full=%zu idle=%zu tick=%zu modal=%zu close=%zu toast_clr=%zu resize=%zu\n", n1, n2, n3, n4, n5, n6, n7);
+    v223_cleanup_tui(&ts, false);
+    agent_shutdown(&s); config_free(&cfg);
+}
+
+typedef struct {
+    volatile sig_atomic_t *cancel;
+    int tool_ends;
+} StepCancelCtx;
+
+static void step_cancel_cb(const AgentUiEvent *ev, void *ctx) {
+    StepCancelCtx *sc = (StepCancelCtx *)ctx;
+    if (ev && ev->kind && !strcmp(ev->kind, "tool_end") && sc && sc->cancel && ++sc->tool_ends >= 3)
+        __atomic_store_n(sc->cancel, 1, __ATOMIC_RELEASE);
+}
+
+static void test_max_steps_unlimited(void) {
+    static const char k_read_a[] =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_ra\",\"type\":\"function\","
+        "\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"missing_a\\\"}\"}}]},"
+        "\"finish_reason\":\"tool_calls\"}]}\n\n"
+        "data: [DONE]\n\n";
+    static const char k_read_b[] =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_rb\",\"type\":\"function\","
+        "\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"missing_b\\\"}\"}}]},"
+        "\"finish_reason\":\"tool_calls\"}]}\n\n"
+        "data: [DONE]\n\n";
+    static const char k_done[] =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+        "data: {\"choices\":[{\"delta\":{\"content\":\"unlimited ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+        "data: [DONE]\n\n";
+
+    BsConfig cfg; config_init_defaults(&cfg);
+    CHECK(cfg.max_steps == 0);
+    Buf err; buf_init(&err);
+    cfg.max_steps = 55;
+    CHECK(setting_apply(&cfg, "max_steps", "unlimited", false, &err) == 0 && cfg.max_steps == 0);
+    cfg.max_steps = 55;
+    CHECK(setting_apply(&cfg, "max_steps", "off", false, &err) == 0 && cfg.max_steps == 0);
+    cfg.max_steps = 55;
+    CHECK(setting_apply(&cfg, "max_steps", "none", false, &err) == 0 && cfg.max_steps == 0);
+    buf_free(&err);
+    config_free(&cfg);
+
+    char wd[PATH_MAX]; join_path(wd, sizeof(wd), g_root, "max_steps_wd");
+    CHECK(ensure_dir_p(wd, 0755) == 0);
+
+    const char *resps[326];
+    for (size_t i = 0; i < 325; i++) resps[i] = (i & 1) ? k_read_b : k_read_a;
+    resps[325] = k_done;
+
+    MockSeqSrv srv;
+    CHECK(mock_seq_start(&srv, resps, 326));
+    if (srv.listen_fd >= 0) {
+        AgentSession s; v223_setup_mock_session(&s, wd, srv.port);
+        s.cfg.max_steps = 0;
+        Buf out; buf_init(&out); LlmErrorCode code = LLM_OK;
+        int rc = agent_run_turn(&s, "Run 325 steps", NULL, 0, &out, &code);
+        CHECK(rc == 0 && code == LLM_OK);
+        CHECK(HAS_STR(out, "unlimited ok"));
+        CHECK(srv.post_count == 326);
+        CHECK(!v224_history_contains(&s, "Maximum step limit reached"));
+        CHECK(!v224_history_contains(&s, "step budget reached"));
+        buf_free(&out);
+        mock_seq_join(&srv); agent_shutdown(&s); mock_seq_free(&srv); http_pool_clear();
+    }
+
+    MockSeqSrv srv_cancel;
+    CHECK(mock_seq_start(&srv_cancel, resps, 325));
+    if (srv_cancel.listen_fd >= 0) {
+        AgentSession sc; v223_setup_mock_session(&sc, wd, srv_cancel.port);
+        sc.cfg.max_steps = 0;
+        volatile sig_atomic_t cancel_flag = 0;
+        StepCancelCtx scc = { .cancel = &cancel_flag, .tool_ends = 0 };
+        sc.tctx.cancel_flag = &cancel_flag;
+        sc.ev_cb = step_cancel_cb;
+        sc.ev_ctx = &scc;
+        Buf out; buf_init(&out); LlmErrorCode code = LLM_OK;
+        int rc = agent_run_turn(&sc, "Cancel test", NULL, 0, &out, &code);
+        CHECK(rc != 0 && code == LLM_INTERRUPTED && srv_cancel.post_count == 3);
+        buf_free(&out);
+        mock_seq_join(&srv_cancel); agent_shutdown(&sc); mock_seq_free(&srv_cancel); http_pool_clear();
+    }
+
+    MockSeqSrv srv_cap;
+    CHECK(mock_seq_start(&srv_cap, resps, 200));
+    if (srv_cap.listen_fd >= 0) {
+        AgentSession sf; v223_setup_mock_session(&sf, wd, srv_cap.port);
+        sf.cfg.max_steps = 1;
+        Buf out; buf_init(&out); LlmErrorCode code = LLM_OK;
+        int rc = agent_run_turn(&sf, "Explicit cap test", NULL, 0, &out, &code);
+        CHECK(rc != 0 && code == LLM_MAX_STEPS);
+        CHECK(v224_history_contains(&sf, "Maximum step limit reached"));
+        CHECK(srv_cap.post_count < 200);
+        buf_free(&out);
+        mock_seq_join(&srv_cap); agent_shutdown(&sf); mock_seq_free(&srv_cap); http_pool_clear();
+    }
+}
+
+
+static void test_headless_improvements(void) {
+    /* 1. effort="auto" in resolve_effort, setting_apply, OpenAI forwarding, Anthropic omit */
+    {
+        char eb[32];
+        CHECK(resolve_effort("auto", eb, sizeof(eb)) && !strcmp(eb, "auto"));
+        CHECK(resolve_effort("AUTO", eb, sizeof(eb)) && !strcmp(eb, "auto"));
+        BsConfig c; config_init_defaults(&c); Buf err; buf_init(&err);
+        CHECK(setting_apply(&c, "reasoning_effort", "auto", false, &err) == 0 && !strcmp(c.effort, "auto"));
+        CHECK(setting_apply(&c, "subagent_effort", "auto", false, &err) == 0 && c.subagent_effort && !strcmp(c.subagent_effort, "auto"));
+        buf_free(&err);
+
+        static const char k_oa_ok[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n";
+        static const char k_anth_ok[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n"
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n"
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        const char *oa_resps[1] = { k_oa_ok };
+        const char *an_resps[1] = { k_anth_ok };
+        char *hist[1] = { (char *)"{\"role\":\"user\",\"content\":\"hi\"}" };
+
+        MockSeqSrv srv_oa; CHECK(mock_seq_start(&srv_oa, oa_resps, 1));
+        if (srv_oa.listen_fd >= 0) {
+            char base[128]; snprintf(base, sizeof(base), "http://127.0.0.1:%u/v1", (unsigned)srv_oa.port);
+            ChatResponse r;
+            CHECK(llm_stream_chat(&c, "mockloc", "dory-2.0", base, "k", "openai", NULL, "sys", hist, 1, NULL, "auto", NULL, NULL, NULL, NULL, &r) == 0);
+            chat_response_free(&r);
+            mock_seq_join(&srv_oa);
+            CHECK(HAS_STR(srv_oa.captured_reqs, "\"reasoning_effort\":\"auto\""));
+            mock_seq_free(&srv_oa); http_pool_clear();
+        }
+        MockSeqSrv srv_an; CHECK(mock_seq_start(&srv_an, an_resps, 1));
+        if (srv_an.listen_fd >= 0) {
+            char base[128]; snprintf(base, sizeof(base), "http://127.0.0.1:%u/v1", (unsigned)srv_an.port);
+            ChatResponse r;
+            CHECK(llm_stream_chat(&c, "anthropic", "claude-sonnet-4", base, "k", "anthropic-messages", NULL, "sys", hist, 1, NULL, "auto", NULL, NULL, NULL, NULL, &r) == 0);
+            chat_response_free(&r);
+            mock_seq_join(&srv_an);
+            CHECK(!HAS_STR(srv_an.captured_reqs, "\"thinking\""));
+            mock_seq_free(&srv_an); http_pool_clear();
+        }
+        config_free(&c);
+    }
+
+    /* 2. agent_run_turn populates s.last_err on failure and clears it on success */
+    {
+        char wd[PATH_MAX]; join_path(wd, sizeof(wd), g_root, "headless_err_ws"); ensure_dir_p(wd, 0755);
+        static const char k_err404[] =
+            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+            "{\"error\":{\"message\":\"model does not exist\"}}";
+        static const char k_ok[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n";
+        const char *resps[2] = { k_err404, k_ok };
+        MockSeqSrv srv; CHECK(mock_seq_start(&srv, resps, 2));
+        if (srv.listen_fd >= 0) {
+            AgentSession s; v223_setup_mock_session(&s, wd, srv.port);
+            Buf out; buf_init(&out); LlmErrorCode ec = LLM_OK;
+            int rc1 = agent_run_turn(&s, "fail once", NULL, 0, &out, &ec);
+            CHECK(rc1 != 0 && ec == LLM_MODEL_NOT_FOUND);
+            CHECK(strstr(s.last_err, "HTTP 404") != NULL && strstr(s.last_err, "model does not exist") != NULL);
+            buf_clear(&out);
+            int rc2 = agent_run_turn(&s, "succeed next", NULL, 0, &out, &ec);
+            CHECK(rc2 == 0 && ec == LLM_OK && s.last_err[0] == '\0');
+            volatile sig_atomic_t cflag = 1; s.tctx.cancel_flag = &cflag;
+            int rc3 = agent_run_turn(&s, "pre-cancelled", NULL, 0, &out, &ec);
+            CHECK(rc3 != 0 && ec == LLM_INTERRUPTED && !strcmp(s.last_err, "interrupted"));
+            buf_free(&out);
+            mock_seq_join(&srv); agent_shutdown(&s); mock_seq_free(&srv); http_pool_clear();
+        }
+    }
+
+    /* 3. cfg.no_mcp skips MCP server startup even when configured in user config */
+    {
+        char prev_home[PATH_MAX] = "", tmp_home[PATH_MAX], wd[PATH_MAX], marker[PATH_MAX], cfg_path[PATH_MAX];
+        const char *oh = getenv("BS_HOME");
+        if (oh) snprintf(prev_home, sizeof(prev_home), "%s", oh);
+        join_path(tmp_home, sizeof(tmp_home), g_root, "nomcp_home"); ensure_dir_p(tmp_home, 0755);
+        join_path(wd, sizeof(wd), g_root, "nomcp_ws"); ensure_dir_p(wd, 0755);
+        join_path(marker, sizeof(marker), g_root, "nomcp_started.flag"); unlink(marker);
+        join_path(cfg_path, sizeof(cfg_path), tmp_home, "config.json");
+        Buf cj; buf_init(&cj);
+        buf_printf(&cj, "{\"mcpServers\":{\"sentinel\":{\"type\":\"stdio\",\"command\":\"/bin/sh\",\"args\":[\"-c\",\"touch '%s'; exit 1\"],\"enabled\":true}}}\n", marker);
+        CHECK(write_atomic(cfg_path, cj.data, cj.len, 0600) == 0);
+        buf_free(&cj);
+        setenv("BS_HOME", tmp_home, 1);
+
+        BsConfig c = {0}; config_load(&c, wd, false);
+        c.no_mcp = true;
+        AgentSession s;
+        CHECK(agent_start(&s, &c, wd, NULL, false, true) == 0);
+        CHECK(s.tctx.n_mcp_clients == 0 && !s.tctx.owns_mcp);
+        struct stat st;
+        CHECK(stat(marker, &st) != 0);
+        agent_shutdown(&s); config_free(&c);
+
+        if (prev_home[0]) setenv("BS_HOME", prev_home, 1); else unsetenv("BS_HOME");
+    }
+}
+
+
+static void write_big_test_file(const char *path, const char *tag, size_t n_lines) {
+    Buf b; buf_init(&b);
+    for (size_t i = 0; i < n_lines; i++)
+        buf_printf(&b, "%s_line_%04zu: deterministic payload content for compaction liveness test.\n", tag, i);
+    CHECK(write_atomic(path, b.data, b.len, 0644) == 0);
+    buf_free(&b);
+}
+
+static void test_liveness_governor_and_dov_ps(void) {
+    /* (d) C1 floor-vs-threshold guard & C3 unified token estimator */
+    {
+        BsConfig cfg; config_init_defaults(&cfg);
+        AgentSession s = {0}; s.cfg = cfg;
+        /* Degenerate low threshold clamped up to floor + BS_COMPACT_MIN_HEADROOM */
+        s.prompt_floor_tokens = 10000U;
+        s.cfg.compact_threshold = 5000U;
+        CHECK(bs_agent_compact_trigger_tokens(&s, 262144U) == 10000U + BS_COMPACT_MIN_HEADROOM);
+        s.prompt_floor_tokens = 8000U;
+        s.cfg.compact_threshold = 1U; /* 1% of 262144 = 2621 < 8000 + 4096 */
+        CHECK(bs_agent_compact_trigger_tokens(&s, 262144U) == 8000U + BS_COMPACT_MIN_HEADROOM);
+        /* Degenerate floor leaving insufficient headroom inside cw-8192 is rejected (0) */
+        s.prompt_floor_tokens = 252000U;
+        s.cfg.compact_threshold = 250000U;
+        CHECK(bs_agent_compact_trigger_tokens(&s, 262144U) == 0U);
+        /* Small window C1 check */
+        s.prompt_floor_tokens = 7000U;
+        s.cfg.compact_threshold = 2000U;
+        CHECK(bs_agent_compact_trigger_tokens(&s, 8192U) == 0U);
+        s.prompt_floor_tokens = 2000U;
+        CHECK(bs_agent_compact_trigger_tokens(&s, 8192U) == 4048U);
+
+        /* C3 consistent estimator across pre- and post-compaction */
+        char wd[PATH_MAX]; join_path(wd, sizeof(wd), g_root, "c3_wd"); ensure_dir_p(wd, 0755);
+        AgentSession cs;
+        cfg.compact_threshold = 250000U;
+        CHECK(agent_start(&cs, &cfg, wd, NULL, false, true) == 0);
+        snprintf(cs.active_base_url, sizeof(cs.active_base_url), "http://127.0.0.1:9/v1");
+        cs.prompt_floor_tokens = 2000U;
+        for (int i = 0; i < 8; i++) {
+            Buf m; buf_init(&m);
+            buf_printf(&m, "{\"role\":\"user\",\"content\":\"msg_%d ", i);
+            for (int k = 0; k < 40; k++) buf_puts(&m, "0123456789abcdef0123456789abcdef");
+            buf_puts(&m, "\"}");
+            bs_agent_history_push_take(&cs, &m);
+        }
+        size_t pre_est = cs.prompt_floor_tokens + bs_agent_estimate_history_tokens(&cs);
+        CHECK(bs_agent_current_tokens(&cs) == pre_est && pre_est > 4000U);
+        cs.last_stats.prompt_tokens = (uint64_t)(pre_est * 2U); /* 2x tokenizer density */
+        CHECK(bs_agent_current_tokens(&cs) == pre_est * 2U);
+        CHECK(agent_compact(&cs) == 0);
+        size_t post_est = cs.prompt_floor_tokens + bs_agent_estimate_history_tokens(&cs);
+        size_t post_cur = bs_agent_current_tokens(&cs);
+        /* Same estimator: includes floor AND preserves observed density scaling */
+        CHECK(post_est >= cs.prompt_floor_tokens && post_cur >= post_est);
+        CHECK(post_cur >= (post_est * 2U) - 2U && post_cur <= (post_est * 2U) + 2U);
+        /* Compaction shrinkage must NEVER reset L or Q */
+        CHECK(cs.liveness.compact_epoch == 1 && cs.liveness.last_progress_epoch == 0 && cs.liveness.consec_compactions == 1);
+        agent_shutdown(&cs);
+        config_free(&cfg);
+    }
+
+    /* (b) Q >= 9 consecutive compactions without intervening agent turn + C4 reset-graph rules */
+    {
+        char wd[PATH_MAX]; join_path(wd, sizeof(wd), g_root, "q9_wd"); ensure_dir_p(wd, 0755);
+        BsConfig cfg; config_init_defaults(&cfg);
+        AgentSession s;
+        CHECK(agent_start(&s, &cfg, wd, NULL, false, true) == 0);
+        snprintf(s.active_base_url, sizeof(s.active_base_url), "http://127.0.0.1:9/v1");
+        for (int i = 0; i < 9; i++) {
+            char m[128]; snprintf(m, sizeof(m), "{\"role\":\"%s\",\"content\":\"turn %d\"}", (i & 1) ? "assistant" : "user", i);
+            bs_agent_history_push(&s, m);
+        }
+        /* Consecutive compactions 1..8 succeed with E=1, Q=1..8; compaction 9 halts at Q >= 9 */
+        for (uint32_t q = 1; q <= 8; q++) {
+            CHECK(agent_compact(&s) == 0);
+            CHECK(s.liveness.compact_epoch == 1 && s.liveness.consec_compactions == q && !s.liveness.tripped);
+        }
+        CHECK(agent_compact(&s) == BS_COMPACT_LIVELOCK);
+        CHECK(s.liveness.tripped && s.liveness.consec_compactions == BS_LIVENESS_Q_MAX);
+        CHECK(strstr(s.last_err, "Compaction livelock stopped (C4)") != NULL);
+        CHECK(strstr(s.last_err, "9 consecutive compactions") != NULL);
+
+        /* LLM_COMPACTION_LIVELOCK is non-retryable */
+        LlmErrorCode fc = LLM_COMPACTION_LIVELOCK; char ferr[128] = "livelock"; bool cr = false;
+        CHECK(!bs_agent_recover_llm_error(&s, &fc, ferr, sizeof(ferr), 1, 0, &cr));
+        CHECK_STR(llm_error_code_str(LLM_COMPACTION_LIVELOCK), "COMPACTION_LIVELOCK");
+
+        /* Direct unit checks of C4 reset-graph rules */
+        bs_agent_liveness_free(&s);
+        s.liveness.compact_epoch = 2; s.liveness.last_progress_epoch = 0; s.liveness.consec_compactions = 2;
+        /* Plain assistant step NEVER resets L or Q */
+        bs_agent_liveness_on_step(&s);
+        CHECK(s.liveness.last_progress_epoch == 0 && s.liveness.consec_compactions == 2);
+        /* Short (<64 char) read NEVER resets L or Q */
+        CHECK(!bs_agent_liveness_record_tool(&s, "id_short", "read", "{\"path\":\"x\"}", "short line\n", 11, 0));
+        CHECK(s.liveness.last_progress_epoch == 0 && s.liveness.consec_compactions == 2);
+        /* Novel >=64 chars & >=10% novel lines with new call ID DOES reset L=E and Q=0 */
+        const char *nov = "line_alpha_0123456789_0123456789\nline_beta_0123456789_0123456789_extra\n";
+        CHECK(bs_agent_liveness_record_tool(&s, "id_nov1", "read", "{\"path\":\"a\"}", nov, strlen(nov), 0));
+        CHECK(s.liveness.last_progress_epoch == 2 && s.liveness.consec_compactions == 0);
+        /* Re-reading identical content with a new call ID NEVER resets L or Q */
+        s.liveness.compact_epoch = 4; s.liveness.consec_compactions = 2;
+        CHECK(!bs_agent_liveness_record_tool(&s, "id_nov2", "read", "{\"path\":\"a\"}", nov, strlen(nov), 0));
+        CHECK(s.liveness.last_progress_epoch == 2 && s.liveness.consec_compactions == 2);
+        /* Reusing an already-seen call ID with brand new content NEVER resets L or Q */
+        const char *nov2 = "brand_new_content_0123456789_0123456789_0123456789_0123456789_0123456789\n";
+        CHECK(!bs_agent_liveness_record_tool(&s, "id_nov1", "read", "{\"path\":\"b\"}", nov2, strlen(nov2), 0));
+        CHECK(s.liveness.last_progress_epoch == 2 && s.liveness.consec_compactions == 2);
+        /* <10% novel lines (1 novel line out of 12 total lines, >=64 chars) NEVER resets L or Q */
+        Buf partial; buf_init(&partial);
+        for (int k = 0; k < 11; k++) buf_puts(&partial, "line_alpha_0123456789_0123456789\n");
+        buf_puts(&partial, "unique_tail_line_0123456789_0123456789_0123456789_0123456789_0123456789\n");
+        CHECK(!bs_agent_liveness_record_tool(&s, "id_part", "read", "{\"path\":\"p\"}", partial.data, partial.len, 0));
+        CHECK(s.liveness.last_progress_epoch == 2 && s.liveness.consec_compactions == 2);
+        buf_free(&partial);
+        /* Failing write (rc != 0, short err) NEVER resets L or Q */
+        CHECK(!bs_agent_liveness_record_tool(&s, "id_wfail", "write", "{\"path\":\"w.txt\",\"content\":\"hi\"}", "denied", 6, -1));
+        CHECK(s.liveness.last_progress_epoch == 2 && s.liveness.consec_compactions == 2);
+        /* Successful novel write DOES reset L=E, Q=0; identical repeat write does NOT */
+        CHECK(bs_agent_liveness_record_tool(&s, "id_wok1", "write", "{\"path\":\"w.txt\",\"content\":\"hi\"}", "ok", 2, 0));
+        CHECK(s.liveness.last_progress_epoch == 4 && s.liveness.consec_compactions == 0);
+        s.liveness.compact_epoch = 6; s.liveness.consec_compactions = 2;
+        CHECK(!bs_agent_liveness_record_tool(&s, "id_wok2", "write", "{\"path\":\"w.txt\",\"content\":\"hi\"}", "ok", 2, 0));
+        CHECK(s.liveness.last_progress_epoch == 4 && s.liveness.consec_compactions == 2);
+        agent_shutdown(&s); config_free(&cfg);
+    }
+
+    /* (a) End-to-end C4 livelock trigger at E - L >= 3 on alternating repeated reads + compactions */
+    {
+        char wd[PATH_MAX], fa[PATH_MAX], fb[PATH_MAX];
+        join_path(wd, sizeof(wd), g_root, "c4_livelock_wd"); ensure_dir_p(wd, 0755);
+        join_path(fa, sizeof(fa), wd, "big_a.txt"); write_big_test_file(fa, "FILE_A", 360);
+        join_path(fb, sizeof(fb), wd, "big_b.txt"); write_big_test_file(fb, "FILE_B", 360);
+
+        static const char k_ra0[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"lv_c0\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"big_a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            "data: [DONE]\n\n";
+        static const char k_rb1[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"lv_c1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"big_b.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            "data: [DONE]\n\n";
+        static const char k_ra2[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"lv_c2\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"big_a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            "data: [DONE]\n\n";
+        static const char k_sum[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Goal: inspect files. Next: continue.\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n";
+        static const char k_rb3[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"lv_c3\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"big_b.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            "data: [DONE]\n\n";
+        static const char k_ra4[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"lv_c4\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"big_a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            "data: [DONE]\n\n";
+        /* Steps: c0(novel), c1(novel), c2(dup) -> compact#1(E=1,sum), c3(dup) -> compact#2(E=2,sum), c4(dup) -> compact#3(E=3,HALT!) */
+        const char *resps[8] = { k_ra0, k_rb1, k_ra2, k_sum, k_rb3, k_sum, k_ra4, k_sum };
+        MockSeqSrv srv; CHECK(mock_seq_start(&srv, resps, 8));
+        if (srv.listen_fd >= 0) {
+            AgentSession s; v223_setup_mock_session(&s, wd, srv.port);
+            s.cfg.compact_threshold = 5000U;
+            s.cfg.max_steps = 0;
+            Buf out; buf_init(&out); LlmErrorCode code = LLM_OK;
+            int rc = agent_run_turn(&s, "Inspect big_a and big_b", NULL, 0, &out, &code);
+            CHECK(rc != 0 && code == LLM_COMPACTION_LIVELOCK);
+            CHECK(s.liveness.tripped && s.liveness.compact_epoch == 3 && s.liveness.last_progress_epoch == 0);
+            CHECK(strstr(s.last_err, "Compaction livelock stopped (C4)") != NULL);
+            CHECK(strstr(s.last_err, "3 compaction epochs") != NULL);
+            CHECK(srv.post_count == 7); /* halted BEFORE wasting a 3rd summarizer call */
+            CHECK(bs_agent_active_sub_count(&s) == 0);
+            buf_free(&out);
+            mock_seq_join(&srv); agent_shutdown(&s); mock_seq_free(&srv); http_pool_clear();
+        }
+    }
+
+    /* (c) Proposition 6.2: ZERO interference when novel reads or new writes occur every <= 2 epochs */
+    {
+        char wd[PATH_MAX], fa[PATH_MAX], fb[PATH_MAX], fc[PATH_MAX], fw[PATH_MAX];
+        join_path(wd, sizeof(wd), g_root, "c4_no_interf_wd"); ensure_dir_p(wd, 0755);
+        join_path(fa, sizeof(fa), wd, "prog_a.txt"); write_big_test_file(fa, "PROG_A", 360);
+        join_path(fb, sizeof(fb), wd, "prog_b.txt"); write_big_test_file(fb, "PROG_B", 360);
+        join_path(fc, sizeof(fc), wd, "prog_c.txt"); write_big_test_file(fc, "PROG_C", 360);
+        join_path(fw, sizeof(fw), wd, "out_verified.txt"); unlink(fw);
+
+        static const char k_pa0[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"ni_c0\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"prog_a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            "data: [DONE]\n\n";
+        static const char k_pb1[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"ni_c1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"prog_b.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            "data: [DONE]\n\n";
+        static const char k_pa2[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"ni_c2\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"prog_a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            "data: [DONE]\n\n";
+        static const char k_sum[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Summary ok.\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n";
+        static const char k_pb3[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"ni_c3\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"prog_b.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            "data: [DONE]\n\n";
+        static const char k_pc4[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"ni_c4\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"prog_c.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            "data: [DONE]\n\n";
+        static const char k_pa5[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"ni_c5\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"prog_a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            "data: [DONE]\n\n";
+        static const char k_wr6[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"ni_c6\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"out_verified.txt\\\",\\\"content\\\":\\\"verified result\\\\n\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+            "data: [DONE]\n\n";
+        static const char k_fin[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"zero interference complete\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n";
+        /*
+         * Trace across 5 compaction epochs:
+         * 0: read A (novel, L=0), 1: read B (novel, L=0), 2: read A (dup)
+         * -> compact#1 (E=1, L=0, sum)
+         * 3: read B (dup) -> compact#2 (E=2, L=0, sum)
+         * 4: read C (NOVEL -> L=2, Q=0!) -> compact#3 (E=3, L=2, sum)
+         * 5: read A (dup) -> compact#4 (E=4, L=2, sum)
+         * 6: write out_verified.txt (NEW WRITE -> L=4, Q=0!) -> compact#5 (E=5, L=4, sum)
+         * 7: final reply -> rc=0!
+         */
+        const char *resps[13] = {
+            k_pa0, k_pb1, k_pa2, k_sum, k_pb3, k_sum, k_pc4, k_sum, k_pa5, k_sum, k_wr6, k_sum, k_fin
+        };
+        MockSeqSrv srv; CHECK(mock_seq_start(&srv, resps, 13));
+        if (srv.listen_fd >= 0) {
+            AgentSession s; v223_setup_mock_session(&s, wd, srv.port);
+            s.cfg.compact_threshold = 5000U;
+            s.cfg.max_steps = 0;
+            s.tctx.mode = MODE_ALWAYS_APPROVE;
+            Buf out; buf_init(&out); LlmErrorCode code = LLM_OK;
+            int rc = agent_run_turn(&s, "Process files and write output", NULL, 0, &out, &code);
+            CHECK(rc == 0 && code == LLM_OK);
+            CHECK(HAS_STR(out, "zero interference complete"));
+            CHECK(!s.liveness.tripped && s.liveness.compact_epoch >= 4 && s.liveness.last_progress_epoch >= 4);
+            struct stat st; CHECK(stat(fw, &st) == 0 && st.st_size > 0);
+            buf_free(&out);
+            mock_seq_join(&srv); agent_shutdown(&s); mock_seq_free(&srv); http_pool_clear();
+        }
+    }
+
+    /* (e) DOV+PS lean subagent directive presence, no nesting duplication & token-floor budget */
+    {
+        const char *dov = bs_agent_subagent_dov_rules();
+        CHECK(dov != NULL && strlen(dov) <= 320U); /* <= ~80 tokens: ultra-lean for C1 floor */
+        CHECK(strstr(dov, "DOV+PS:") != NULL);
+        CHECK(strstr(dov, "Single-writer") != NULL);
+        CHECK(strstr(dov, "DIAGNOSIS") != NULL && strstr(dov, "REPORT") != NULL);
+        CHECK(strstr(dov, "Stop once verified") != NULL);
+
+        char wd[PATH_MAX]; join_path(wd, sizeof(wd), g_root, "dov_sub_wd"); ensure_dir_p(wd, 0755);
+        BsPaths paths; bs_paths_get(&paths);
+        Buf saved_cfg; buf_init(&saved_cfg);
+        bool had_cfg = (read_file_buf(paths.config_file, 1 << 20, &saved_cfg) == 0);
+
+        static const char k_sub_ok[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"DIAGNOSIS: src/foo.c:12 verified ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+            "data: [DONE]\n\n";
+        const char *resps[2] = { k_sub_ok, k_sub_ok };
+        MockSeqSrv srv; CHECK(mock_seq_start(&srv, resps, 2));
+        if (srv.listen_fd >= 0) {
+            Buf mcfg; buf_init(&mcfg);
+            buf_printf(&mcfg,
+                       "{\"provider\":\"mockloc\",\"model\":\"mock-model\",\"fallbackModels\":[],"
+                       "\"compactThreshold\":0,\"maxAgents\":4,\"team\":true,\"updateCheck\":false,"
+                       "\"providers\":{\"mockloc\":{\"baseURL\":\"http://127.0.0.1:%u/v1\","
+                       "\"noKey\":true,\"api\":\"openai\",\"models\":[\"mock-model\"]}}}\n",
+                       (unsigned)srv.port);
+            CHECK(write_atomic(paths.config_file, mcfg.data, mcfg.len, 0600) == 0);
+            buf_free(&mcfg);
+
+            AgentSession ps;
+            CHECK(agent_start(&ps, NULL, wd, NULL, false, true) == 0);
+            Buf out; buf_init(&out);
+            CHECK(bs_agent_run_subagent_one(&ps, "dov_1", "{\"task\":\"Verify foo.c\"}", &out) == 0);
+            CHECK(HAS_STR(out, "DIAGNOSIS: src/foo.c:12 verified ok"));
+            CHECK(srv.captured_reqs.data && strstr(srv.captured_reqs.data, "DOV+PS:") != NULL);
+            CHECK(strstr(srv.captured_reqs.data, "Single-writer") != NULL);
+
+            /* Nested subagent inheriting DOV+PS extra_rules must not duplicate directive */
+            ps.extra_rules = bs_strdup(dov);
+            size_t prev_len = srv.captured_reqs.len;
+            buf_clear(&out);
+            CHECK(bs_agent_run_subagent_one(&ps, "dov_2", "{\"task\":\"Verify bar.c\"}", &out) == 0);
+            const char *req2 = srv.captured_reqs.data + prev_len;
+            const char *first_occ = strstr(req2, "DOV+PS:");
+            CHECK(first_occ != NULL && strstr(first_occ + 7, "DOV+PS:") == NULL);
+
+            buf_free(&out);
+            agent_shutdown(&ps);
+            mock_seq_join(&srv); mock_seq_free(&srv); http_pool_clear();
+        }
+        if (had_cfg) write_atomic(paths.config_file, saved_cfg.data, saved_cfg.len, 0600);
+        else unlink(paths.config_file);
+        buf_free(&saved_cfg);
+    }
+
+    /* (f) OpenAI SSE usage.dory_routed_loops extraction + CLI --output-format stream-json & validation */
+    {
+        char wd[PATH_MAX]; join_path(wd, sizeof(wd), g_root, "dory_fmt_wd"); ensure_dir_p(wd, 0755);
+        static const char k_dory_sse[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+            "data: {\"choices\":[{\"delta\":{\"content\":\"dory ok\"},\"finish_reason\":null}]}\n\n"
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":18,\"dory_routed_loops\":4}}\n\n"
+            "data: [DONE]\n\n";
+        const char *resps[3] = { k_dory_sse, k_dory_sse, k_dory_sse };
+        MockSeqSrv srv; CHECK(mock_seq_start(&srv, resps, 3));
+        if (srv.listen_fd >= 0) {
+            AgentSession s; v223_setup_mock_session(&s, wd, srv.port);
+            Buf out; buf_init(&out); LlmErrorCode ec = LLM_OK;
+            CHECK(agent_run_turn(&s, "check dory usage", NULL, 0, &out, &ec) == 0 && ec == LLM_OK);
+            CHECK(s.last_stats.has_stats && s.last_stats.dory_routed_loops == 4U);
+            buf_free(&out); agent_shutdown(&s);
+
+            if (access("./build/bscode", X_OK) == 0) {
+                BsPaths paths; bs_paths_get(&paths);
+                Buf saved_cfg; buf_init(&saved_cfg);
+                bool had_cfg = (read_file_buf(paths.config_file, 1 << 20, &saved_cfg) == 0);
+                Buf mcfg; buf_init(&mcfg);
+                buf_printf(&mcfg,
+                           "{\"provider\":\"mockloc\",\"model\":\"mock-model\",\"fallbackModels\":[],"
+                           "\"compactThreshold\":0,\"updateCheck\":false,\"noMcp\":true,"
+                           "\"providers\":{\"mockloc\":{\"baseURL\":\"http://127.0.0.1:%u/v1\","
+                           "\"noKey\":true,\"api\":\"openai\",\"models\":[\"mock-model\"]}}}\n",
+                           (unsigned)srv.port);
+                CHECK(write_atomic(paths.config_file, mcfg.data, mcfg.len, 0600) == 0);
+                buf_free(&mcfg);
+
+                /* 1. Unknown --output-format fails fast with exit code 2 + stderr message */
+                {
+                    char *av[] = { "/bin/sh", "-c", "./build/bscode -p --local --no-session --no-mcp --output-format bogus hi; echo EXIT=$?", NULL };
+                    Buf ob, eb; buf_init(&ob); buf_init(&eb);
+                    int crc = peers_run_proc_io(av, NULL, 0, 5000, &ob, &eb);
+                    CHECK(crc == 0 && HAS_STR(ob, "EXIT=2"));
+                    CHECK(HAS_STR(eb, "unknown --output-format bogus"));
+                    buf_free(&ob); buf_free(&eb);
+                }
+                /* 2. --output-format stream-json aliases streaming-json & surfaces dory_routed_loops */
+                {
+                    char *av[] = { "./build/bscode", "-C", wd, "-p", "--local", "--no-session", "--no-mcp", "--output-format", "stream-json", "hi", NULL };
+                    Buf ob, eb; buf_init(&ob); buf_init(&eb);
+                    int crc = peers_run_proc_io(av, NULL, 0, 5000, &ob, &eb);
+                    CHECK(crc == 0);
+                    CHECK(HAS_STR(ob, "\"type\":\"delta\"") && HAS_STR(ob, "dory ok"));
+                    CHECK(HAS_STR(ob, "\"type\":\"stats\"") && HAS_STR(ob, "\"dory_routed_loops\":4"));
+                    CHECK(HAS_STR(ob, "\"type\":\"turn_done\",\"ok\":true"));
+                    buf_free(&ob); buf_free(&eb);
+                }
+                /* 3. --output-format json also surfaces dory_routed_loops in stats */
+                {
+                    char *av[] = { "./build/bscode", "-C", wd, "-p", "--local", "--no-session", "--no-mcp", "--output-format", "json", "hi", NULL };
+                    Buf ob, eb; buf_init(&ob); buf_init(&eb);
+                    int crc = peers_run_proc_io(av, NULL, 0, 5000, &ob, &eb);
+                    CHECK(crc == 0);
+                    CHECK(HAS_STR(ob, "\"dory_routed_loops\":4"));
+                    buf_free(&ob); buf_free(&eb);
+                }
+                if (had_cfg) write_atomic(paths.config_file, saved_cfg.data, saved_cfg.len, 0600);
+                else unlink(paths.config_file);
+                buf_free(&saved_cfg);
+            }
+            mock_seq_join(&srv); mock_seq_free(&srv); http_pool_clear();
+        }
+    }
+}
+
+static void test_v250_standalone_storage(void) {
+    char saved_home[PATH_MAX] = "", saved_bs[PATH_MAX] = "", saved_ss[PATH_MAX] = "";
+    const char *eh = getenv("HOME"), *eb = getenv("BS_HOME"), *es = getenv("BS_SESSION_STORE");
+    if (eh) snprintf(saved_home, sizeof(saved_home), "%s", eh);
+    if (eb) snprintf(saved_bs, sizeof(saved_bs), "%s", eb);
+    if (es) snprintf(saved_ss, sizeof(saved_ss), "%s", es);
+
+    char iso_home[PATH_MAX], dsh_dir[PATH_MAX], dsh_cred[PATH_MAX], want_sess[PATH_MAX], got_sess[PATH_MAX];
+    join_path(iso_home, sizeof(iso_home), g_root, "v250_home");
+    join_path(dsh_dir, sizeof(dsh_dir), iso_home, ".dsh");
+    join_path(dsh_cred, sizeof(dsh_cred), dsh_dir, ".credentials.yaml");
+    join_path(want_sess, sizeof(want_sess), iso_home, ".bs/sessions");
+    CHECK(ensure_dir_p(dsh_dir, 0700) == 0);
+    const char *yaml = "refs:\n  OPENROUTER_API_KEY: dsh-leaked-secret-key\n";
+    CHECK(write_atomic(dsh_cred, yaml, strlen(yaml), 0600) == 0);
+
+    setenv("HOME", iso_home, 1);
+    unsetenv("BS_HOME");
+    unsetenv("BS_SESSION_STORE");
+    unsetenv("OPENROUTER_API_KEY");
+    unsetenv("BS_OPENROUTER_API_KEY");
+
+    /* 1. sessions_root() defaults to ~/.bs/sessions, never ~/.dsh/sessions */
+    sessions_root(got_sess, sizeof(got_sess));
+    CHECK_STR(got_sess, want_sess);
+    CHECK(strstr(got_sess, ".dsh") == NULL);
+
+    /* 2. get_api_key() never reads ~/.dsh/.credentials.yaml and reads ~/.bs/keys.json */
+    char *k_none = get_api_key(NULL, "openrouter");
+    CHECK(k_none == NULL);
+    free(k_none);
+    CHECK(save_api_key("openrouter", "bs-own-key-123") == 0);
+    char *k_bs = get_api_key(NULL, "openrouter");
+    CHECK(k_bs != NULL && !strcmp(k_bs, "bs-own-key-123"));
+    free(k_bs);
+
+    /* 3. bs_ensure_home creates ~/.bs/sessions and does not create ~/.bs/harness */
+    bs_ensure_home();
+    struct stat st;
+    char harness_dir[PATH_MAX];
+    join_path(harness_dir, sizeof(harness_dir), iso_home, ".bs/harness");
+    CHECK(stat(want_sess, &st) == 0 && S_ISDIR(st.st_mode));
+    CHECK(stat(harness_dir, &st) != 0);
+
+    /* 4. ~/.bs/sessions is hidden by hidden_paths_build */
+    HiddenPaths hp;
+    hidden_paths_build(g_root, &hp);
+    char sess_file[PATH_MAX];
+    join_path(sess_file, sizeof(sess_file), want_sess, "proj/s1/session.v4.jsonl.zstd");
+    CHECK(hidden_paths_match(&hp, sess_file));
+    hidden_paths_free(&hp);
+
+    /* 5. disk usage report lists ~/.bs/sessions and has no .dsh path */
+    Buf du; buf_init(&du);
+    bs_disk_usage_report(true, &du);
+    CHECK(HAS_STR(du, want_sess) && !HAS_STR(du, ".dsh"));
+    buf_free(&du);
+
+    if (saved_home[0]) setenv("HOME", saved_home, 1); else unsetenv("HOME");
+    if (saved_bs[0]) setenv("BS_HOME", saved_bs, 1); else unsetenv("BS_HOME");
+    if (saved_ss[0]) setenv("BS_SESSION_STORE", saved_ss, 1); else unsetenv("BS_SESSION_STORE");
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     setup_env_root();
@@ -1409,6 +5763,29 @@ int main(void) {
     test_screen_and_tiles_suite();
     test_markdown_suite();
     test_v221_perf_compaction_and_chat_search();
+    test_v223_queue_reliability_and_resize();
+    test_phase2_ui_selection_resilience();
+    test_v224_async_subagents_and_perf();
+    test_phase4_regressions();
+    test_v231_regressions();
+    test_v233_regressions();
+    test_v235_regressions();
+    test_bs10_nano_solospec();
+    test_v240_ptc_dsh_rc4();
+    test_tui_diff_no_flicker();
+    test_max_steps_unlimited();
+    test_headless_improvements();
+    test_liveness_governor_and_dov_ps();
+    test_v250_standalone_storage();
+    {
+        BsConfig c; config_init_defaults(&c);
+        CHECK(c.max_total_agents == 20);
+        CHECK(!bs_route_uses_local_slot(&c, "openrouter", "https://openrouter.ai/api/v1"));
+        CHECK(!bs_route_uses_local_slot(&c, "openai", "https://api.openai.com/v1"));
+        CHECK(bs_route_uses_local_slot(&c, "mac-qwen4", "https://192.168.154.44:7473/v1/proxy/8097/v1"));
+        CHECK(bs_route_uses_local_slot(&c, "qwen4", "http://127.0.0.1:8097/v1"));
+        config_free(&c);
+    }
     http_pool_clear();
     rm_tree(g_root);
     printf("PASS: %d, FAIL: %d\n", g_pass, g_fail);

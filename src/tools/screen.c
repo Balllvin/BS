@@ -1,15 +1,8 @@
 #include "bs_agent.h"
 
 int screen_json_err(Buf *out, const char *fmt, ...) {
-    char msg[1024];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(msg, sizeof(msg), fmt, ap);
-    va_end(ap);
-    buf_clear(out);
-    buf_puts(out, "{\"ok\":false,\"error\":\"");
-    json_escape_append(out, msg, strlen(msg));
-    buf_puts(out, "\"}");
+    char msg[1024]; va_list ap; va_start(ap, fmt); vsnprintf(msg, sizeof(msg), fmt, ap); va_end(ap);
+    buf_clear(out); buf_puts(out, "{\"ok\":false,\"error\":"); bs_jstr(out, msg); buf_push_c(out, '}');
     return -1;
 }
 
@@ -23,16 +16,14 @@ bool screen_valid_ident(const char *s, size_t max_len) {
 }
 
 static void rm_tree_under_root(const char *path) {
-    struct stat st;
-    if (!path || !path[0] || lstat(path, &st) != 0) return;
+    struct stat st; if (!path || !path[0] || lstat(path, &st) != 0) return;
     if (!S_ISDIR(st.st_mode)) { (void)unlink(path); return; }
     DIR *dp = opendir(path);
     if (dp) {
         for (struct dirent *de; (de = readdir(dp)) != NULL; ) {
             if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
             char sub[PATH_MAX];
-            int n = snprintf(sub, sizeof(sub), "%s/%s", path, de->d_name);
-            if (n > 0 && (size_t)n < sizeof(sub)) rm_tree_under_root(sub);
+            if (bs_path_join2(sub, sizeof(sub), path, de->d_name)) rm_tree_under_root(sub);
         }
         closedir(dp);
     }
@@ -167,8 +158,7 @@ static void *watchdog_main(void *arg) {
 }
 
 ScreenMgr *screen_mgr_new(void) {
-    ScreenMgr *mgr = (ScreenMgr *)calloc(1, sizeof(*mgr));
-    if (!mgr) return NULL;
+    ScreenMgr *mgr = (ScreenMgr *)calloc(1, sizeof(*mgr)); if (!mgr) return NULL;
     if (pthread_mutex_init(&mgr->mu, NULL) != 0) { free(mgr); return NULL; }
     if (pthread_cond_init(&mgr->stop_cond, NULL) != 0 || pthread_cond_init(&mgr->state_cond, NULL) != 0) {
         pthread_cond_destroy(&mgr->stop_cond); pthread_mutex_destroy(&mgr->mu); free(mgr); return NULL;
@@ -207,33 +197,23 @@ void screen_mgr_free(ScreenMgr *mgr) {
 }
 
 static void screen_add_meta_fields(Arena *a, Json *obj, const ScreenSession *s) {
-    json_obj_set(a, obj, "screen_id", json_new_str(a, s->id));
-    json_obj_set(a, obj, "width", json_new_num(a, (double)s->width));
-    json_obj_set(a, obj, "height", json_new_num(a, (double)s->height));
-    json_obj_set(a, obj, "idle_timeout_sec", json_new_num(a, (double)s->idle_timeout_sec));
-    json_obj_set(a, obj, "max_lifetime_sec", json_new_num(a, (double)s->max_lifetime_sec));
-    json_obj_set(a, obj, "state_dir", json_new_str(a, s->state_dir));
+    json_obj_set(a, obj, "screen_id", json_new_str(a, s->id)); json_obj_set(a, obj, "state_dir", json_new_str(a, s->state_dir));
+    json_obj_set(a, obj, "width", json_new_num(a, (double)s->width)); json_obj_set(a, obj, "height", json_new_num(a, (double)s->height));
+    json_obj_set(a, obj, "idle_timeout_sec", json_new_num(a, (double)s->idle_timeout_sec)); json_obj_set(a, obj, "max_lifetime_sec", json_new_num(a, (double)s->max_lifetime_sec));
 #ifdef __linux__
-    json_obj_set(a, obj, "wayland_display", json_new_str(a, s->wayland_display));
-    json_obj_set(a, obj, "sway_pid", json_new_num(a, (double)s->sway_pid));
+    json_obj_set(a, obj, "wayland_display", json_new_str(a, s->wayland_display)); json_obj_set(a, obj, "sway_pid", json_new_num(a, (double)s->sway_pid));
 #endif
 }
 
 static int action_create(ScreenMgr *mgr, Arena *a, const Json *args, const char *cwd, Buf *out) {
-    int width = (int)json_i64(args, "width", SCREEN_DEF_WIDTH);
-    int height = (int)json_i64(args, "height", SCREEN_DEF_HEIGHT);
-    int idle_sec = (int)json_i64(args, "idle_timeout_sec", SCREEN_DEF_IDLE_SEC);
-    int max_life_sec = (int)json_i64(args, "max_lifetime_sec", SCREEN_DEF_MAX_LIFE_SEC);
-    if (width < 64 || width > 7680 || height < 64 || height > 4320)
-        return screen_json_err(out, "invalid screen dimensions %dx%d", width, height);
+    int width = (int)json_i64(args, "width", SCREEN_DEF_WIDTH), height = (int)json_i64(args, "height", SCREEN_DEF_HEIGHT);
+    int idle_sec = (int)json_i64(args, "idle_timeout_sec", SCREEN_DEF_IDLE_SEC), max_life_sec = (int)json_i64(args, "max_lifetime_sec", SCREEN_DEF_MAX_LIFE_SEC);
+    if (width < 64 || width > 7680 || height < 64 || height > 4320) return screen_json_err(out, "invalid screen dimensions %dx%d", width, height);
     if (idle_sec < 1) idle_sec = 1;
     if (max_life_sec < 1) max_life_sec = 1;
     const char *req_id = json_str(args, "screen_id", NULL);
-    if (req_id && req_id[0] && !screen_valid_ident(req_id, 48))
-        return screen_json_err(out, "invalid screen_id '%s'", req_id);
-
-    ScreenSession *s = (ScreenSession *)calloc(1, sizeof(*s));
-    if (!s) return screen_json_err(out, "oom");
+    if (req_id && req_id[0] && !screen_valid_ident(req_id, 48)) return screen_json_err(out, "invalid screen_id '%s'", req_id);
+    ScreenSession *s = (ScreenSession *)calloc(1, sizeof(*s)); if (!s) return screen_json_err(out, "oom");
     s->width = width; s->height = height; s->idle_timeout_sec = idle_sec; s->max_lifetime_sec = max_life_sec;
     s->created_ms = s->last_used_ms = now_ms();
 
@@ -251,6 +231,7 @@ static int action_create(ScreenMgr *mgr, Arena *a, const Json *args, const char 
     if (ensure_dir_p(s->state_dir, 0700) != 0) { free(s); return screen_json_err(out, "failed to create state_dir"); }
 
 #ifdef __linux__
+    (void)cwd;
     if (screen_linux_create(s, out) != 0) { screen_session_teardown(s); return -1; }
 #elif defined(__APPLE__)
     if (screen_macos_create(s, args, cwd, out) != 0) { screen_session_teardown(s); return -1; }
@@ -337,11 +318,8 @@ int screen_tool_exec(ScreenMgr *mgr, const char *args_json, const char *cwd,
                      Buf *out, char *out_screenshot_path, size_t ss_cap) {
     if (out_screenshot_path && ss_cap > 0) out_screenshot_path[0] = '\0';
     if (!out) return -1;
-    buf_clear(out);
-    if (!mgr) return screen_json_err(out, "screen manager not initialized");
-    Arena a; arena_init(&a, 4096);
-    Json *args = NULL; const char *action = NULL;
-    int rc = -1;
+    buf_clear(out); if (!mgr) return screen_json_err(out, "screen manager not initialized");
+    Arena a; arena_init(&a, 4096); Json *args = NULL; const char *action = NULL; int rc = -1;
     if (!screen_parse_args(args_json, &a, out, &args, &action)) { arena_free(&a); return -1; }
     if (!strcmp(action, "create")) rc = action_create(mgr, &a, args, cwd, out);
     else if (!strcmp(action, "list")) rc = action_list(mgr, &a, out);
@@ -399,34 +377,27 @@ static int tiles_linux(Arena *a, const char *action, const Json *args, int64_t w
     }
     if (!strcmp(action, "focus_workspace")) {
         snprintf(disp, sizeof(disp), "o.workspaces.focus(%lld)", (long long)ws);
-        char *av[] = { hypr, "dispatch", disp, NULL };
-        if (tiles_run_hypr(av, action, out) != 0) return -1;
+        char *av[] = { hypr, "dispatch", disp, NULL }; if (tiles_run_hypr(av, action, out) != 0) return -1;
     } else if (!strcmp(action, "move_window")) {
         const char *addr = screen_json_str_any(args, "address", "window", NULL);
         if (addr && addr[0]) {
             if (!screen_valid_ident(addr, 64)) return screen_json_err(out, "invalid window address");
             snprintf(disp, sizeof(disp), "%lld,address:%s", (long long)ws, addr);
-            char *av[] = { hypr, "dispatch", "movetoworkspace", disp, NULL };
-            if (tiles_run_hypr(av, action, out) != 0) return -1;
+            char *av[] = { hypr, "dispatch", "movetoworkspace", disp, NULL }; if (tiles_run_hypr(av, action, out) != 0) return -1;
         } else {
-            Buf co; buf_init(&co); int code = -1;
-            snprintf(disp, sizeof(disp), "o.workspaces.move_to(%lld)", (long long)ws);
+            Buf co; buf_init(&co); int code = -1; snprintf(disp, sizeof(disp), "o.workspaces.move_to(%lld)", (long long)ws);
             char *av[] = { hypr, "dispatch", disp, NULL };
             int rc = bs_run_argv(av, NULL, NULL, SCREEN_CMD_TIMEOUT_MS, 4U*1024U*1024U, &co, &code); buf_free(&co);
             if (rc != 0 || code != 0) {
                 snprintf(disp, sizeof(disp), "%lld", (long long)ws);
-                char *fb[] = { hypr, "dispatch", "movetoworkspace", disp, NULL };
-                if (tiles_run_hypr(fb, action, out) != 0) return -1;
+                char *fb[] = { hypr, "dispatch", "movetoworkspace", disp, NULL }; if (tiles_run_hypr(fb, action, out) != 0) return -1;
             }
         }
     } else {
-        char *av[] = { hypr, "keyword", "general:layout", (char *)layout, NULL };
-        if (tiles_run_hypr(av, action, out) != 0) return -1;
-        buf_printf(out, "{\"ok\":true,\"backend\":\"hyprland\",\"action\":\"set_layout\",\"layout\":\"%s\"}", layout);
-        return 0;
+        char *av[] = { hypr, "keyword", "general:layout", (char *)layout, NULL }; if (tiles_run_hypr(av, action, out) != 0) return -1;
+        buf_printf(out, "{\"ok\":true,\"backend\":\"hyprland\",\"action\":\"set_layout\",\"layout\":\"%s\"}", layout); return 0;
     }
-    buf_printf(out, "{\"ok\":true,\"backend\":\"hyprland\",\"action\":\"%s\",\"workspace\":%lld}", action, (long long)ws);
-    return 0;
+    buf_printf(out, "{\"ok\":true,\"backend\":\"hyprland\",\"action\":\"%s\",\"workspace\":%lld}", action, (long long)ws); return 0;
 }
 #endif
 

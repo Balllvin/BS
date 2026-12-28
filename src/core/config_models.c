@@ -142,7 +142,7 @@ static void ensure_or_cache_locked(void) {
                     OrModelEntry *e = &g_or[g_or_n++]; e->id = bs_strdup(id); e->ctx = (size_t)json_i64(it, "context", 0); e->vision = json_bool(it, "vision", false); e->pdf = json_bool(it, "pdf", false); e->free = json_bool(it, "free", false);
                     const Json *rf = json_get(it, "reasoning"), *ro = json_get(rf, "reasoning"); if (!ro && rf && rf->kind == J_OBJ) ro = rf;
                     const Json *se = json_get(ro, "supported_efforts"); bool mand = json_bool(ro, "mandatory", false);
-                    for (size_t k = 0; se && se->kind == J_ARR && k < 7; k++) if (k || !mand) { const char *gw = k ? bs_cfg_efforts[k] : "none"; for (size_t j = 0; j < se->u.arr.len; j++) if (se->u.arr.items[j]->kind == J_STR && !strcmp(se->u.arr.items[j]->u.str.s, gw)) { snprintf(e->levels[e->n_levels++], 16, "%s", bs_cfg_efforts[k]); break; } }
+                    for (size_t k = 0; se && se->kind == J_ARR && k < 8; k++) if (k || !mand) { const char *gw = k ? bs_cfg_efforts[k] : "none"; for (size_t j = 0; j < se->u.arr.len; j++) if (se->u.arr.items[j]->kind == J_STR && !strcmp(se->u.arr.items[j]->u.str.s, gw)) { snprintf(e->levels[e->n_levels++], 16, "%s", bs_cfg_efforts[k]); break; } }
                     if (e->n_levels == 1 && !strcmp(e->levels[0], "off")) e->n_levels = 0;
                 }
                 g_or_mtime = st.st_mtime; g_or_size = st.st_size; snprintf(g_or_path, sizeof(g_or_path), "%s", p.model_cache);
@@ -233,7 +233,7 @@ static bool probe_local_model_caps(const BsConfig *cfg, const char *provider, co
                 const Json *ro = json_get(it, "reasoning");
                 const Json *ef = json_get(ro, "efforts");
                 if (!ef || ef->kind != J_ARR) ef = json_get(ro, "supported_efforts");
-                for (size_t k = 0; ef && ef->kind == J_ARR && k < 7; k++) {
+                for (size_t k = 0; ef && ef->kind == J_ARR && k < 8; k++) {
                     const char *gw = k ? bs_cfg_efforts[k] : "none";
                     if (json_arr_has_str(ef, bs_cfg_efforts[k]) || (k == 0 && json_arr_has_str(ef, gw)))
                         snprintf(mc->levels[mc->n_levels++], 16, "%s", bs_cfg_efforts[k]);
@@ -321,11 +321,11 @@ size_t model_reasoning_levels(const BsConfig *cfg, const char *provider, const c
         if (!n && !strcmp(cid, "nvidia/nemotron-3-ultra-550b-a55b:free")) { static const char *const s[] = { "off", "medium", "high" }; for (size_t i = 0; i < 3 && n < max_out; i++) snprintf(out[n++], 16, "%s", s[i]); }
         return n;
     }
-    bool has_eff[7] = { false };
+    bool has_eff[8] = { false };
     Arena a; arena_init(&a, 2048); Json *pj = parse_prov_raw(&a, cfg, provider);
     const Json *rl = json_get(json_get(pj, "reasoningLevels"), model), *ra = json_get(pj, "reasoning");
     if (rl && rl->kind == J_ARR && rl->u.arr.len) {
-        for (size_t i = 0; i < 7; i++)
+        for (size_t i = 0; i < 8; i++)
             if (json_arr_has_str(rl, bs_cfg_efforts[i]) || (i == 0 && json_arr_has_str(rl, "none"))) has_eff[i] = true;
     } else if (json_arr_has_str(ra, model)) {
         for (size_t j = 1; j <= 4; j++) has_eff[j] = true;
@@ -333,12 +333,12 @@ size_t model_reasoning_levels(const BsConfig *cfg, const char *provider, const c
     arena_free(&a);
     LocalModelCap lc;
     if (probe_local_model_caps(cfg, provider, model, &lc)) {
-        for (size_t i = 0; i < 7; i++) {
+        for (size_t i = 0; i < 8; i++) {
             for (size_t j = 0; j < lc.n_levels; j++)
                 if (!strcmp(lc.levels[j], bs_cfg_efforts[i])) { has_eff[i] = true; break; }
         }
     }
-    for (size_t i = 0; i < 7 && n < max_out; i++)
+    for (size_t i = 0; i < 8 && n < max_out; i++)
         if (has_eff[i]) snprintf(out[n++], 16, "%s", bs_cfg_efforts[i]);
     return n;
 }

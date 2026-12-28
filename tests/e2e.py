@@ -216,9 +216,9 @@ def test_cli_parity(bin_path, root, mock_port):
     cred = json.loads(run_cmd(bin_path, ["peerd-cred"], env=env).stdout or "{}")
     check(len(cred.get("token", "")) == 64 and len(cred.get("fingerprint", "")) == 64, "peerd-cred")
 
-    json.dump([{"tag_name": "v2.3.0", "assets": []}], open(os.path.join(assets, "releases.json"), "w"))
+    json.dump([{"tag_name": "v9.9.0", "assets": []}], open(os.path.join(assets, "releases.json"), "w"))
     uj = json.loads(run_cmd(bin_path, ["update", "--check", "--json"], env=dict(env, BSCODE_ASSETS=assets)).stdout or "{}")
-    check(uj.get("update_available") is True and uj.get("latest_version") == "2.3.0", "update --check")
+    check(uj.get("update_available") is True and uj.get("latest_version") == "9.9.0", "update --check")
 
     check(run_cmd(bin_path, ["--no-such-flag-xyz"], env=env).returncode == 2, "exit 2 unknown flag")
     run_cmd(bin_path, ["providers", "add", "mock", "--base-url", f"http://127.0.0.1:{mock_port}/v1", "--models", "mock-1", "--no-key"], env=env)

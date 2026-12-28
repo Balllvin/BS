@@ -1,5 +1,112 @@
 # Changelog
 
+## v2.5.0
+
+Standalone `~/.bs` storage and full decoupling from `~/.dsh`:
+
+- **Dedicated `~/.bs/sessions` session store**: `sessions_root()` now defaults to `<BS_HOME>/sessions` (`~/.bs/sessions`, still overridable via `BS_SESSION_STORE`) instead of `~/.dsh/sessions`, and `bscode peers sync` SSH fallbacks sync `~/.bs/sessions`.
+- **Self-contained credentials & zero `~/.dsh` reads**: Removed the legacy `~/.dsh/.credentials.yaml` fallback from `get_api_key()` and stopped auto-creating `~/.bs/harness`; BS reads keys solely from environment variables and `~/.bs/keys.json` (`0600`).
+- **Sandbox & `/privacy` path updates**: Added `~/.bs/sessions` and legacy `~/.bs/harness` to `BS_HOME_HIDDEN`, updated `/privacy` to display `~/.bs/sessions`, and refreshed `SECURITY.md` for the standalone pure-C11 binary.
+- **Headless & compaction hardening (included from main)**: `--output-format stream-json` alias and validation, `dory_routed_loops` telemetry stats, compaction liveness governor (C1-C5) + lean DOV+PS subagents, and headless `effort=auto`, JSON error detail, `--no-mcp`, signals & `--timeout`.
+
+## v2.4.2
+
+- **Removed implicit `max_steps` cap when `maxSteps` is `0` or unset**: `src/agent/agent_turn.c` previously substituted `200` (plus 3x `+40` auto-extensions = `320` hard cap) when `s->cfg.max_steps == 0`. `max_steps = 0` now runs without an artificial step limit while keeping cancellation (`bs_agent_is_cancelled`), context-window token compaction (`compact_threshold`), repeated identical tool-call loop nudging (`max_repeat_tool_calls`), `empty_retries`, provider error recovery, `auto_continue`, and 64-step todo reminders intact. Explicit positive `max_steps` values remain enforced with their existing 3x `+40` auto-extensions.
+- **Config parity & docs**: `setting_apply` (`src/core/config_core.c`) now accepts `off`, `none`, and `unlimited` for `max_steps` (setting `0`), matching `max_agents` and `max_total_agents`. Updated `COMMANDS.md` and added `test_max_steps_unlimited` in `tests/test_bscode.c`.
+
+## v2.4.1
+
+- **Eliminated bottom-half screen flashing in TUI (`Terminal.app` & SSH)**: replaced unconditional `\x1b[2J` full-screen clears in `tui_render_ui` with a 12-byte-per-cell virtual grid compositor and differ (`tui_flush_frame` in `src/tui/tui_main.c`, `src/tui/tui_render.c`, `src/bs_agent.h`). Composites modals over transcript rows in memory (preventing peek-through flicker), coalesces SGR escapes, erases blank row tails with `\x1b[K` after resetting SGR (no BCE background bleed), emits 0 bytes on unchanged redraws, refreshes cleanly in place on `SIGWINCH`, and reduces a 100 ms spinner tick on a 120×36 chat from 5,910 B to 57 B (`5,910 B -> 0 B` idle, `7,630 B -> 1,503 B` modal open, `5,910 B -> 819 B` modal close, `5,910 B -> 284 B` toast clear).
+- **Tests**: added `test_tui_diff_no_flicker` in `tests/test_bscode.c` covering zero `\x1b[2J`, idle 0-byte frames, minimal spinner diffs, modal occlusion/restoration, `\x1b[K` trailing-erase, and resize redraws.
+
+## v2.4.0
+
+- **DeepSeek Harness (`dsh-v0.3.0-rc.4`) PTC runtime updates**: persistent scoped-REPL state across `run_code` calls (`PyCF_ALLOW_TOP_LEVEL_AWAIT`, trailing-expression capture, legacy top-level `return` with `global` persistence, protected host bindings), `inspect(...)` helper, exact-once `<system-reminder>` on PTC state reset (crash, timeout, cancel, `max_calls` abort, or `cwd` change), evaluation-scoped `run_id` abort/stale-call guard preventing dangling background tasks from calling host tools after completion, timeout-scaled `max_calls` (`1024/min`, min `256`, default `2048` at 2m) with hard program abort even if caught in `try/except`, bounded 64 KiB `stdout`/`stderr` capture with `[output truncated]` preserving completion values, 4 KiB wire-budgeted idle async errors, optional `description` parameter compatibility on `run_code`, and unified `ptc_run_for_ctx`.
+- **Local Sun priority headers**: injected `X-Sun-Priority` and `X-Sun-Pin-Tier` headers for local Sun requests (`66420da`).
+
+- Added `ptc-only` `harness_mode` (DeepSeek-harness single-tool mode) exposing only `run_code` in the `tools` JSON array (`[]` when `run_code` is disallowed) while appending async Python `tools.<name>(...)` declarations derived from tool schemas to the system prompt (`src/core/config_core.c`, `src/tools/tools_exec.c`, `src/agent/agent_turn.c`).
+- Rendered SoloSpec `spec_accepted` / `spec_proposed` telemetry as `spec <pct>% (<accepted>/<proposed>)` in the TUI status bar when `spec_proposed > 0`, and expanded the status bar metric array from 6 to 7 slots (`src/tui/tui_render.c`).
+- Documented `BS-1.0-Nano` (`3B-Based-Looper` / `3B-Based-Looper-QAD`), SoloSpec telemetry, and `ptc` vs `ptc-only` vs `standard` modes in `skills/bs-local/SKILL.md` and `README.md`.
+- Added unit and end-to-end tests in `tests/test_bscode.c` covering `ptc-only` config validation, single-tool schema output, Python SDK declarations, allowlist filtering, HTTP payload capture, and status bar spec telemetry rendering.
+
+## v2.3.5
+
+- **Prefill-inclusive `tok/s` & whole-session averaged `TTFT` / `tok/s` / `cache %`**: `tok/s` now measures true effective output throughput (`output_tokens / (total_time - tool_call_time)` = `output_tokens / sum(LLM request time)`), including prefill and decode while excluding tool execution time. `tok/s`, `TTFT`, and `cache %` are now maintained as lightweight O(1) whole-session running averages across the status bar, prompt border, subagents, resumed sessions, JSON output (`avg_ttft_ms`), and `bscode usage` (`cache_hit_pct`).
+- **Accurate cache hit rate & Splash TTFT**: fixed Anthropic prompt token accounting (`input_tokens + cache_read_input_tokens + cache_creation_input_tokens`), added DeepSeek `prompt_cache_hit_tokens`, and used full `metrics.request_latency.ttft_ms` / wall-clock TTFT on Splash instead of GPU-prefill-only `prompt_ms`.
+
+## v2.3.4
+
+- **Scoped `max_total_agents` to local/Mac models only (default `20`)**: `bs_route_uses_local_slot()` now gates global agent slots strictly on loopback and private peer (`mac`) routes so OpenRouter and other cloud models never consume or wait on local Mac slots. Raised the default `maxTotalAgents` cap from `10` to `20`.
+
+## v2.3.3
+
+Subagent wake-up reliability, instant `Ctrl+B` on wait tools, PTC recursion guard, and done-subagent inspection fixes (from live session transcript audit):
+
+- **Immediate subagent completion wake-up in `timer` & `bg_job`**: `timer` and `bg_job(action="wait")` now wake within `<= 25ms` (`reason: "subagent_done"`) the moment any background subagent finishes, and `timer(until_job_id=...)` now accepts subagent call IDs (`call_...` / `#N`) instead of returning `unknown until_job_id`.
+- **Instant `Ctrl+B` on `timer`, `bg_job wait`, and `bash`**: Wired `bg_flag` into `timer` and `bg_job(action="wait")` and tightened poll step to `25ms` across `timer`, `bg_job`, `sandbox`, and `subagent` waits so `Ctrl+B` returns immediately (`reason: "backgrounded"`).
+- **Prevented nested `run_code` PTC deadlock & clearer agent context**: `ptc_bridge_cb` now immediately rejects recursive `tools.run_code(...)` calls (eliminating 122s `PTC timed out` stalls), `subagent` explains that background subagents deliver automatically if called with `action="wait"`, and the system prompt includes the current execution host (`Host: <hostname>`).
+- **Open done subagent sessions reliably via click or `Enter` (live & resumed)**: Clicking a subagent card header opens the full-screen viewer immediately on mouse-down, chat click drag-threshold tolerates 1-cell jitter without dropping clicks, routine worker events no longer drop in-flight mouse clicks, chat keyboard navigation (`↑`/`↓`) auto-scrolls the selected card into view so `Enter` always opens it, and resumed sessions now hydrate background subagent completion summaries into their subagent cards.
+
+## v2.3.2
+
+Fixes for remote-host labeling, `/remote` dropdown execution, list scroll clamping, and clean SSH exit:
+
+- **Client-aware `/remote` host labeling & config sync**: Forwards `BS_CLIENT_HOST` when launching over SSH so `/remote` labels the computer you are sitting at (e.g. `pc1`) as `local (this computer)` and the remote execution host (`serv1`) as `active · remote (running here)`. Removed the redundant standalone `local` / `local (off)` option and automatically syncs `/remote <host>` changes back to the client machine's `~/.bs/config.json`.
+- **Fixed `/remote ` dropdown selection**: Wired `set_drop_scope_flags()` for `/remote` so selecting a host from the `/remote ` dropdown with `Enter`, `Tab`, or mouse click executes `/remote <host>` instead of reporting `! unknown command`.
+- **Fixed dropdown & picker scroll blank trailing row**: `list_vis_start()` now keeps `vis_start = 0` whenever all items fit inside the visible box (`total <= maxs`), preventing scrolling to the bottom item from leaving an empty trailing row.
+- **Quiet SSH exit & session resume hint**: Added `-q` to remote SSH invocations to suppress OpenSSH's `Shared connection to ... closed.` message on exit, and print `Resume: bscode -r <session_id>` on interactive TUI exit when a session was recorded.
+
+## v2.3.1
+
+Transparent remote-host execution, auto-loaded `AGENTS.md`, dashboard new-chat prompt box, proper first-message chat naming, in-process concurrent chats, and per-chat vs global agent limits:
+
+- **Transparent remote-host execution & `/remote` picker**: Added `remoteHost` (`--remote <host>`, `--local`, `BS_REMOTE_HOST`, and interactive `/remote` picker + autocomplete dropdown listing local host, configured peers, and custom SSH host) with self-host detection (zero self-SSH loops), `peer->ssh` resolution, smart `cwd` mapping, and `BS_REMOTE_ACTIVE=1` recursion protection. Untrusted project configs are blocked from setting `remoteHost`.
+- **Auto-loaded `AGENTS.md`**: Automatically loads global `~/.agents/AGENTS.md` and project `<cwd>/AGENTS.md` (deduplicated by `realpath`, up to 64 KiB each) into the static system prompt prefix.
+- **Sessions / Dashboard bottom prompt textbox**: `/dashboard` (`F3`) keeps the live multi-line prompt textbox active at the bottom — start typing and press `Enter` to immediately create and send a brand-new chat while parking any running chat in the background; use `↑`/`↓` or click to switch sessions and `Ctrl+F` to filter.
+- **Proper chat naming by user's first message**: Skips internal system/subagent/recovery user messages, collapses whitespace/newlines cleanly, displays up to 80 chars of the user's first message in both saved sessions and active/background dashboard entries (respecting explicit `/rename` overrides).
+- **Multiple concurrent chats & two-tier agent limits (5 per chat, 10 global)**: Removed busy locks on `/new`, `/resume`, and `/dashboard` via per-chat `TuiChatEvq` + `TuiBgChat` background parking, live event draining, and instant switching. Default per-chat limit is `max_agents = 5` and global cross-process/in-process `flock()` slot cap is `max_total_agents = 10` (deadlock-free across nested subagent depths), both configurable via `/max-agents`, `/max-total-agents`, and `/settings`.
+
+## v2.3.0
+
+Vantablack theme is now the default look of `bscode`, ported from the omarchy `vantablack` theme (`/usr/share/omarchy/themes/vantablack/colors.toml`) and applied across the whole TUI palette:
+
+- **Vantablack default theme**: Pure-black surfaces (`#000`/`#090909`/`#1a1a1a`), crisp white foreground (`#ffffff`/`#ececec`), and monochrome gray accents derived from the omarchy theme (`accent #8d8d8d`, `muted #7a7a7a`, theme red/yellow/green/cyan/magenta/orange/brown grays) â every status, diff, modal, panel, and markdown color now renders in the same palette as the omarchy vantablack desktop.
+- **Zero-cost change**: Palette is a single compile-time `Rgb[23]` table; no runtime branches, no perf or feature changes.
+
+## v2.2.5
+
+Upstream DeepSeek Harness (`dsh-v0.2.3-alpha.3` / `alpha.4`) reliability ports and a full lightweight refactor (`-512` net lines across `src/`, 997 passing tests):
+
+- **Pre-execution tool-argument validation & smarter HTTP/SSE retries**: Validates completed tool-call arguments as JSON objects before committing history or running sibling tools (`LLM_INVALID_TOOL_ARGS` clean retry), honors `Retry-After` / `Retry-After-Ms` headers, classifies HTTP errors by status code first (preventing `5xx` bodies mentioning `401` from aborting as auth failure), retries Gemini `MALFORMED_RESPONSE` and upstream SSE failures cleanly, omits `reasoning_effort: "none"` on always-reasoning models, and wires Anthropic thinking effort budgets safely below `max_tokens`.
+- **Resilient tools, MCP, PTC & linked Git worktree sandbox**: Tracks dynamic `Mcp-Session-Id` headers on Streamable HTTP MCP servers with automatic re-initialization and single retry on expired sessions (`404`/session `400`), captures unhandled PTC background async task exceptions (`[background async error]`) and retires PTC workers on `cwd` change, avoids false-positive repeat-tool loop trips on wait/poll tools (`timer`, `bg_job` status/output/wait, `screen` screenshot), adds stale `todo_write` reminders and interrupted-turn detection on `--resume`, adds structured user-stopped subagent diagnostics, and grants validated writable access to linked Git worktree metadata in `workspace-write` mode on Linux and macOS.
+- **More lightweight & faster runtime**: Heap-allocates and immediately frees finished subagent `AgentSession` + prompt (>95% less retained subagent memory), moves subagent init out of `SubPool.mu` with lock-free O(1) atomic polling, introduces zero-copy `bs_agent_history_push_take` and `arena_reset`, removes per-line/per-frame TUI heap churn (`tui_b_clip_oneline`, hoisted buffers, `buf_take` spans, single-`memset` hitbox reset), removes dead wrappers and consolidates shared helpers, and fixes `/new` and `/rewind` to clear `history_bytes`, `sanitized_up_to`, `resumed_interrupted`, and `steps_since_todo`.
+
+## v2.2.4
+
+Asynchronous background subagents with immediate per-subagent completion delivery, per-subagent live `tok/s`, and full per-message performance logging:
+
+- **Background subagents never cancelled on `[Send]` / `Ctrl+B`**: Moved subagents onto a session-owned `SubPool` with independent per-subagent cancel flags, parent-thread child session snapshotting, thread-safe approval/MCP serialization, and automatic thread-stack reaping. Sending a queued follow-up message backgrounds running subagents instead of aborting them with `INTERRUPTED`, while explicit `Ctrl+C` still cancels cleanly.
+- **Immediate per-subagent completion delivery (no more blocking on the slowest subagent)**: Each finishing subagent immediately flips its card from `running` to `✓ done` / `✗ error` and wakes the main agent with its result while sibling subagents continue running in background—eliminating multi-minute stalls waiting for the slowest worker.
+- **Per-subagent live `tok/s` on cards & full-screen viewer**: Relays live `subagent_stats` independently of parent stats and renders `· N tok/s` between `· N tools` and `[Open full screen ->]` with width-aware narrow-terminal budgeting, plus live `· N sub` count in the prompt box title.
+- **Per-message performance logging (`TTFT`, `tok/s`, `totalMs`, `cachedTokens`, tool `durationMs`)**: Captures accurate `ttftMs`, authoritative `tokPerSec`, `totalMs`, `cachedTokens`, and `cacheHitPct` on every `assistant/message` (including pure tool-call turns) and `durationMs` on every `tool/result`, surfaced in `bscode sessions usage` and `bscode sessions export`.
+
+## v2.2.3
+
+Crash-proof queued `[Send]` with automatic backgrounding, cleaner zero-wrap TUI with highlight-to-copy, shared C11 helpers, and self-healing agent/transport recovery:
+
+- **Crash-proof queued `[Send]` & automatic command backgrounding**: Fixed use-after-free/double-free on queued prompt send via unified `tui_queue_take`, synced `send_on_idle`/`editing_queue_idx`, and backgrounded any running foreground shell command when `[Send]` interrupts a turn so work continues in the background while the queued follow-up runs immediately.
+- **Simplified, zero-wrap TUI & resize stability**: Moved live busy spinner, elapsed time, `tok/s`, and background-job count into the prompt box top border (eliminating the 1-row chat height jump on turn start/end), added atomic right-side metric drop in the status bar and single-line footer hints that never wrap onto two lines, compacted queue controls to `[Send] [Edit] [×]`, and added async-signal-safe terminal restore on exit/crash.
+- **Prompt & output text selection with auto-copy**: Added SGR `?1002` mouse drag tracking and `Shift+Arrows/Home/End` + `Ctrl+Shift+C` selection in both the prompt input box and agent transcript output (with top/bottom drag scrolling); highlighting text automatically copies via OSC 52 and native clipboard (`wl-copy`/`xclip`/`xsel`/`pbcopy`) with FD isolation and `SIGPIPE` protection, while single-clicking chat blocks still toggles folds and opens subagent modals.
+- **Self-healing agent & zero silent failures**: Added short-history (`<= 6` messages) `LLM_CONTEXT_EXCEEDED` head+tail trimming, unsupported media stripping on non-vision models, fallback-error preservation, mid-turn dead-route refresh, unconditional empty/thinking-only recovery nudges with session persistence, final `tools=NULL` summary turn at `max_steps`, aligned MCP client indexing, FNV-1a repeat-call hashing, and explicit error surfacing across `apply_patch`, `read` (EOF), `glob`/`grep`, `run_code` (`ptc_run_c` cancel + exception + stderr), `web_fetch`/`web_search`, `bg_job`, `mcp`, `subagent`, and `peers sync`.
+- **Hardened `peerd` & HTTP/SSH peer transport**: Tuned `SO_KEEPALIVE`, fair IPv6/IPv4 connect deadlines, idempotency-safe pooled socket draining, 300 s local-peer SSE timeout, 2000 ms `peerd` health probes, SSH keepalives with `ControlMaster=no` on dedicated tunnels, allowlist refresh-on-miss, TLS `WANT_WRITE` polling, `1xx` interim response handling, and `Connection: close` proxy header rewriting.
+- **Shared C11 modules**: Consolidated JSON string/KV helpers, `buf_consume`, monotonic timing (`now_mono_ms`), `bs_write_all_fd`, UTF-8 helpers, and TUI rendering/clipboard primitives across the 42-file (`<= 500` lines/file) codebase with 815 passing tests (release + ASan/UBSan).
+
+## v2.2.2
+
+Interruptible queued prompts: queued messages now carry an inline `[Send]` control that stops the running turn and sends immediately:
+
+- **Queue `[Send]` button interrupts the running turn**: The queued-prompt bar now renders `[Send]` (left of `[Edit]`); clicking it while the agent is busy cancels the in-flight turn and starts a new one with that queued message as soon as the turn stops (keyboard `/queue send` still waits for idle turns).
+
 ## v2.2.1
 
 Major C11 modularization, `2x+` core & TUI speedups, exact `250000`-token hybrid compaction, and built-in `chat_search`:

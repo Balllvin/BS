@@ -1,11 +1,6 @@
 #include "bs.h"
-#include <stddef.h>
 
-const char *const bs_cfg_efforts[7] = { "off", "minimal", "low", "medium", "high", "xhigh", "max" };
-static const char *const BLOCKED_PROJ[] = {
-    "providers", "peers", "mcpServers", "permissions", "rules", "agentsSkills",
-    "updateCheck", "updateChannel", "mode", "sandbox", "toolNetwork", "harnessMode", "webTools"
-};
+const char *const bs_cfg_efforts[8] = { "off", "minimal", "low", "medium", "high", "xhigh", "max", "auto" };
 
 static void set_str(char **dst, const char *val) { char *d = val ? bs_strdup(val) : NULL; free(*dst); *dst = d; }
 static void clear_str_list(char ***p, size_t *n) { str_list_free(*p, *n); *p = NULL; *n = 0; }
@@ -19,20 +14,16 @@ void bs_paths_get(BsPaths *out) {
     if (!out) return; else memset(out, 0, sizeof(*out));
     if (!env_nonempty("HOME", out->home, sizeof(out->home))) snprintf(out->home, sizeof(out->home), ".");
     if (!env_nonempty("BS_HOME", out->bs_home, sizeof(out->bs_home))) bs_cfg_path_join(out->bs_home, sizeof(out->bs_home), out->home, ".bs");
-    if (!env_nonempty("BS_HARNESS_HOME", out->harness_home, sizeof(out->harness_home))) bs_cfg_path_join(out->harness_home, sizeof(out->harness_home), out->bs_home, "harness");
     static const struct { size_t off; const char *rel; } map[] = {
-        { offsetof(BsPaths, config_file), "config.json" }, { offsetof(BsPaths, keys_file), "keys.json" },
-        { offsetof(BsPaths, peer_tokens_file), "peer-tokens.json" }, { offsetof(BsPaths, peerd_cert), "peerd-cert.pem" },
-        { offsetof(BsPaths, peerd_key), "peerd-key.pem" }, { offsetof(BsPaths, model_cache), "cache/openrouter-models.json" },
-        { offsetof(BsPaths, update_cache), "cache/update-check.json" }, { offsetof(BsPaths, session_titles), "session-titles.json" },
-        { offsetof(BsPaths, logs_dir), "logs" }, { offsetof(BsPaths, kv_cache), "kv-cache" }, { offsetof(BsPaths, kv_cache_splash), "kv-cache-splash" },
+        { offsetof(BsPaths, sessions_dir), "sessions" }, { offsetof(BsPaths, config_file), "config.json" }, { offsetof(BsPaths, keys_file), "keys.json" }, { offsetof(BsPaths, peer_tokens_file), "peer-tokens.json" },
+        { offsetof(BsPaths, peerd_cert), "peerd-cert.pem" }, { offsetof(BsPaths, peerd_key), "peerd-key.pem" }, { offsetof(BsPaths, model_cache), "cache/openrouter-models.json" },
+        { offsetof(BsPaths, update_cache), "cache/update-check.json" }, { offsetof(BsPaths, session_titles), "session-titles.json" }, { offsetof(BsPaths, logs_dir), "logs" }, { offsetof(BsPaths, kv_cache), "kv-cache" }, { offsetof(BsPaths, kv_cache_splash), "kv-cache-splash" },
     };
-    for (size_t i = 0; i < 11; i++) bs_cfg_path_join((char *)out + map[i].off, PATH_MAX, out->bs_home, map[i].rel);
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) bs_cfg_path_join((char *)out + map[i].off, PATH_MAX, out->bs_home, map[i].rel);
 }
 void bs_ensure_home(void) {
-    BsPaths p; bs_paths_get(&p); char skills[PATH_MAX], cache[PATH_MAX];
-    bs_cfg_path_join(skills, sizeof(skills), p.bs_home, "skills"); bs_cfg_path_join(cache, sizeof(cache), p.bs_home, "cache");
-    const char *dirs[] = { p.bs_home, p.harness_home, p.logs_dir, skills, cache, p.kv_cache };
+    BsPaths p; bs_paths_get(&p); char sk[PATH_MAX], ca[PATH_MAX]; bs_cfg_path_join(sk, sizeof(sk), p.bs_home, "skills"); bs_cfg_path_join(ca, sizeof(ca), p.bs_home, "cache");
+    const char *dirs[] = { p.bs_home, p.sessions_dir, p.logs_dir, sk, ca, p.kv_cache };
     for (size_t i = 0; i < 6; i++) { ensure_dir_p(dirs[i], 0700); chmod(dirs[i], 0700); }
 }
 
@@ -68,7 +59,7 @@ bool resolve_effort(const char *s, char *out, size_t cap) {
     const char *r = !strcmp(b, "none") ? "off"
                   : (!strcmp(b, "x-high") || !strcmp(b, "extra-high") || !strcmp(b, "x_high")) ? "xhigh"
                   : b;
-    for (size_t i = 0; i < 7; i++) if (!strcmp(r, bs_cfg_efforts[i])) { snprintf(out, cap, "%s", r); return true; }
+    for (size_t i = 0; i < 8; i++) if (!strcmp(r, bs_cfg_efforts[i])) { snprintf(out, cap, "%s", r); return true; }
     return false;
 }
 
@@ -112,7 +103,9 @@ static const CfgField CFG_FIELDS[] = {
     { "max_steps", "maxSteps", "maxSteps,max_turns", FK_SIZE, offsetof(BsConfig, max_steps), NULL, 0, false },
     { "max_repeat_tool_calls", "maxRepeatToolCalls", "maxRepeatToolCalls", FK_SIZE, offsetof(BsConfig, max_repeat_tool_calls), NULL, 0, false },
     { "max_subagents", "maxSubagents", "maxSubagents", FK_SIZE, offsetof(BsConfig, max_subagents), NULL, 40, false },
-    { "max_agents", "maxAgents", "maxAgents,max_concurrent_agents", FK_SIZE, offsetof(BsConfig, max_agents), NULL, 0, false },
+    { "max_agents", "maxAgents", "maxAgents,max_concurrent_agents", FK_SIZE, offsetof(BsConfig, max_agents), NULL, 5, false },
+    { "max_total_agents", "maxTotalAgents", "maxTotalAgents,max_bscode_agents", FK_SIZE, offsetof(BsConfig, max_total_agents), NULL, 20, false },
+    { "remote_host", "remoteHost", "remoteHost", FK_STR, offsetof(BsConfig, remote_host), NULL, 0, true },
     { "kv_cache_ttl", "kvCacheTtl", "kvCacheTtl", FK_U64, offsetof(BsConfig, kv_cache_ttl), NULL, 24, false },
     { "compact_threshold", "compactThreshold", "compactThreshold", FK_SIZE, offsetof(BsConfig, compact_threshold), NULL, BS_COMPACT_TARGET_TOKENS, false },
     { "auto_continue", "autoContinue", "autoContinue,max_auto_continue", FK_SIZE, offsetof(BsConfig, auto_continue), NULL, 5, false },
@@ -257,7 +250,12 @@ static Json *config_to_json(Arena *a, const BsConfig *cfg, bool mask) {
     return root;
 }
 
-static Json *parse_json_file(Arena *a, const char *path) { Buf b; buf_init(&b); Json *j = NULL; if (read_file_buf(path, BS_CFG_MAX_BYTES, &b) == 0 && b.len) j = json_parse(a, b.data, b.len, NULL, 0); buf_free(&b); return (j && j->kind == J_OBJ) ? j : json_new_obj(a); }
+static Json *parse_json_file(Arena *a, const char *path) { Json *j = json_parse_file_obj(a, path, BS_CFG_MAX_BYTES); return j ? j : json_new_obj(a); }
+static bool is_proj_blocked_json(const char *k) {
+    if (bs_cfg_in3(k, "providers", "peers", "mcpServers") || !strcmp(k, "permissions")) return true;
+    for (size_t i = 0; i < N_CFG_FIELDS; i++) if (CFG_FIELDS[i].proj_blk && CFG_FIELDS[i].json_key && !strcmp(k, CFG_FIELDS[i].json_key)) return true;
+    return false;
+}
 static bool find_project_config(const char *cwd, const char *home, char *out, size_t cap) {
     char cur[PATH_MAX], hreal[PATH_MAX], cand[PATH_MAX];
     if (cwd && cwd[0]) { if (!realpath(cwd, cur)) normalize_lexical_path(cwd, cur, sizeof(cur)); } else if (!getcwd(cur, sizeof(cur))) return false;
@@ -275,10 +273,11 @@ void config_apply_env(BsConfig *cfg) {
     static const struct { const char *env, *key; } map[] = {
         { "BS_PROVIDER", "provider" }, { "BS_VISION_MODEL", "vision_model" }, { "BS_MODEL_VARIANT", "model_variant" }, { "BS_EFFORT", "reasoning_effort" },
         { "BS_PERMISSION_MODE", "permission_mode" }, { "BS_SANDBOX", "sandbox" }, { "BS_TOOL_NETWORK", "tool_network" }, { "BS_MAX_AGENTS", "max_agents" },
+        { "BS_MAX_TOTAL_AGENTS", "max_total_agents" }, { "BS_REMOTE_HOST", "remote_host" },
         { "BS_KV_CACHE_TTL", "kv_cache_ttl" }, { "BS_COMPACT_THRESHOLD", "compact_threshold" }, { "BS_AGENTS_SKILLS", "agents_skills" }, { "BSCODE_UPDATE_CHANNEL", "update_channel" },
     };
     char buf[512]; bool b;
-    for (size_t i = 0; i < 12; i++) if (env_nonempty(map[i].env, buf, sizeof(buf))) setting_apply(cfg, map[i].key, buf, false, NULL);
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) if (env_nonempty(map[i].env, buf, sizeof(buf))) setting_apply(cfg, map[i].key, buf, false, NULL);
     if (env_nonempty("BS_MODEL", buf, sizeof(buf))) setting_apply(cfg, "default_model", buf, false, NULL);
     if (env_nonempty("BSCODE_NO_UPDATE_CHECK", buf, sizeof(buf)) && parse_bool_strict(buf, &b) && b) cfg->update_check = false;
 }
@@ -307,7 +306,7 @@ int config_save_project(const BsConfig *cfg, const char *cwd) {
     else { if (!cwd || !cwd[0]) { if (!getcwd(cbuf, sizeof(cbuf))) return -1; cwd = cbuf; } bs_cfg_path_join(target, sizeof(target), strcmp(cwd, "/") ? cwd : "", ".bs/config.json"); if (!target[0]) return -1; }
     BsPaths p; bs_paths_get(&p); BsConfig ucfg; config_init_defaults(&ucfg); load_user_file(&ucfg, p.config_file);
     Arena a; arena_init(&a, 8192); Json *cj = config_to_json(&a, cfg, false), *uj = config_to_json(&a, &ucfg, false), *proj = parse_json_file(&a, target); config_free(&ucfg);
-    for (size_t i = 0; i < cj->u.obj.len; i++) { const char *k = cj->u.obj.items[i].key; bool blk = false; for (size_t b = 0; b < sizeof(BLOCKED_PROJ) / sizeof(BLOCKED_PROJ[0]); b++) if (!strcmp(k, BLOCKED_PROJ[b])) blk = true; if (!blk) { const Json *uv = json_get(uj, k); if (!uv || !json_equal(cj->u.obj.items[i].val, uv) || json_get(proj, k)) json_obj_set(&a, proj, k, cj->u.obj.items[i].val); } }
+    for (size_t i = 0; i < cj->u.obj.len; i++) { const char *k = cj->u.obj.items[i].key; if (!is_proj_blocked_json(k)) { const Json *uv = json_get(uj, k); if (!uv || !json_equal(cj->u.obj.items[i].val, uv) || json_get(proj, k)) json_obj_set(&a, proj, k, cj->u.obj.items[i].val); } }
     if (!cfg->vision_model && !json_get(uj, "visionModel")) json_obj_del(proj, "visionModel");
     if (!cfg->has_explicit_fallback && !json_get(uj, "fallbackModels")) json_obj_del(proj, "fallbackModels");
     if (cfg->web_tools < 0 && !json_get(uj, "webTools")) json_obj_del(proj, "webTools");
@@ -329,12 +328,10 @@ int config_unset_project_key(const char *cwd, const char *cli_key) {
     if (!jk) return -1;
     BsPaths p; bs_paths_get(&p); char target[PATH_MAX];
     if (!find_project_config(cwd, p.home, target, sizeof(target))) return 0;
-    Buf raw; buf_init(&raw);
-    if (read_file_buf(target, BS_CFG_MAX_BYTES, &raw) != 0) { buf_free(&raw); return -1; }
-    if (!raw.len) { buf_free(&raw); return 0; }
+    struct stat st; if (stat(target, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 0) return 0;
     Arena a; arena_init(&a, 4096);
-    Json *proj = json_parse(&a, raw.data, raw.len, NULL, 0); buf_free(&raw);
-    if (!proj || proj->kind != J_OBJ) { arena_free(&a); return -1; }
+    Json *proj = json_parse_file_obj(&a, target, BS_CFG_MAX_BYTES);
+    if (!proj) { arena_free(&a); return -1; }
     if (!json_get(proj, jk)) { arena_free(&a); return 0; }
     json_obj_del(proj, jk);
     int rc = bs_cfg_write_json_file(target, proj, 0600); arena_free(&a); return rc;
@@ -344,6 +341,11 @@ static void parse_csv(const char *val, char ***out, size_t *out_n) {
     for (const char *p = val; *p; ) { const char *c = strchr(p, ','); size_t len = c ? (size_t)(c - p) : strlen(p); char *it = (char *)malloc(len + 1); memcpy(it, p, len); it[len] = '\0'; trim_ascii(it); if (*it) { *out = (char **)realloc(*out, (*out_n + 1) * sizeof(char *)); (*out)[(*out_n)++] = it; } else free(it); if (!c) break; else p = c + 1; }
 }
 static int fail_msg(Buf *err, const char *fmt, const char *arg) { if (err) buf_printf(err, fmt, arg); return -1; }
+static const char *rewrite_local_alias(const BsConfig *cfg, const char *s, char out[256]) {
+    char lp[64], lm[160];
+    if (!resolve_localhost_model_alias(cfg, s, lp, sizeof(lp), lm, sizeof(lm))) return s;
+    snprintf(out, 256, "%s:%s", lp, lm); return out;
+}
 
 int setting_apply(BsConfig *cfg, const char *key, const char *val, bool is_project, Buf *err) {
     if (!cfg || !key) return -1;
@@ -353,9 +355,7 @@ int setting_apply(BsConfig *cfg, const char *key, const char *val, bool is_proje
     const char *k = f->cli_key; int rc = 0; bool ok = false; uint64_t uv = 0; char eb[32];
     if (!strcmp(k, "default_model")) {
         char lp[64], lm[160];
-        if (resolve_localhost_model_alias(cfg, v, lp, sizeof(lp), lm, sizeof(lm))) {
-            set_str(&cfg->provider, lp); set_str(&cfg->model, lm);
-        } else {
+        if (resolve_localhost_model_alias(cfg, v, lp, sizeof(lp), lm, sizeof(lm))) { set_str(&cfg->provider, lp); set_str(&cfg->model, lm); } else {
             char *col = strchr(v, ':');
             if (col && col != v && (*col = '\0', !strcmp(v, "openrouter") || config_find_provider(cfg, v))) { if (!col[1]) rc = fail_msg(err, "%s: no model id", val); else { set_str(&cfg->provider, v); set_str(&cfg->model, col + 1); } }
             else { if (col) *col = ':'; set_str(&cfg->model, v); }
@@ -368,37 +368,25 @@ int setting_apply(BsConfig *cfg, const char *key, const char *val, bool is_proje
         else { const char *cs = canonical_sandbox(v); if (!cs) rc = fail_msg(err, "unknown sandbox %s", v); else set_str(&cfg->sandbox, cs); }
     } else if (!strcmp(k, "sandbox_mode")) {
         if (!strcmp(low, "enforce")) set_str(&cfg->sandbox, ""); else if (!strcmp(low, "off")) set_str(&cfg->sandbox, "off"); else rc = fail_msg(err, "%s", "sandbox_mode must be enforce or off");
-    } else if ((!strcmp(k, "update_channel") && !bs_cfg_in3(v, "stable", "beta", NULL)) || (!strcmp(k, "harness_mode") && !bs_cfg_in3(v, "ptc", "standard", NULL))) { rc = fail_msg(err, "invalid %s", k); }
+    } else if ((!strcmp(k, "update_channel") && !bs_cfg_in3(v, "stable", "beta", NULL)) || (!strcmp(k, "harness_mode") && !bs_cfg_in3(v, "ptc", "ptc-only", "standard"))) { rc = fail_msg(err, "invalid %s", k); }
     else if (!strcmp(k, "default_selected_permission")) { if (!bs_cfg_in3(low, "allow", "deny", NULL)) rc = fail_msg(err, "%s", "must be allow or deny"); else set_str(&cfg->default_selected_permission, low); }
     else if (!strcmp(k, "vision_model")) set_str(&cfg->vision_model, (!low[0] || bs_cfg_in3(low, "none", "off", NULL)) ? NULL : v);
+    else if (!strcmp(k, "remote_host")) { if (!low[0] || bs_cfg_in3(low, "none", "off", NULL)) set_str(&cfg->remote_host, NULL); else if (!peers_valid_ssh_host(v)) rc = fail_msg(err, "invalid remote_host %s", v); else set_str(&cfg->remote_host, v); }
+    else if ((!strcmp(k, "max_agents") || !strcmp(k, "max_total_agents") || !strcmp(k, "max_steps")) && bs_cfg_in3(low, "off", "none", "unlimited")) *(size_t *)((char *)cfg + f->off) = 0;
     else if (!strcmp(k, "model_variant")) { if (!low[0] || bs_cfg_in3(low, "off", "none", NULL)) set_str(&cfg->model_variant, ""); else if (bs_cfg_in3(low, "nitro", "floor", "exacto")) set_str(&cfg->model_variant, low); else rc = fail_msg(err, "unknown variant %s", v); }
     else if (!strcmp(k, "fallback_models")) {
         if (!strcmp(low, "default")) { clear_str_list(&cfg->fallback_models, &cfg->n_fallback_models); cfg->has_explicit_fallback = false; }
         else if (bs_cfg_in3(low, "none", "off", "[]")) { clear_str_list(&cfg->fallback_models, &cfg->n_fallback_models); cfg->has_explicit_fallback = true; }
         else {
             cfg->has_explicit_fallback = true; parse_csv(v, &cfg->fallback_models, &cfg->n_fallback_models);
-            for (size_t i = 0; i < cfg->n_fallback_models; i++) {
-                char lp[64], lm[160], joined[256];
-                if (resolve_localhost_model_alias(cfg, cfg->fallback_models[i], lp, sizeof(lp), lm, sizeof(lm))) {
-                    snprintf(joined, sizeof(joined), "%s:%s", lp, lm);
-                    free(cfg->fallback_models[i]); cfg->fallback_models[i] = bs_strdup(joined);
-                }
-            }
+            for (size_t i = 0; i < cfg->n_fallback_models; i++) { char j[256]; const char *r = rewrite_local_alias(cfg, cfg->fallback_models[i], j); if (r != cfg->fallback_models[i]) set_str(&cfg->fallback_models[i], r); }
         }
     } else if (!strcmp(k, "openrouter_models")) parse_csv(v, &cfg->openrouter_models, &cfg->n_openrouter_models);
     else if (!strcmp(k, "subagent_model") || !strcmp(k, "subagent_effort")) {
         bool eff = !strcmp(k, "subagent_effort"); char **mm = eff ? &cfg->subagent_effort_mode : &cfg->subagent_model_mode, **mv = eff ? &cfg->subagent_effort : &cfg->subagent_model;
         if (bs_cfg_in3(v, "inherit", "same", NULL)) { set_str(mm, "inherit"); set_str(mv, NULL); } else if (!strcmp(v, "options")) set_str(mm, "options");
         else if (eff && !resolve_effort(v, eb, sizeof(eb))) rc = fail_msg(err, "unknown effort %s", v);
-        else {
-            char lp[64], lm[160], joined[256];
-            const char *stored = eff ? eb : v;
-            if (!eff && resolve_localhost_model_alias(cfg, v, lp, sizeof(lp), lm, sizeof(lm))) {
-                snprintf(joined, sizeof(joined), "%s:%s", lp, lm);
-                stored = joined;
-            }
-            set_str(mm, "fixed"); set_str(mv, stored);
-        }
+        else { char j[256]; set_str(mm, "fixed"); set_str(mv, eff ? eb : rewrite_local_alias(cfg, v, j)); }
     } else if (!strcmp(k, "subagent_model_options") || !strcmp(k, "subagent_effort_options")) {
         bool eff = !strcmp(k, "subagent_effort_options"); SubagentOption **op = eff ? &cfg->subagent_effort_opts : &cfg->subagent_model_opts; size_t *np = eff ? &cfg->n_subagent_effort_opts : &cfg->n_subagent_model_opts;
         if (bs_cfg_in3(low, "none", "off", "[]")) { subopts_free(*op, *np); *op = NULL; *np = 0; }
@@ -453,22 +441,6 @@ static void collect_key_envs(const BsConfig *cfg, const char *prov, char envs[][
     if (pe && *pe) snprintf(envs[(*n)++], 128, "%s", pe);
     if ((pe = provider_preset_env(prov)) && *pe) snprintf(envs[(*n)++], 128, "%s", pe);
 }
-static char *scan_harness_creds(const BsPaths *p, char envs[][128], size_t n_envs) {
-    char hdir[PATH_MAX], def_bs[PATH_MAX], cred[PATH_MAX];
-    if (!env_nonempty("BS_HARNESS_HOME", hdir, sizeof(hdir))) { bs_cfg_path_join(def_bs, sizeof(def_bs), p->home, ".bs"); if (strcmp(p->bs_home, def_bs)) return NULL; bs_cfg_path_join(hdir, sizeof(hdir), p->home, ".dsh"); }
-    bs_cfg_path_join(cred, sizeof(cred), hdir, ".credentials.yaml"); Buf raw; buf_init(&raw); if (read_file_buf(cred, BS_CFG_MAX_BYTES, &raw) != 0 || !raw.len) { buf_free(&raw); return NULL; }
-    bool in_refs = false; char *found = NULL;
-    for (char *cur = raw.data, *nl; cur && *cur && !found; cur = nl ? nl + 1 : NULL) {
-        nl = strchr(cur, '\n'); if (nl) *nl = '\0'; else nl = NULL;
-        size_t len = strlen(cur); if (len && cur[len - 1] == '\r') cur[--len] = '\0';
-        if (cur[0] != ' ' && cur[0] != '\t' && cur[0] != '#' && cur[0]) in_refs = (!strncmp(cur, "refs:", 5) && (!cur[5] || isspace((unsigned char)cur[5])));
-        else if (in_refs && (cur[0] == ' ' || cur[0] == '\t')) {
-            trim_ascii(cur); char *col = (cur[0] && cur[0] != '#') ? strchr(cur, ':') : NULL;
-            if (col) { *col = '\0'; char *k = cur, *v = col + 1; trim_ascii(k); trim_ascii(v); size_t vl = strlen(v); if (vl >= 2 && ((v[0] == '"' && v[vl - 1] == '"') || (v[0] == '\'' && v[vl - 1] == '\''))) { v[vl - 1] = '\0'; v++; } for (size_t i = 0; *v && i < n_envs; i++) if (!strcmp(k, envs[i])) { found = bs_strdup(v); break; } }
-        }
-    }
-    buf_free(&raw); return found;
-}
 char *get_api_key(const BsConfig *cfg, const char *provider) {
     if (!provider || !*provider) return NULL;
     const ProviderConfig *pc = config_find_provider(cfg, provider); if (pc && pc->no_key) return NULL;
@@ -476,7 +448,7 @@ char *get_api_key(const BsConfig *cfg, const char *provider) {
     for (size_t i = 0; i < n_envs; i++) if (env_nonempty(envs[i], tmp, sizeof(tmp))) return bs_strdup(tmp);
     BsPaths p; bs_paths_get(&p); Arena a; arena_init(&a, 2048); const char *sv = json_str(parse_json_file(&a, p.keys_file), provider, NULL);
     char *res = NULL; if (sv) { res = bs_strdup(sv); trim_ascii(res); if (!*res) { free(res); res = NULL; } }
-    arena_free(&a); return res ? res : scan_harness_creds(&p, envs, n_envs);
+    arena_free(&a); return res;
 }
 int save_api_key(const char *provider, const char *key) {
     if (!provider || !*provider || !key) return -1; else bs_ensure_home();

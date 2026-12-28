@@ -1,7 +1,6 @@
 #include "bs_agent.h"
 #include <arpa/inet.h>
 #include <dlfcn.h>
-#include <stddef.h>
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -136,10 +135,7 @@ bool net_normalize_pin_hex(const char *pin, char out[65]) {
     return n == 64;
 }
 
-static bool is_ip_literal(const char *host) {
-    struct in_addr v4; struct in6_addr v6;
-    return host && host[0] && (inet_pton(AF_INET, host, &v4) == 1 || inet_pton(AF_INET6, host, &v6) == 1);
-}
+static bool is_ip_literal(const char *host) { struct in_addr v4; struct in6_addr v6; return host && host[0] && (inet_pton(AF_INET, host, &v4) == 1 || inet_pton(AF_INET6, host, &v6) == 1); }
 
 static int set_fd_nonblocking(int fd) { return peerd_set_nb_cloexec(fd); }
 int peerd_set_nb_cloexec(int fd) {
@@ -187,11 +183,7 @@ int peerd_bind_listen(const char *bind_addr, Buf *out_disp) {
     return lfd;
 }
 
-int net_remaining_ms(uint64_t dl, bool has_dl) {
-    if (!has_dl) return -1;
-    uint64_t now = now_ms();
-    return (now >= dl) ? 0 : (dl - now > (uint64_t)INT_MAX) ? INT_MAX : (int)(dl - now);
-}
+int net_remaining_ms(uint64_t dl, bool has_dl) { if (!has_dl) return -1; uint64_t now = now_mono_ms(); return (now >= dl) ? 0 : (dl - now > (uint64_t)INT_MAX) ? INT_MAX : (int)(dl - now); }
 
 int net_poll_fd_dl(int fd, short events, uint64_t dl, bool has_dl, volatile sig_atomic_t *cancel) {
     for (;;) {
@@ -215,29 +207,31 @@ static int ssl_wait_io(void *ssl, int fd, int ssl_rc, uint64_t dl, bool has_dl, 
     return (prc > 0) ? 1 : prc;
 }
 
-static bool ssl_handshake(void *ssl, int fd, int timeout_ms, bool is_server) {
+static bool ssl_handshake(void *ssl, int fd, int timeout_ms, bool is_server, volatile sig_atomic_t *cancel) {
     bool has_dl = (timeout_ms > 0);
-    uint64_t dl = has_dl ? (now_ms() + (uint64_t)timeout_ms) : 0;
+    uint64_t dl = has_dl ? (now_mono_ms() + (uint64_t)timeout_ms) : 0;
     for (;;) {
+        if (cancel && *cancel) return false;
         int rc = is_server ? g_ssl.SSL_accept(ssl) : g_ssl.SSL_connect(ssl);
         if (rc == 1) return true;
-        if (ssl_wait_io(ssl, fd, rc, dl, has_dl, NULL) <= 0) return false;
+        if (ssl_wait_io(ssl, fd, rc, dl, has_dl, cancel) <= 0) return false;
     }
 }
 
-int net_io_write_all(int fd, void *ssl, const void *buf, size_t len, int timeout_ms) {
+int net_io_write_all_c(int fd, void *ssl, const void *buf, size_t len, int timeout_ms, volatile sig_atomic_t *cancel) {
     const unsigned char *p = (const unsigned char *)buf;
-    size_t sent = 0;
-    bool has_dl = (timeout_ms > 0);
-    uint64_t dl = has_dl ? (now_ms() + (uint64_t)timeout_ms) : 0;
+    size_t sent = 0; bool has_dl = (timeout_ms > 0);
+    uint64_t dl = has_dl ? (now_mono_ms() + (uint64_t)timeout_ms) : 0;
     while (sent < len) {
+        if (cancel && *cancel) return -2;
         size_t rem = len - sent;
         ssize_t rc = ssl ? (ssize_t)g_ssl.SSL_write(ssl, p + sent, (rem > (size_t)INT_MAX) ? INT_MAX : (int)rem)
                          : send(fd, p + sent, rem, MSG_NOSIGNAL);
         if (rc > 0) { sent += (size_t)rc; continue; }
         if (!ssl && rc < 0 && errno == EINTR) continue;
         if (!ssl && !(rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))) return -1;
-        if ((ssl ? ssl_wait_io(ssl, fd, (int)rc, dl, has_dl, NULL) : net_poll_fd_dl(fd, POLLOUT, dl, has_dl, NULL)) <= 0) return -1;
+        int w = ssl ? ssl_wait_io(ssl, fd, (int)rc, dl, has_dl, cancel) : net_poll_fd_dl(fd, POLLOUT, dl, has_dl, cancel);
+        if (w <= 0) return (w == -2) ? -2 : -1;
     }
     return 0;
 }
@@ -245,7 +239,7 @@ int net_io_write_all(int fd, void *ssl, const void *buf, size_t len, int timeout
 ssize_t net_io_read_some(int fd, void *ssl, void *buf, size_t cap, int timeout_ms, volatile sig_atomic_t *cancel) {
     if (cap == 0) return 0;
     bool has_dl = (timeout_ms > 0);
-    uint64_t dl = has_dl ? (now_ms() + (uint64_t)timeout_ms) : 0;
+    uint64_t dl = has_dl ? (now_mono_ms() + (uint64_t)timeout_ms) : 0;
     int n = (cap > (size_t)INT_MAX) ? INT_MAX : (int)cap;
     for (;;) {
         if (cancel && *cancel) return -2;
@@ -282,11 +276,8 @@ int bs_tls_cert_fingerprint_pem(const char *cert_pem, char out_fp[65]) {
     if (!cert_pem || !out_fp || !tls_ensure_loaded()) return -1;
     void *x509 = bio_read_pem(cert_pem, false);
     if (!x509) return -1;
-    int rc = x509_sha256_hex(x509, out_fp);
-    g_ssl.X509_free(x509);
-    return rc;
+    int rc = x509_sha256_hex(x509, out_fp); g_ssl.X509_free(x509); return rc;
 }
-
 BsTlsCtx *bs_tls_server_ctx_new(const char *cert_pem, const char *key_pem) {
     if (!cert_pem || !key_pem || !tls_ensure_loaded()) return NULL;
     void *ctx = new_ssl_ctx(g_ssl.TLS_server_method());
@@ -301,12 +292,7 @@ BsTlsCtx *bs_tls_server_ctx_new(const char *cert_pem, const char *key_pem) {
     wrap->ctx = ctx; return wrap;
 }
 
-void bs_tls_server_ctx_free(BsTlsCtx *ctx) {
-    if (!ctx) return;
-    if (ctx->ctx && g_tls_state == 1) g_ssl.SSL_CTX_free(ctx->ctx);
-    free(ctx);
-}
-
+void bs_tls_server_ctx_free(BsTlsCtx *ctx) { if (!ctx) return; if (ctx->ctx && g_tls_state == 1) g_ssl.SSL_CTX_free(ctx->ctx); free(ctx); }
 BsTlsConn *bs_tls_server_conn_new(BsTlsCtx *ctx, int fd) {
     if (!ctx || !ctx->ctx || fd < 0 || g_tls_state != 1 || set_fd_nonblocking(fd) != 0) return NULL;
     void *ssl = g_ssl.SSL_new(ctx->ctx);
@@ -321,35 +307,23 @@ int bs_tls_accept_step(BsTlsConn *conn) {
     int rc = g_ssl.SSL_accept(conn->ssl);
     if (rc == 1) return 1;
     int err = g_ssl.SSL_get_error(conn->ssl, rc);
-    return (err == BS_SSL_ERROR_WANT_READ || err == BS_SSL_ERROR_WANT_WRITE) ? 0 : -1;
+    return (err == BS_SSL_ERROR_WANT_READ) ? 0 : (err == BS_SSL_ERROR_WANT_WRITE) ? 2 : -1;
 }
-
 BsTlsConn *bs_tls_server_accept(BsTlsCtx *ctx, int fd, int timeout_ms) {
     BsTlsConn *conn = bs_tls_server_conn_new(ctx, fd);
     if (!conn) return NULL;
-    if (!ssl_handshake(conn->ssl, fd, timeout_ms, true)) { g_ssl.SSL_free(conn->ssl); free(conn); return NULL; }
+    if (!ssl_handshake(conn->ssl, fd, timeout_ms, true, NULL)) { g_ssl.SSL_free(conn->ssl); free(conn); return NULL; }
     return conn;
 }
 
 ssize_t bs_tls_read(BsTlsConn *conn, void *buf, size_t len, int timeout_ms) {
-    return (conn && conn->ssl && buf && len > 0 && g_tls_state == 1)
-         ? net_io_read_some(conn->fd, conn->ssl, buf, len, timeout_ms, NULL) : -1;
+    return (conn && conn->ssl && buf && len > 0 && g_tls_state == 1) ? net_io_read_some(conn->fd, conn->ssl, buf, len, timeout_ms, NULL) : -1;
 }
-
 ssize_t bs_tls_write(BsTlsConn *conn, const void *buf, size_t len, int timeout_ms) {
-    return (conn && conn->ssl && (buf || len == 0) && g_tls_state == 1 &&
-            net_io_write_all(conn->fd, conn->ssl, buf, len, timeout_ms) == 0) ? (ssize_t)len : -1;
+    return (conn && conn->ssl && (buf || len == 0) && g_tls_state == 1 && net_io_write_all_c(conn->fd, conn->ssl, buf, len, timeout_ms, NULL) == 0) ? (ssize_t)len : -1;
 }
-
-int bs_tls_pending(BsTlsConn *conn) {
-    return (conn && conn->ssl && g_tls_state == 1) ? g_ssl.SSL_pending(conn->ssl) : 0;
-}
-
-void bs_tls_free(BsTlsConn *conn) {
-    if (!conn) return;
-    if (conn->ssl && g_tls_state == 1) { g_ssl.SSL_shutdown(conn->ssl); g_ssl.SSL_free(conn->ssl); }
-    free(conn);
-}
+int bs_tls_pending(BsTlsConn *conn) { return (conn && conn->ssl && g_tls_state == 1) ? g_ssl.SSL_pending(conn->ssl) : 0; }
+void bs_tls_free(BsTlsConn *conn) { if (!conn) return; if (conn->ssl && g_tls_state == 1) { g_ssl.SSL_shutdown(conn->ssl); g_ssl.SSL_free(conn->ssl); } free(conn); }
 
 /* ---------- Keep-Alive Pool & Client Connection ---------- */
 
@@ -359,10 +333,7 @@ static PoolSlot g_pool[HTTP_POOL_MAX];
 
 static void close_raw_conn(int fd, void *ssl) { if (ssl && g_tls_state == 1) g_ssl.SSL_free(ssl); if (fd >= 0) close(fd); }
 
-void net_conn_close(NetHttpConn *c) {
-    if (!c) return;
-    close_raw_conn(c->fd, c->ssl); c->fd = -1; c->ssl = NULL; c->keep_alive = false;
-}
+void net_conn_close(NetHttpConn *c) { if (!c) return; close_raw_conn(c->fd, c->ssl); c->fd = -1; c->ssl = NULL; c->keep_alive = false; }
 
 static void pool_sweep_locked(uint64_t now, bool all) {
     for (size_t i = 0; i < HTTP_POOL_MAX; i++) {
@@ -375,7 +346,7 @@ static void pool_sweep_locked(uint64_t now, bool all) {
 
 static bool pool_acquire(const char *key, NetHttpConn *out) {
     *out = (NetHttpConn){ .fd = -1 };
-    uint64_t now = now_ms();
+    uint64_t now = now_mono_ms();
     for (;;) {
         int fd = -1; void *ssl = NULL;
         pthread_mutex_lock(&g_pool_mu);
@@ -401,7 +372,7 @@ static bool pool_acquire(const char *key, NetHttpConn *out) {
 void net_pool_release(NetHttpConn *c) {
     if (!c || c->fd < 0) return;
     if (!c->keep_alive || !c->key[0]) { net_conn_close(c); return; }
-    uint64_t now = now_ms();
+    uint64_t now = now_mono_ms();
     pthread_mutex_lock(&g_pool_mu);
     pool_sweep_locked(now, false);
     size_t slot = HTTP_POOL_MAX, oldest = 0;
@@ -416,59 +387,70 @@ void net_pool_release(NetHttpConn *c) {
     c->fd = -1; c->ssl = NULL;
 }
 
-void http_pool_clear(void) {
-    pthread_mutex_lock(&g_pool_mu); pool_sweep_locked(0, true); pthread_mutex_unlock(&g_pool_mu);
-}
+void http_pool_clear(void) { pthread_mutex_lock(&g_pool_mu); pool_sweep_locked(0, true); pthread_mutex_unlock(&g_pool_mu); }
 
-static int connect_one_addr(int family, int socktype, int proto, const struct sockaddr *sa, socklen_t salen, uint64_t dl) {
-    int fd = socket(family, socktype, proto), one = 1, err = 0;
-    socklen_t slen = sizeof(err);
+void net_set_tcp_keepalive(int fd) {
+    int one = 1, ki = 30, kv = 10, kc = 3; (void)ki; (void)kv; (void)kc;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef TCP_KEEPIDLE
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &ki, sizeof(ki));
+#elif defined(TCP_KEEPALIVE)
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &ki, sizeof(ki));
+#endif
+#ifdef TCP_KEEPINTVL
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &kv, sizeof(kv));
+#endif
+#ifdef TCP_KEEPCNT
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &kc, sizeof(kc));
+#endif
+}
+static int connect_one_addr(int family, int socktype, int proto, const struct sockaddr *sa, socklen_t salen, uint64_t dl, volatile sig_atomic_t *cancel) {
+    if (cancel && *cancel) return -1;
+    int fd = socket(family, socktype, proto), err = 0; socklen_t slen = sizeof(err);
     if (fd < 0) return -1;
     if (set_fd_nonblocking(fd) == 0) {
-        (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+        net_set_tcp_keepalive(fd);
 #ifdef SO_NOSIGPIPE
-        (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+        { int one = 1; (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)); }
 #endif
-        if (connect(fd, sa, salen) == 0 ||
-            (errno == EINPROGRESS && net_poll_fd_dl(fd, POLLOUT, dl, true, NULL) > 0 &&
-             getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &slen) == 0 && err == 0))
-            return fd;
+        if (connect(fd, sa, salen) == 0 || (errno == EINPROGRESS && net_poll_fd_dl(fd, POLLOUT, dl, true, cancel) > 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &slen) == 0 && err == 0)) return fd;
     }
-    close(fd);
-    return -1;
+    close(fd); return -1;
 }
-
-static int tcp_connect_host(const char *host, uint16_t port, int timeout_ms) {
-    uint64_t dl = now_ms() + (uint64_t)((timeout_ms > 0) ? timeout_ms : NET_HTTP_DEFAULT_TO_MS);
+static int tcp_connect_host(const char *host, uint16_t port, int timeout_ms, volatile sig_atomic_t *cancel) {
+    if (cancel && *cancel) return -1;
+    uint64_t dl = now_mono_ms() + (uint64_t)((timeout_ms > 0) ? timeout_ms : NET_HTTP_DEFAULT_TO_MS);
     struct sockaddr_in sa4 = { .sin_family = AF_INET, .sin_port = htons(port) };
     if (strcasecmp(host, "localhost") == 0) {
         sa4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        int fd = connect_one_addr(AF_INET, SOCK_STREAM, 0, (const struct sockaddr *)&sa4, sizeof(sa4), dl);
+        int fd = connect_one_addr(AF_INET, SOCK_STREAM, 0, (const struct sockaddr *)&sa4, sizeof(sa4), dl, cancel);
         if (fd >= 0) return fd;
-    } else if (inet_pton(AF_INET, host, &sa4.sin_addr) == 1) {
-        return connect_one_addr(AF_INET, SOCK_STREAM, 0, (const struct sockaddr *)&sa4, sizeof(sa4), dl);
-    } else {
+    } else if (inet_pton(AF_INET, host, &sa4.sin_addr) == 1) return connect_one_addr(AF_INET, SOCK_STREAM, 0, (const struct sockaddr *)&sa4, sizeof(sa4), dl, cancel);
+    else {
         struct sockaddr_in6 sa6 = { .sin6_family = AF_INET6, .sin6_port = htons(port) };
-        if (inet_pton(AF_INET6, host, &sa6.sin6_addr) == 1)
-            return connect_one_addr(AF_INET6, SOCK_STREAM, 0, (const struct sockaddr *)&sa6, sizeof(sa6), dl);
+        if (inet_pton(AF_INET6, host, &sa6.sin6_addr) == 1) return connect_one_addr(AF_INET6, SOCK_STREAM, 0, (const struct sockaddr *)&sa6, sizeof(sa6), dl, cancel);
     }
-    char pstr[8];
-    snprintf(pstr, sizeof(pstr), "%u", (unsigned)port);
+    char pstr[8]; snprintf(pstr, sizeof(pstr), "%u", (unsigned)port);
     struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM }, *res = NULL;
     if (getaddrinfo(host, pstr, &hints, &res) != 0 || !res) return -1;
+    size_t rem_cand = 0; for (struct addrinfo *rp = res; rp; rp = rp->ai_next) rem_cand++;
     int out_fd = -1;
-    for (struct addrinfo *rp = res; rp && out_fd < 0 && net_remaining_ms(dl, true) > 0; rp = rp->ai_next)
-        out_fd = connect_one_addr(rp->ai_family, rp->ai_socktype, rp->ai_protocol, rp->ai_addr, rp->ai_addrlen, dl);
-    freeaddrinfo(res);
-    return out_fd;
+    for (struct addrinfo *rp = res; rp && out_fd < 0 && !(cancel && *cancel); rp = rp->ai_next, rem_cand--) {
+        int rem = net_remaining_ms(dl, true); if (rem <= 0) break;
+        uint64_t slice = (rem_cand > 1) ? ((uint64_t)rem / rem_cand) : (uint64_t)rem;
+        if (slice < 250 && (uint64_t)rem >= 250) slice = 250; else if (!slice) slice = (uint64_t)rem;
+        uint64_t c_dl = now_mono_ms() + slice; if (c_dl > dl) c_dl = dl;
+        out_fd = connect_one_addr(rp->ai_family, rp->ai_socktype, rp->ai_protocol, rp->ai_addr, rp->ai_addrlen, c_dl, cancel);
+    }
+    freeaddrinfo(res); return out_fd;
 }
-
-int net_conn_open(const char *host, uint16_t port, bool is_https, const char *pin_norm, int timeout_ms, NetHttpConn *out) {
+int net_conn_open_c(const char *host, uint16_t port, bool is_https, const char *pin_norm, int timeout_ms, volatile sig_atomic_t *cancel, NetHttpConn *out) {
+    if (cancel && *cancel) return -2;
     char key[512]; snprintf(key, sizeof(key), "%s:%s:%u:%s", is_https ? "https" : "http", host, (unsigned)port, pin_norm);
     if (pool_acquire(key, out)) return 0;
     if (is_https && !tls_ensure_loaded()) return -1;
-    int fd = tcp_connect_host(host, port, timeout_ms); if (fd < 0) return -1;
+    int fd = tcp_connect_host(host, port, timeout_ms, cancel); if (fd < 0) return (cancel && *cancel) ? -2 : -1;
     void *ssl = NULL;
     if (is_https) {
         bool has_pin = (pin_norm[0] != '\0'), ip_lit = is_ip_literal(host), tls_ok = true;
@@ -479,13 +461,13 @@ int net_conn_open(const char *host, uint16_t port, bool is_https, const char *pi
             void *param = (ip_lit && g_ssl.SSL_get0_param && g_ssl.X509_VERIFY_PARAM_set1_ip_asc) ? g_ssl.SSL_get0_param(ssl) : NULL;
             tls_ok = param ? (g_ssl.X509_VERIFY_PARAM_set1_ip_asc(param, host) == 1) : (!ip_lit && g_ssl.SSL_set1_host(ssl, host) == 1);
         }
-        if (tls_ok) tls_ok = ssl_handshake(ssl, fd, (timeout_ms > 0) ? timeout_ms : NET_HTTP_DEFAULT_TO_MS, false);
+        if (tls_ok) tls_ok = ssl_handshake(ssl, fd, (timeout_ms > 0) ? timeout_ms : NET_HTTP_DEFAULT_TO_MS, false, cancel);
         if (tls_ok && has_pin) {
             void *cert = g_ssl.SSL_get_peer_cert(ssl); char got_fp[65]; int fprc = cert ? x509_sha256_hex(cert, got_fp) : -1;
             if (cert) g_ssl.X509_free(cert);
             tls_ok = (fprc == 0 && ct_eq(got_fp, pin_norm));
         }
-        if (!tls_ok) { close_raw_conn(fd, ssl); return -1; }
+        if (!tls_ok) { close_raw_conn(fd, ssl); return (cancel && *cancel) ? -2 : -1; }
     }
     *out = (NetHttpConn){ .fd = fd, .ssl = ssl, .keep_alive = true }; snprintf(out->key, sizeof(out->key), "%s", key);
     return 0;

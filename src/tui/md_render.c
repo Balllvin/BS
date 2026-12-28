@@ -231,7 +231,7 @@ static void sv_find_wrap_break(const MdSpanVec *sv, SvPos pos, int avail,
     *next_pos_out = next_pos;
 }
 
-static int prefix_cols(const MdLines *out, const MdRenderCfg *cfg, const MdSpanVec *inner_pfx) {
+int md_prefix_cols(const MdLines *out, const MdRenderCfg *cfg, const MdSpanVec *inner_pfx) {
     const char *opfx = (out->len == 0) ? cfg->outer_first : cfg->outer_cont;
     return (opfx ? (int)md_utf8_cols(opfx, strlen(opfx)) : 0) +
            (inner_pfx ? md_spanvec_cols(inner_pfx) : 0);
@@ -259,7 +259,7 @@ void md_emit_wrapped(MdLines *out, const MdRenderCfg *cfg, const MdSpanVec *inne
         return;
     }
 
-    int first_avail = cfg->width - prefix_cols(out, cfg, inner_first);
+    int first_avail = cfg->width - md_prefix_cols(out, cfg, inner_first);
     if (first_avail < 8) first_avail = 8;
     if (md_spanvec_cols(content) <= first_avail) {
         bool uof = (out->len == 0);
@@ -277,7 +277,7 @@ void md_emit_wrapped(MdLines *out, const MdRenderCfg *cfg, const MdSpanVec *inne
     while (!sv_at_end(content, pos)) {
         bool uof = (out->len == 0);
         const MdSpanVec *ipfx = first_sub ? inner_first : inner_cont;
-        int avail = cfg->width - prefix_cols(out, cfg, ipfx);
+        int avail = cfg->width - md_prefix_cols(out, cfg, ipfx);
         if (avail < 8) avail = 8;
 
         SvPos emit_end, next_pos;
@@ -450,4 +450,27 @@ void md_table_emit_row(MdLines *out, const MdRenderCfg *cfg, const MdSpanVec *ro
 
     for (size_t c = 0; c < n_cols; c++) md_lines_free(&cell_lines[c]);
     if (cell_lines != stack_cells) free(cell_lines);
+}
+
+void md_extract_lines_sel(const MdLines *ml, int l0, int c0, int l1, int c1, Buf *out) {
+    if (!ml || !out || ml->len == 0) return;
+    if (l0 > l1 || (l0 == l1 && c0 > c1)) { int tl = l0, tc = c0; l0 = l1; c0 = c1; l1 = tl; c1 = tc; }
+    if (l0 < 0) { l0 = 0; c0 = 0; }
+    if (l1 >= (int)ml->len) { l1 = (int)ml->len - 1; c1 = INT_MAX; }
+    for (int li = l0; li <= l1; li++) {
+        if (li > l0) buf_push_c(out, '\n');
+        int sc = (li == l0) ? c0 : 0, ec = (li == l1) ? c1 : INT_MAX, col = 0;
+        size_t line_start = out->len;
+        const MdLine *ln = &ml->lines[li];
+        for (size_t si = 0; si < ln->n_spans; si++) {
+            const MdSpan *sp = &ln->spans[si];
+            for (size_t i = 0; i < sp->len; ) {
+                size_t nx = md_utf8_next(sp->text, sp->len, i);
+                if (col >= sc && col <= ec) buf_push(out, sp->text + i, nx - i);
+                col++; i = nx;
+            }
+        }
+        while (out->len > line_start && out->data[out->len - 1] == ' ') out->len--;
+        if (out->data) out->data[out->len] = '\0';
+    }
 }

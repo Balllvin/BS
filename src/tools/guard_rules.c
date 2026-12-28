@@ -9,25 +9,20 @@ typedef struct {
 
 void *guard_vec_grow(void *p, size_t *cap, size_t elem_sz, size_t init_cap) {
     size_t ncap = *cap ? (*cap * 2) : init_cap;
-    void *np = realloc(p, ncap * elem_sz);
-    if (!np) abort();
+    void *np = realloc(p, ncap * elem_sz); if (!np) abort();
     *cap = ncap; return np;
 }
 
 void guard_sv_push_n(StrVec *v, const char *s, size_t len) {
     if (v->len >= v->cap) v->items = (char **)guard_vec_grow(v->items, &v->cap, sizeof(char *), 8);
-    char *copy = (char *)malloc(len + 1);
-    if (!copy) abort();
+    char *copy = (char *)malloc(len + 1); if (!copy) abort();
     if (len > 0) memcpy(copy, s, len);
     copy[len] = '\0'; v->items[v->len++] = copy;
 }
 
 void guard_sv_push(StrVec *v, const char *s) { guard_sv_push_n(v, s, strlen(s)); }
 
-void guard_sv_free(StrVec *v) {
-    for (size_t i = 0; i < v->len; i++) free(v->items[i]);
-    free(v->items); memset(v, 0, sizeof(*v));
-}
+void guard_sv_free(StrVec *v) { str_list_free(v->items, v->len); memset(v, 0, sizeof(*v)); }
 
 void guard_lex_result_free(LexResult *r) {
     for (size_t i = 0; i < r->n_cmds; i++) {
@@ -325,9 +320,7 @@ static bool tool_name_matches(const char *rule_name_lower, const char *tool_lowe
         { "webfetch", "web_fetch fetch webfetch" }, { "websearch", "web_search websearch" },
         { "grep", "grep search" }, { "glob", "glob find_files ls list" },
     };
-    for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
-        if (!strcmp(rule_name_lower, tbl[i].canon)) return guard_in_words(tool_lower, tbl[i].aliases);
-    }
+    for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) if (!strcmp(rule_name_lower, tbl[i].canon)) return guard_in_words(tool_lower, tbl[i].aliases);
     return !strcmp(rule_name_lower, tool_lower);
 }
 
@@ -403,10 +396,7 @@ static bool matches_tool_rule_impl(const char *rule, const char *tool, const cha
     free(spec); return ok;
 }
 
-bool matches_tool_rule(const char *rule, const char *tool, const char *arg, const char *cwd) {
-    return matches_tool_rule_impl(rule, tool, arg, cwd, true);
-}
-
+bool matches_tool_rule(const char *rule, const char *tool, const char *arg, const char *cwd) { return matches_tool_rule_impl(rule, tool, arg, cwd, true); }
 bool match_rule_list(char *const *rules, size_t n_rules, const char *tool, const char *arg, const char *cwd) {
     for (size_t i = 0; rules && i < n_rules; i++) if (rules[i] && matches_tool_rule(rules[i], tool, arg, cwd)) return true;
     return false;
@@ -443,29 +433,23 @@ static bool has_any_tok(const char *hay, const char *const *toks, bool ci, bool 
 }
 
 bool guard_code_has_delete(const char *s) {
-    static const char *const DEL[] = {
-        "rmtree", "os.remove", "os.unlink", "os.rmdir", "removedirs", "unlinkSync", "rmSync", "rmdirSync",
-        "fs.rm", "fs.unlink", "promises.rm", "rimraf", "FileUtils.rm", "File.delete", "Remove-Item", "shutil.move", NULL
-    };
+    static const char *const DEL[] = { "rmtree", "os.remove", "os.unlink", "os.rmdir", "removedirs", "unlinkSync", "rmSync", "rmdirSync",
+        "fs.rm", "fs.unlink", "promises.rm", "rimraf", "FileUtils.rm", "File.delete", "Remove-Item", "shutil.move", NULL };
     return has_any_tok(s, DEL, false, true, true) || has_tok(s, ".unlink(", false, false, false) || has_tok(s, "truncate(", false, true, false);
 }
 
 bool guard_code_has_spawn(const char *s) {
-    static const char *const SPN[] = {
-        "os.system", "subprocess", "popen", "Popen", "child_process", "execSync", "spawnSync", "Bun.spawn",
-        "Deno.Command", "IO.popen", "Open3", "shell_exec", "passthru", "proc_open", "do shell script", "Start-Process", "Invoke-Expression", NULL
-    };
+    static const char *const SPN[] = { "os.system", "subprocess", "popen", "Popen", "child_process", "execSync", "spawnSync", "Bun.spawn",
+        "Deno.Command", "IO.popen", "Open3", "shell_exec", "passthru", "proc_open", "do shell script", "Start-Process", "Invoke-Expression", NULL };
     static const char *const CALLS[] = { "exec(", "spawn(", "system(", NULL };
     if (has_any_tok(s, SPN, false, true, true) || has_any_tok(s, CALLS, false, true, false)) return true;
     const char *bt1 = strchr(s, '`'); return bt1 && strchr(bt1 + 1, '`') != NULL;
 }
 
 bool guard_code_has_net(const char *s) {
-    static const char *const NET[] = {
-        "urllib", "requests.", "http.client", "httpx", "aiohttp", "socket.", "fetch(", "http.get", "http.request",
+    static const char *const NET[] = { "urllib", "requests.", "http.client", "httpx", "aiohttp", "socket.", "fetch(", "http.get", "http.request",
         "https.get", "https.request", "net.connect", "XMLHttpRequest", "Net::HTTP", "open-uri", "LWP::",
-        "IO::Socket", "curl_", "Invoke-WebRequest", "Invoke-RestMethod", "websocket", NULL
-    };
+        "IO::Socket", "curl_", "Invoke-WebRequest", "Invoke-RestMethod", "websocket", NULL };
     if (has_any_tok(s, NET, true, true, false)) return true;
     const char *fgc = strstr(s, "file_get_contents(");
     return fgc && (has_tok(fgc, "http://", true, false, false) || has_tok(fgc, "https://", true, false, false));

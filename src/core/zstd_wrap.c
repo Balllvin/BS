@@ -353,3 +353,88 @@ int zstd_rewrite_frame0(const char *path, const char *new_line, size_t new_len, 
     buf_free(&raw);
     return rc;
 }
+
+typedef struct { size_t turn, n_models, n_ttft, n_tps; uint64_t input, output, cached, total, timed_out; double sum_ttft, max_ttft, sum_tps, sum_llm_s; char **models; } TurnUsage;
+typedef struct { TurnUsage *rows; size_t n_rows, cap_rows; } UsageAccum;
+
+static int usage_event_cb(const char *line, size_t len, void *vctx) {
+    UsageAccum *ua = (UsageAccum *)vctx; Arena a; arena_init(&a, 4096); int rc = 0;
+    Json *ev = json_parse(&a, line, len, NULL, 0); const char *tp = (ev && ev->kind == J_OBJ) ? json_str(ev, "type", "") : "";
+    if (strcmp(tp, "assistant/message") && strcmp(tp, "assistant/attempt")) goto done;
+    const Json *d = json_get(ev, "data"), *u = json_get(d, "usage"), *pf = json_get(d, "perf"), *stream = (!u && d) ? json_get(d, "stream") : NULL;
+    for (size_t i = (stream && stream->kind == J_ARR) ? stream->u.arr.len : 0; !u && i > 0; i--) {
+        const Json *ch = json_get(stream->u.arr.items[i - 1], "chunk");
+        if (!strcmp(json_str(ch, "type", ""), "usage")) u = json_get(ch, "usage");
+    }
+    if (!u) goto done;
+    size_t tnum = (size_t)json_i64(d, "turn", 0);
+    uint64_t inp = (uint64_t)json_i64(u, "inputTokens", 0), outp = (uint64_t)json_i64(u, "outputTokens", 0), cch = (uint64_t)json_i64(u, "cachedTokens", 0);
+    int64_t tot_raw = json_i64(u, "totalTokens", -1); uint64_t tot = tot_raw >= 0 ? (uint64_t)tot_raw : (inp + outp);
+    TurnUsage *row = NULL;
+    for (size_t i = 0; i < ua->n_rows && !row; i++) if (ua->rows[i].turn == tnum) row = &ua->rows[i];
+    if (!row) {
+        if (ua->n_rows == ua->cap_rows) { size_t nc = ua->cap_rows ? ua->cap_rows * 2 : 16; TurnUsage *nr = realloc(ua->rows, nc * sizeof(*nr)); if (!nr) { rc = -1; goto done; } ua->rows = nr; ua->cap_rows = nc; }
+        row = &ua->rows[ua->n_rows++]; memset(row, 0, sizeof(*row)); row->turn = tnum;
+    }
+    row->input += inp; row->output += outp; row->cached += cch; row->total += tot;
+    if (pf && pf->kind == J_OBJ) {
+        double tt = json_num(pf, "ttftMs", -1.0), tps = json_num(pf, "tokPerSec", -1.0), tm = json_num(pf, "totalMs", 0.0);
+        if (tt > 0.0) { row->n_ttft++; row->sum_ttft += tt; if (tt > row->max_ttft) row->max_ttft = tt; }
+        if (tm > 0.0) { row->sum_llm_s += tm / 1000.0; row->timed_out += outp; }
+        if (tps > 0.0) { row->n_tps++; row->sum_tps += tps; }
+    }
+    const char *mdl = json_str(json_get(json_get(d, "message"), "source"), "model", "");
+    if (*mdl) {
+        bool seen = false; for (size_t k = 0; k < row->n_models && !seen; k++) seen = !strcmp(row->models[k], mdl);
+        if (!seen) { char **nm = realloc(row->models, (row->n_models + 1) * sizeof(*nm)); if (nm) { row->models = nm; row->models[row->n_models++] = bs_strdup(mdl); } }
+    }
+done: arena_free(&a); return rc;
+}
+static int cmp_turn_usage(const void *pa, const void *pb) { const TurnUsage *a = pa, *b = pb; return (a->turn > b->turn) - (a->turn < b->turn); }
+
+int session_usage_report(const char *id, const char *cwd, long turn_filter, bool as_json, Buf *out) {
+    if (!out) return -1;
+    SessionMeta meta;
+    if (bs_sess_resolve(id, cwd, &meta) != 0) return -1;
+    UsageAccum ua = {0}; int rc = session_stream_events(meta.file, usage_event_cb, &ua);
+    if (rc == 0 && ua.n_rows > 1) qsort(ua.rows, ua.n_rows, sizeof(*ua.rows), cmp_turn_usage);
+    uint64_t si = 0, so = 0, sc = 0, st = 0, stout = 0; size_t matched = 0, ntt = 0, ntps = 0; double stt = 0, mtt = 0, stps = 0, sllm = 0;
+    for (size_t i = 0; i < ua.n_rows; i++) if (turn_filter < 0 || (long)ua.rows[i].turn == turn_filter) {
+        matched++; si += ua.rows[i].input; so += ua.rows[i].output; sc += ua.rows[i].cached; st += ua.rows[i].total;
+        stout += ua.rows[i].timed_out; sllm += ua.rows[i].sum_llm_s;
+        ntt += ua.rows[i].n_ttft; ntps += ua.rows[i].n_tps; stt += ua.rows[i].sum_ttft; stps += ua.rows[i].sum_tps; if (ua.rows[i].max_ttft > mtt) mtt = ua.rows[i].max_ttft;
+    }
+    double tot_avg_tps = (sllm > 0.0 && stout > 0) ? ((double)stout / sllm) : (ntps ? stps / (double)ntps : 0.0);
+    if (rc == 0 && turn_filter >= 0 && matched == 0) rc = -1;
+    if (rc == 0 && as_json) {
+        buf_push_c(out, '{'); bs_jkv_str(out, false, "session_id", meta.id); bs_jkv_str(out, true, "title", meta.title); buf_puts(out, ",\"turns\":[");
+        for (size_t i = 0, f = 1; i < ua.n_rows; i++) if (turn_filter < 0 || (long)ua.rows[i].turn == turn_filter) {
+            const TurnUsage *r = &ua.rows[i];
+            double rcp = r->input ? round(((double)r->cached / (double)r->input) * 1000.0) / 10.0 : 0.0; if (rcp > 100.0) rcp = 100.0;
+            buf_printf(out, "%s{\"turn\":%zu,\"input\":%llu,\"output\":%llu,\"cached\":%llu,\"cache_hit_pct\":%.1f,\"total\":%llu,\"avg_ttft_ms\":%.1f,\"max_ttft_ms\":%.1f,\"avg_tok_s\":%.1f,\"models\":[",
+                       f ? "" : ",", r->turn, (unsigned long long)r->input, (unsigned long long)r->output, (unsigned long long)r->cached, rcp, (unsigned long long)r->total,
+                       r->n_ttft ? r->sum_ttft / (double)r->n_ttft : 0.0, r->max_ttft, (r->sum_llm_s > 0.0 && r->timed_out > 0) ? ((double)r->timed_out / r->sum_llm_s) : (r->n_tps ? r->sum_tps / (double)r->n_tps : 0.0)); f = 0;
+            for (size_t k = 0; k < r->n_models; k++) { if (k > 0) buf_push_c(out, ','); bs_jstr(out, r->models[k]); }
+            buf_puts(out, "]}");
+        }
+        double tcp = si ? round(((double)sc / (double)si) * 1000.0) / 10.0 : 0.0; if (tcp > 100.0) tcp = 100.0;
+        buf_printf(out, "],\"input\":%llu,\"output\":%llu,\"cached\":%llu,\"cache_hit_pct\":%.1f,\"total\":%llu,\"avg_ttft_ms\":%.1f,\"max_ttft_ms\":%.1f,\"avg_tok_s\":%.1f}\n",
+                   (unsigned long long)si, (unsigned long long)so, (unsigned long long)sc, tcp, (unsigned long long)st, ntt ? stt / (double)ntt : 0.0, mtt, tot_avg_tps);
+    } else if (rc == 0) {
+        buf_printf(out, "session: %s (%s)\n", meta.id, meta.title);
+        for (size_t i = 0; i < ua.n_rows; i++) if (turn_filter < 0 || (long)ua.rows[i].turn == turn_filter) {
+            const TurnUsage *r = &ua.rows[i];
+            double rcp = r->input ? round(((double)r->cached / (double)r->input) * 1000.0) / 10.0 : 0.0; if (rcp > 100.0) rcp = 100.0;
+            if (r->n_ttft || r->n_tps) buf_printf(out, "  turn %zu: in=%llu out=%llu cached=%llu (%.0f%%) total=%llu (avg %.0f tok/s, avg TTFT %.0fms, max %.0fms)\n",
+                                      r->turn, (unsigned long long)r->input, (unsigned long long)r->output, (unsigned long long)r->cached, rcp, (unsigned long long)r->total,
+                                      (r->sum_llm_s > 0.0 && r->timed_out > 0) ? ((double)r->timed_out / r->sum_llm_s) : (r->n_tps ? r->sum_tps / (double)r->n_tps : 0.0), r->n_ttft ? r->sum_ttft / (double)r->n_ttft : 0.0, r->max_ttft);
+            else buf_printf(out, "  turn %zu: in=%llu out=%llu total=%llu\n", r->turn, (unsigned long long)r->input, (unsigned long long)r->output, (unsigned long long)r->total);
+        }
+        double tcp = si ? round(((double)sc / (double)si) * 1000.0) / 10.0 : 0.0; if (tcp > 100.0) tcp = 100.0;
+        if (ntt || ntps) buf_printf(out, "total: in=%llu out=%llu cached=%llu (%.0f%%) total=%llu (avg %.0f tok/s, avg TTFT %.0fms, max %.0fms)\n",
+                           (unsigned long long)si, (unsigned long long)so, (unsigned long long)sc, tcp, (unsigned long long)st, tot_avg_tps, ntt ? stt / (double)ntt : 0.0, mtt);
+        else buf_printf(out, "total: in=%llu out=%llu total=%llu\n", (unsigned long long)si, (unsigned long long)so, (unsigned long long)st);
+    }
+    for (size_t i = 0; i < ua.n_rows; i++) str_list_free(ua.rows[i].models, ua.rows[i].n_models);
+    free(ua.rows); return rc;
+}

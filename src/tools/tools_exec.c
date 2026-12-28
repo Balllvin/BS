@@ -22,52 +22,77 @@ static const SchemaDef CORE_SCHEMAS[] = {
     {"chat_search", "Search messages in current session (including pre-compaction history) or previous chat sessions.", "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"scope\":{\"type\":\"string\",\"enum\":[\"current\",\"previous\",\"all\"]},\"session_id\":{\"type\":\"string\"},\"role\":{\"type\":\"string\",\"enum\":[\"any\",\"user\",\"assistant\",\"tool\",\"thinking\"]},\"around_index\":{\"type\":\"integer\"},\"context\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"all_projects\":{\"type\":\"boolean\"}}}"}
 };
 
-void tools_jstr_n(Buf *b, const char *s, size_t n) {
-    buf_push_c(b, '"');
-    json_escape_append(b, s, n);
-    buf_push_c(b, '"');
-}
+static const char WEB_SEARCH_P[] = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}";
+static const char WEB_FETCH_P[] = "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}";
+static const char RUN_CODE_P[] = "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"code\"]}";
+static const char SUBAGENT_P[] = "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"}},\"required\":[\"task\"]}";
 
 static void emit_schema(Buf *out, bool *first, const char *name, const char *desc, const char *params) {
     if (!*first) buf_push_c(out, ',');
     *first = false;
-    buf_puts(out, "{\"type\":\"function\",\"function\":{\"name\":");
-    tools_jstr_n(out, name, strlen(name));
-    buf_puts(out, ",\"description\":");
-    tools_jstr_n(out, desc, strlen(desc));
+    buf_puts(out, "{\"type\":\"function\",\"function\":{\"name\":"); bs_jstr(out, name);
+    buf_puts(out, ",\"description\":"); bs_jstr(out, desc);
     buf_printf(out, ",\"parameters\":%s}}", params);
 }
 
 void builtin_tool_schemas(const ToolContext *ctx, bool include_ptc, bool include_subagent, Buf *out_json_array) {
     if (!out_json_array) return;
-    buf_clear(out_json_array);
-    buf_push_c(out_json_array, '[');
-    bool first = true;
-    for (size_t i = 0; i < sizeof(CORE_SCHEMAS) / sizeof(CORE_SCHEMAS[0]); i++) {
-        emit_schema(out_json_array, &first, CORE_SCHEMAS[i].name, CORE_SCHEMAS[i].desc, CORE_SCHEMAS[i].params);
+    buf_clear(out_json_array); buf_push_c(out_json_array, '[');
+    bool first = true, ptc_only = ctx && ctx->cfg && ctx->cfg->harness_mode && !strcmp(ctx->cfg->harness_mode, "ptc-only");
+    if (!ptc_only) {
+        for (size_t i = 0; i < sizeof(CORE_SCHEMAS) / sizeof(CORE_SCHEMAS[0]); i++)
+            emit_schema(out_json_array, &first, CORE_SCHEMAS[i].name, CORE_SCHEMAS[i].desc, CORE_SCHEMAS[i].params);
+        if (ctx && ctx->web_enabled) {
+            emit_schema(out_json_array, &first, "web_search", "Search web via OpenRouter.", WEB_SEARCH_P);
+            emit_schema(out_json_array, &first, "web_fetch", "Fetch text content from a URL.", WEB_FETCH_P);
+        }
     }
-    if (ctx && ctx->web_enabled) {
-        emit_schema(out_json_array, &first, "web_search", "Search web via OpenRouter.",
-                    "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}");
-        emit_schema(out_json_array, &first, "web_fetch", "Fetch text content from a URL.",
-                    "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}");
-    }
-    if (include_ptc) {
-        emit_schema(out_json_array, &first, "run_code", "Execute async Python 3 with await tools.<name>(args).",
-                    "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"code\"]}");
-    }
-    if (include_subagent) {
-        emit_schema(out_json_array, &first, "subagent", "Delegate a self-contained task to a subagent.",
-                    "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},\"prompt\":{\"type\":\"string\"}},\"required\":[\"task\"]}");
-    }
+    if (include_ptc || ptc_only) emit_schema(out_json_array, &first, "run_code", "Execute persistent async Python 3 (await tools.<name>(args); show output with inspect(...)).", RUN_CODE_P);
+    if (!ptc_only && include_subagent) emit_schema(out_json_array, &first, "subagent", "Delegate a self-contained task to a subagent.", SUBAGENT_P);
     buf_push_c(out_json_array, ']');
 }
 
-bool tools_path_join2(char *out, size_t cap, const char *a, const char *b) {
-    size_t la = strlen(a), lb = strlen(b);
-    if (la + 1 + lb >= cap) { if (cap) out[0] = '\0'; return false; }
-    memcpy(out, a, la); out[la] = '/'; memcpy(out + la + 1, b, lb + 1);
+static const char *py_param_type(const Json *prop) {
+    const char *t = json_str(prop, "type", "");
+    return !strcmp(t, "string") ? "str" : !strcmp(t, "integer") ? "int" : !strcmp(t, "number") ? "float"
+         : !strcmp(t, "boolean") ? "bool" : !strcmp(t, "array") ? "list" : !strcmp(t, "object") ? "dict" : "Any";
+}
+static bool is_req_param(const Json *req, const char *key) {
+    for (size_t i = 0; req && req->kind == J_ARR && key && i < req->u.arr.len; i++)
+        if (req->u.arr.items[i]->kind == J_STR && !strcmp(req->u.arr.items[i]->u.str.s, key)) return true;
+    return false;
+}
+static bool is_py_ident(const char *s) {
+    if (!s || (!isalpha((unsigned char)s[0]) && s[0] != '_')) return false;
+    for (size_t i = 1; s[i]; i++) if (!isalnum((unsigned char)s[i]) && s[i] != '_') return false;
     return true;
+}
+static void emit_ptc_sdk_sig(Buf *out, const char *name, const char *params_json) {
+    Arena a; arena_init(&a, 2048); bool ident = is_py_ident(name), first = true;
+    Json *p = (params_json && params_json[0]) ? json_parse(&a, params_json, strlen(params_json), NULL, 0) : NULL;
+    Json *props = json_get(p, "properties"), *req = json_get(p, "required");
+    if (ident) buf_printf(out, "async def %s(", name); else { buf_puts(out, "# await tools["); bs_jstr(out, name); buf_puts(out, "]("); }
+    for (int pass = 0; props && props->kind == J_OBJ && pass < 2; pass++)
+        for (size_t i = 0; i < props->u.obj.len; i++) {
+            const JsonKV *kv = &props->u.obj.items[i]; bool rq = is_req_param(req, kv->key);
+            if ((pass == 0) == rq) { buf_printf(out, "%s%s: %s%s", first ? "" : ", ", kv->key, py_param_type(kv->val), rq ? "" : " = None"); first = false; }
+        }
+    buf_puts(out, ident ? ") -> str" : ")");
+    Json *act = json_get(json_get(props, "action"), "enum");
+    if (act && act->kind == J_ARR && act->u.arr.len > 0) {
+        buf_puts(out, "  # action: "); bool af = true;
+        for (size_t i = 0; i < act->u.arr.len; i++) if (act->u.arr.items[i]->kind == J_STR) { buf_printf(out, "%s%s", af ? "" : "|", act->u.arr.items[i]->u.str.s); af = false; }
+    } else if (!strcmp(name, "read")) buf_puts(out, "  # alias: file_path; returns line-numbered text");
+    buf_push_c(out, '\n'); arena_free(&a);
+}
+void builtin_tool_ptc_sdk(const ToolContext *ctx, bool include_subagent, bool (*allow_fn)(const void *, const char *), const void *allow_ctx, Buf *out) {
+    if (!out) return;
+    buf_puts(out, "\nTool calling (PTC-only): only `run_code` is exposed as a tool. State persists across calls (top-level vars/imports stay alive; show values with `inspect(...)`). Call tools inside async Python 3 with `await tools.<name>(...)`:\n```python\n");
+    for (size_t i = 0; i < sizeof(CORE_SCHEMAS) / sizeof(CORE_SCHEMAS[0]); i++) if (!allow_fn || allow_fn(allow_ctx, CORE_SCHEMAS[i].name)) emit_ptc_sdk_sig(out, CORE_SCHEMAS[i].name, CORE_SCHEMAS[i].params);
+    if (ctx && ctx->web_enabled) { if (!allow_fn || allow_fn(allow_ctx, "web_search")) emit_ptc_sdk_sig(out, "web_search", WEB_SEARCH_P); if (!allow_fn || allow_fn(allow_ctx, "web_fetch")) emit_ptc_sdk_sig(out, "web_fetch", WEB_FETCH_P); }
+    if (include_subagent && (!allow_fn || allow_fn(allow_ctx, "subagent"))) emit_ptc_sdk_sig(out, "subagent", SUBAGENT_P);
+    for (size_t i = 0; ctx && i < ctx->n_mcp_tools; i++) if (!allow_fn || allow_fn(allow_ctx, ctx->mcp_tools[i].name)) emit_ptc_sdk_sig(out, ctx->mcp_tools[i].name, ctx->mcp_tools[i].schema_json);
+    buf_puts(out, "```\n");
 }
 
 int tools_resolve_and_check(const ToolContext *ctx, const char *raw, char *abs_out, size_t cap, Buf *out) {
@@ -180,7 +205,7 @@ static int tool_bash(ToolContext *ctx, const Json *args, Buf *out, bool *out_dec
     Buf cmd_out; buf_init(&cmd_out); int ec = 0; bool backgrounded = false; char bg_id[32] = "";
     int rc = run_sandboxed_cmd_bg(cmd, run_cwd, ctx->sandbox, eff_net, &ctx->hidden, (int)tmo,
                                   ctx->cancel_flag, ctx->bg_flag, ctx->bg_jobs, &backgrounded, bg_id, sizeof(bg_id), &cmd_out, &ec);
-    if (rc != 0) { buf_push(out, cmd_out.data, cmd_out.len); buf_free(&cmd_out); return -1; }
+    if (rc != 0) { if (cmd_out.len) buf_push(out, cmd_out.data, cmd_out.len); else buf_puts(out, "[bash failed to execute command]"); buf_free(&cmd_out); return -1; }
     if (backgrounded) {
         if (cmd_out.len) { buf_push(out, cmd_out.data, cmd_out.len); if (cmd_out.data[cmd_out.len - 1] != '\n') buf_push_c(out, '\n'); }
         buf_printf(out, "[moved to background as %s; inspect via bg_job or timer]", bg_id);
@@ -194,23 +219,17 @@ static int tool_bash(ToolContext *ctx, const Json *args, Buf *out, bool *out_dec
 
 static char *parse_fm_field(const char *md, const char *key) {
     if (!md || strncmp(md, "---", 3)) return NULL;
-    const char *p = md + 3;
-    while (*p == '\r' || *p == '\n') p++;
-    const char *end = strstr(p, "\n---");
-    if (!end) return NULL;
-    size_t kl = strlen(key);
-    while (p < end) {
+    const char *p = md + 3; while (*p == '\r' || *p == '\n') p++;
+    const char *end = strstr(p, "\n---"); if (!end) return NULL;
+    for (size_t kl = strlen(key); p < end; ) {
         const char *nl = strchr(p, '\n'), *lend = (nl && nl < end) ? nl : end;
         if ((size_t)(lend - p) > kl + 1 && !strncmp(p, key, kl) && p[kl] == ':') {
             const char *v = p + kl + 1, *ve = lend;
             while (v < ve && (*v == ' ' || *v == '\t')) v++;
             while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t' || ve[-1] == '\r')) ve--;
             if (ve - v >= 2 && ((v[0] == '\'' && ve[-1] == '\'') || (v[0] == '"' && ve[-1] == '"'))) { v++; ve--; }
-            char *res = (char *)malloc((size_t)(ve - v) + 1);
-            if (!res) abort();
-            memcpy(res, v, (size_t)(ve - v));
-            res[ve - v] = '\0';
-            return res;
+            char *res = (char *)malloc((size_t)(ve - v) + 1); if (!res) abort();
+            memcpy(res, v, (size_t)(ve - v)); res[ve - v] = '\0'; return res;
         }
         p = nl ? nl + 1 : end;
     }
@@ -218,33 +237,22 @@ static char *parse_fm_field(const char *md, const char *key) {
 }
 
 static void scan_skills_dir(const char *dir, SkillInfo **arr, size_t *n, size_t *cap) {
-    DIR *dp = opendir(dir);
-    if (!dp) return;
-    struct dirent *ent;
-    while ((ent = readdir(dp)) != NULL) {
+    DIR *dp = opendir(dir); if (!dp) return;
+    for (struct dirent *ent; (ent = readdir(dp)) != NULL; ) {
         if (ent->d_name[0] == '.') continue;
-        char sub[PATH_MAX], sm[PATH_MAX];
-        struct stat st;
-        if (!tools_path_join2(sub, sizeof(sub), dir, ent->d_name) ||
-            !tools_path_join2(sm, sizeof(sm), sub, "SKILL.md") ||
+        char sub[PATH_MAX], sm[PATH_MAX]; struct stat st;
+        if (!bs_path_join2(sub, sizeof(sub), dir, ent->d_name) || !bs_path_join2(sm, sizeof(sm), sub, "SKILL.md") ||
             stat(sm, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        Buf b; buf_init(&b);
-        if (read_file_buf(sm, 65536, &b) != 0) { buf_free(&b); continue; }
+        Buf b; buf_init(&b); if (read_file_buf(sm, 65536, &b) != 0) { buf_free(&b); continue; }
         char *name = parse_fm_field(b.data, "name");
         if (!name || !name[0]) { free(name); name = bs_strdup(ent->d_name); }
         bool dup = false;
         for (size_t i = 0; i < *n; i++) if (!strcmp((*arr)[i].name, name)) { dup = true; break; }
         if (!dup) {
             char *desc = parse_fm_field(b.data, "description");
-            if (*n >= *cap) {
-                *cap = *cap ? *cap * 2 : 16;
-                *arr = (SkillInfo *)realloc(*arr, *cap * sizeof(SkillInfo));
-                if (!*arr) abort();
-            }
+            if (*n >= *cap) { *cap = *cap ? *cap * 2 : 16; if (!(*arr = (SkillInfo *)realloc(*arr, *cap * sizeof(SkillInfo)))) abort(); }
             (*arr)[(*n)++] = (SkillInfo){ name, desc ? desc : bs_strdup(""), bs_strdup(sm) };
-        } else {
-            free(name);
-        }
+        } else free(name);
         buf_free(&b);
     }
     closedir(dp);
@@ -260,10 +268,10 @@ int discover_skills(const char *cwd, bool include_agents_skills, SkillInfo **out
     *out = NULL; *out_n = 0; size_t cap = 0;
     BsPaths bp; bs_paths_get(&bp);
     char d[PATH_MAX]; const char *c = (cwd && cwd[0]) ? cwd : ".";
-    if (tools_path_join2(d, sizeof(d), c, ".bs/skills")) scan_skills_dir(d, out, out_n, &cap);
-    if (include_agents_skills && tools_path_join2(d, sizeof(d), c, ".agents/skills")) scan_skills_dir(d, out, out_n, &cap);
-    if (tools_path_join2(d, sizeof(d), bp.bs_home, "skills")) scan_skills_dir(d, out, out_n, &cap);
-    if (include_agents_skills && tools_path_join2(d, sizeof(d), bp.home, ".agents/skills")) scan_skills_dir(d, out, out_n, &cap);
+    if (bs_path_join2(d, sizeof(d), c, ".bs/skills")) scan_skills_dir(d, out, out_n, &cap);
+    if (include_agents_skills && bs_path_join2(d, sizeof(d), c, ".agents/skills")) scan_skills_dir(d, out, out_n, &cap);
+    if (bs_path_join2(d, sizeof(d), bp.bs_home, "skills")) scan_skills_dir(d, out, out_n, &cap);
+    if (include_agents_skills && bs_path_join2(d, sizeof(d), bp.home, ".agents/skills")) scan_skills_dir(d, out, out_n, &cap);
     bool has_local = false;
     for (size_t i = 0; i < *out_n; i++) if (!strcmp((*out)[i].name, "bs-local")) has_local = true;
     if (!has_local) {
@@ -309,6 +317,16 @@ static int tool_skill(ToolContext *ctx, const Json *args, Buf *out) {
     return rc;
 }
 
+static void web_report_http_err(const char *tool, const char *target, int rc, const HttpResponse *resp, Buf *out) {
+    if (rc != 0) {
+        buf_printf(out, "%s transport error%s%s (connection/TLS failed or timed out)", tool, target ? " for " : "", target ? target : "");
+    } else {
+        size_t sn = (resp->body.data && resp->body.len) ? bs_utf8_trunc_len(resp->body.data, 300) : 0;
+        if (sn) buf_printf(out, "%s HTTP %d: %.*s", tool, resp->status, (int)sn, resp->body.data);
+        else buf_printf(out, "%s HTTP %d", tool, resp->status);
+    }
+}
+
 static int tool_web_search(ToolContext *ctx, const Json *args, Buf *out, bool *out_declined) {
     if (!ctx->web_enabled) { buf_puts(out, "web_search is disabled"); return -1; }
     const char *q = json_str(args, "query", NULL);
@@ -320,15 +338,15 @@ static int tool_web_search(ToolContext *ctx, const Json *args, Buf *out, bool *o
     char model[256]; size_t wl = strlen(wm);
     snprintf(model, sizeof(model), (wl >= 7 && !strcmp(wm + wl - 7, ":online")) ? "%s" : "%s:online", wm);
     Buf body; buf_init(&body);
-    buf_puts(&body, "{\"model\":"); tools_jstr_n(&body, model, strlen(model));
-    buf_puts(&body, ",\"messages\":[{\"role\":\"user\",\"content\":"); tools_jstr_n(&body, q, strlen(q)); buf_puts(&body, "}]}");
+    buf_puts(&body, "{\"model\":"); bs_jstr(&body, model);
+    buf_puts(&body, ",\"messages\":[{\"role\":\"user\",\"content\":"); bs_jstr(&body, q); buf_puts(&body, "}]}");
     char auth[512]; snprintf(auth, sizeof(auth), "Bearer %s", key); free(key);
     HttpHeader hdrs[2] = { { "Authorization", auth }, { "Content-Type", "application/json" } };
     HttpResponse resp;
     int rc = http_request("POST", BS_OPENROUTER_BASE "/chat/completions", hdrs, 2, body.data, body.len, NULL, 30000, &resp);
     buf_free(&body);
     if (rc != 0 || resp.status < 200 || resp.status >= 300) {
-        buf_printf(out, "web_search HTTP %d", resp.status); http_response_free(&resp); return -1;
+        web_report_http_err("web_search", NULL, rc, &resp, out); http_response_free(&resp); return -1;
     }
     Arena a; arena_init(&a, 8192);
     Json *root = json_parse(&a, resp.body.data ? resp.body.data : "", resp.body.len, NULL, 0);
@@ -346,13 +364,15 @@ static int tool_web_fetch(ToolContext *ctx, const Json *args, Buf *out, bool *ou
     if (!u || !u[0]) { buf_puts(out, "web_fetch requires url"); return -1; }
     if (tools_authorize(ctx, "web_fetch", u, u, "web_fetch", true, false, false, false, out, out_declined) != 0) return -1;
     HttpResponse resp;
-    if (http_request("GET", u, NULL, 0, NULL, 0, NULL, 15000, &resp) != 0 || resp.status < 200 || resp.status >= 300) {
-        buf_printf(out, "web_fetch HTTP %d", resp.status); http_response_free(&resp); return -1;
+    int rc = http_request("GET", u, NULL, 0, NULL, 0, NULL, 15000, &resp);
+    if (rc != 0 || resp.status < 200 || resp.status >= 300) {
+        web_report_http_err("web_fetch", u, rc, &resp, out); http_response_free(&resp); return -1;
     }
     const char *raw = resp.body.data ? resp.body.data : "";
+    bool trunc = false;
     if (resp.content_type && strcasestr(resp.content_type, "html")) {
         bool in_tag = false, skip = false, ws = true;
-        for (size_t i = 0; i < resp.body.len && out->len < WEB_FETCH_MAX; i++) {
+        for (size_t i = 0; i < resp.body.len; i++) {
             char c = raw[i];
             if (!in_tag && c == '<') {
                 in_tag = true;
@@ -360,13 +380,19 @@ static int tool_web_fetch(ToolContext *ctx, const Json *args, Buf *out, bool *ou
                 else if (i + 8 <= resp.body.len && (!strncasecmp(raw + i, "</script", 8) || !strncasecmp(raw + i, "</style", 7))) skip = false;
             } else if (in_tag) { if (c == '>') in_tag = false; }
             else if (!skip) {
-                if (isspace((unsigned char)c)) { if (!ws) { buf_push_c(out, c == '\n' ? '\n' : ' '); ws = true; } }
-                else { buf_push_c(out, c); ws = false; }
+                if (isspace((unsigned char)c)) {
+                    if (!ws) { if (out->len >= WEB_FETCH_MAX) { trunc = true; break; } buf_push_c(out, c == '\n' ? '\n' : ' '); ws = true; }
+                } else {
+                    if (out->len >= WEB_FETCH_MAX) { trunc = true; break; }
+                    buf_push_c(out, c); ws = false;
+                }
             }
         }
     } else if (resp.body.len) {
-        buf_push(out, raw, resp.body.len < WEB_FETCH_MAX ? resp.body.len : WEB_FETCH_MAX);
+        trunc = resp.body.len > WEB_FETCH_MAX;
+        buf_push(out, raw, trunc ? WEB_FETCH_MAX : resp.body.len);
     }
+    if (trunc) buf_puts(out, "\n... [truncated at 64 KB]");
     http_response_free(&resp);
     return 0;
 }
@@ -402,13 +428,13 @@ static int tool_bg_job(ToolContext *ctx, const Json *args, const char *args_json
     if (tools_check_deny(ctx, "bg_job", json_str(args, "action", ""), out) != 0) return -1;
     if (!ctx->bg_jobs) ctx->bg_jobs = bg_jobs_new();
     if (!ctx->bg_jobs) { buf_puts(out, "failed to initialize background job table"); return -1; }
-    return bg_job_tool_exec(ctx->bg_jobs, args_json, ctx->cancel_flag, out);
+    return bg_job_tool_exec_ex(ctx->bg_jobs, args_json, ctx->cancel_flag, ctx->bg_flag, ctx->sub_wake_cb, ctx->sub_wake_ctx, out);
 }
 
 static int tool_timer(ToolContext *ctx, const char *args_json, Buf *out) {
     if (tools_check_deny(ctx, "timer", "", out) != 0) return -1;
     if (!ctx->bg_jobs) ctx->bg_jobs = bg_jobs_new();
-    return timer_tool_exec(ctx->bg_jobs, args_json, ctx->cancel_flag, out);
+    return timer_tool_exec_ex(ctx->bg_jobs, args_json, ctx->cancel_flag, ctx->bg_flag, ctx->sub_wake_cb, ctx->sub_wake_ctx, out);
 }
 
 static int tools_chat_search(ToolContext *ctx, const Json *args, Buf *out) {
@@ -430,21 +456,13 @@ int run_builtin_tool(ToolContext *ctx, const char *name, const char *args_json, 
     if (out_declined) *out_declined = false;
     if (!ctx || !name || !out) return -1;
     buf_clear(out);
-    const char *norm = name;
-    if (!strcmp(name, "str_replace") || !strcmp(name, "str_replace_editor")) norm = "edit";
-    else if (!strcmp(name, "shell") || !strcmp(name, "run_command")) norm = "bash";
-    else if (!strcmp(name, "ls")) norm = "list_dir";
-
-    Arena a; arena_init(&a, 8192);
-    char jerr[128] = { 0 };
+    const char *norm = (!strcmp(name, "str_replace") || !strcmp(name, "str_replace_editor")) ? "edit"
+                     : (!strcmp(name, "shell") || !strcmp(name, "run_command")) ? "bash"
+                     : !strcmp(name, "ls") ? "list_dir" : name;
+    Arena a; arena_init(&a, 8192); char jerr[128] = { 0 };
     const char *js = (args_json && args_json[0]) ? args_json : "{}";
     Json *args = json_parse(&a, js, strlen(js), jerr, sizeof(jerr));
-    if (!args || args->kind != J_OBJ) {
-        buf_printf(out, "invalid JSON: %s", jerr[0] ? jerr : "object expected");
-        arena_free(&a);
-        return -1;
-    }
-
+    if (!args || args->kind != J_OBJ) { buf_printf(out, "invalid JSON: %s", jerr[0] ? jerr : "object expected"); arena_free(&a); return -1; }
     int rc = -1;
     if (!strcmp(norm, "read")) rc = tools_read(ctx, args, out);
     else if (!strcmp(norm, "write")) rc = tools_write(ctx, args, out, out_declined);
@@ -457,12 +475,7 @@ int run_builtin_tool(ToolContext *ctx, const char *name, const char *args_json, 
     else if (!strcmp(norm, "todo_write")) {
         Json *todos = json_get(args, "todos");
         if (!todos || todos->kind != J_ARR) buf_puts(out, "todo_write requires todos array");
-        else {
-            Buf s; buf_init(&s); json_write(&s, todos);
-            free(ctx->todos_json); ctx->todos_json = buf_take(&s, NULL);
-            buf_printf(out, "updated %zu todo item(s)", todos->u.arr.len);
-            rc = 0;
-        }
+        else { Buf s; buf_init(&s); json_write(&s, todos); free(ctx->todos_json); ctx->todos_json = buf_take(&s, NULL); buf_printf(out, "updated %zu todo item(s)", todos->u.arr.len); rc = 0; }
     } else if (!strcmp(norm, "skill")) rc = tool_skill(ctx, args, out);
     else if (!strcmp(norm, "web_search")) rc = tool_web_search(ctx, args, out, out_declined);
     else if (!strcmp(norm, "web_fetch")) rc = tool_web_fetch(ctx, args, out, out_declined);
@@ -473,7 +486,5 @@ int run_builtin_tool(ToolContext *ctx, const char *name, const char *args_json, 
     else if (!strcmp(norm, "timer")) rc = tool_timer(ctx, js, out);
     else if (!strcmp(norm, "chat_search")) rc = tools_chat_search(ctx, args, out);
     else buf_printf(out, "unknown tool %s", norm);
-
-    arena_free(&a);
-    return rc;
+    arena_free(&a); return rc;
 }

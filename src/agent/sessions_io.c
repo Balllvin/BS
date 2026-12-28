@@ -54,42 +54,14 @@ static int lock_session_file_dir(const char *session_file) {
 
 static void unlock_session_dir(int fd) { if (fd >= 0) { flock(fd, LOCK_UN); close(fd); } }
 
-static int write_all_fd(int fd, const void *data, size_t len) {
-    const char *p = (const char *)data;
-    for (size_t off = 0; off < len; ) {
-        ssize_t w = write(fd, p + off, len - off);
-        if (w < 0) { if (errno == EINTR) continue; return -1; }
-        off += (size_t)w;
-    }
-    return 0;
-}
-
 /* ---------- Root, Project Key & Log File Discovery ---------- */
-
-void bs_sess_resolve_harness_dir(const BsPaths *p, bool allow_env, char *out, size_t cap) {
-    const char *hh = allow_env ? getenv("BS_HARNESS_HOME") : NULL;
-    if (hh && *hh) { snprintf(out, cap, "%s", hh); return; }
-    const char *bh = getenv("BS_HOME"); char *t = bh ? bs_strdup(bh) : NULL;
-    if (t) {
-        trim_ascii(t); bool set = (*t != '\0'); free(t);
-        if (set) {
-            char def_bs[PATH_MAX + 16], nc[PATH_MAX], nd[PATH_MAX];
-            snprintf(def_bs, sizeof(def_bs), "%s/.bs", p->home);
-            bs_sess_norm_path(p->bs_home, nc, sizeof(nc));
-            bs_sess_norm_path(def_bs, nd, sizeof(nd));
-            if (strcmp(nc, nd) != 0) { snprintf(out, cap, "%s", p->harness_home); return; }
-        }
-    }
-    snprintf(out, cap, "%s/.dsh", p->home[0] ? p->home : ".");
-}
 
 void sessions_root(char *out, size_t cap) {
     if (!out || cap == 0) return;
     const char *es = getenv("BS_SESSION_STORE"); char *t = es ? bs_strdup(es) : NULL;
     if (t) { trim_ascii(t); if (*t) { snprintf(out, cap, "%s", t); free(t); return; } free(t); }
-    BsPaths p; bs_paths_get(&p); char hdir[PATH_MAX + 16];
-    bs_sess_resolve_harness_dir(&p, false, hdir, sizeof(hdir));
-    snprintf(out, cap, "%s/sessions", hdir);
+    BsPaths p; bs_paths_get(&p);
+    snprintf(out, cap, "%s", p.sessions_dir);
 }
 
 static uint32_t next_utf8_cp(const unsigned char **sp) {
@@ -213,18 +185,13 @@ static void resolve_mode_preset_policy(const char *mode_str, const char **preset
     }
 }
 
-void bs_sess_json_str_kv(Buf *b, const char *k, const char *v, bool comma) {
-    if (comma) buf_push_c(b, ',');
-    buf_printf(b, "\"%s\":\"", k);
-    const char *s = v ? v : ""; json_escape_append(b, s, strlen(s)); buf_push_c(b, '"');
-}
 
 static void f1_event(Buf *b, const char *type, int seq, uint64_t ts,
                      const char *k1, const char *v1, const char *k2, const char *v2) {
-    buf_push_c(b, '{'); bs_sess_json_str_kv(b, "type", type, false);
+    buf_push_c(b, '{'); bs_jkv_str(b, false, "type", type);
     buf_printf(b, ",\"seq\":%d,\"time\":%llu,\"data\":{", seq, (unsigned long long)ts);
-    bs_sess_json_str_kv(b, k1, v1, false);
-    if (k2) bs_sess_json_str_kv(b, k2, v2, true);
+    bs_jkv_str(b, false, k1, v1);
+    if (k2) bs_jkv_str(b, true, k2, v2);
     buf_puts(b, "}}\n");
 }
 
@@ -247,11 +214,11 @@ int session_create_file(const char *id, const char *cwd, const char *provider,
     uint64_t ts = now_ms();
     bool is_sub = (origin && strcmp(origin, "subagent") == 0) || (parent_id && *parent_id);
     buf_puts(&f0, "{\"type\":\"session\",\"version\":4");
-    bs_sess_json_str_kv(&f0, "id", id, true); buf_printf(&f0, ",\"createdAt\":%llu", (unsigned long long)ts);
-    bs_sess_json_str_kv(&f0, "cwd", cwd_s, true);
+    bs_jkv_str(&f0, true, "id", id); buf_printf(&f0, ",\"createdAt\":%llu", (unsigned long long)ts);
+    bs_jkv_str(&f0, true, "cwd", cwd_s);
     if (is_sub) {
         buf_puts(&f0, ",\"origin\":\"subagent\"");
-        bs_sess_json_str_kv(&f0, "parentSession", parent_id ? parent_id : "", true);
+        bs_jkv_str(&f0, true, "parentSession", parent_id ? parent_id : "");
     } else {
         buf_puts(&f0, ",\"isSeeded\":false");
     }
@@ -313,7 +280,7 @@ int session_append_event(const char *session_file, uint64_t seq, const char *typ
     if (lfd < 0) return -1;
 
     Buf line, payload; buf_init(&line); buf_init(&payload);
-    buf_push_c(&line, '{'); bs_sess_json_str_kv(&line, "type", type, false);
+    buf_push_c(&line, '{'); bs_jkv_str(&line, false, "type", type);
     buf_printf(&line, ",\"seq\":%llu,\"time\":%llu,\"data\":%s}\n", (unsigned long long)seq,
                (unsigned long long)now_ms(), (data_json && *data_json) ? data_json : "{}");
 
@@ -324,7 +291,7 @@ int session_append_event(const char *session_file, uint64_t seq, const char *typ
     if (rc == 0) {
         struct stat st; uint64_t prev_size = (stat(session_file, &st) == 0) ? (uint64_t)st.st_size : 0;
         int fd = open(session_file, O_WRONLY | O_CREAT | O_APPEND, 0600);
-        if (fd < 0 || write_all_fd(fd, payload.data, payload.len) < 0 || fsync(fd) < 0) rc = -1;
+        if (fd < 0 || bs_write_all_fd(fd, payload.data, payload.len) < 0 || fsync(fd) < 0) rc = -1;
         if (fd >= 0) close(fd);
         char idx[PATH_MAX + 8];
         if (rc == 0 && use_zstd && snprintf(idx, sizeof(idx), "%s.idx", session_file) < (int)sizeof(idx) &&
@@ -332,7 +299,7 @@ int session_append_event(const char *session_file, uint64_t seq, const char *typ
             unsigned char rec[TRACE_IDX_BYTES];
             put_le(rec, prev_size, 8); put_le(rec + 8, (uint32_t)payload.len, 4); put_le(rec + 12, (uint32_t)seq, 4);
             int ifd = open(idx, O_WRONLY | O_APPEND, 0600);
-            if (ifd >= 0) { (void)write_all_fd(ifd, rec, sizeof(rec)); (void)fsync(ifd); close(ifd); }
+            if (ifd >= 0) { (void)bs_write_all_fd(ifd, rec, sizeof(rec)); (void)fsync(ifd); close(ifd); }
         }
     }
     unlock_session_dir(lfd); buf_free(&line); buf_free(&payload);
@@ -459,19 +426,19 @@ int session_delete(const char *id, const char *cwd) {
 
 void bs_disk_usage_report(bool as_json, Buf *out) {
     if (!out) return;
-    BsPaths p; bs_paths_get(&p); char sroot[PATH_MAX], hdir[PATH_MAX + 16];
-    sessions_root(sroot, sizeof(sroot)); bs_sess_resolve_harness_dir(&p, true, hdir, sizeof(hdir));
-    const char *areas[7] = { "sessions", "session cache", "worktrees", "logs", "cache", "skills", "total" };
-    const char *bases[7] = { sroot, hdir, p.bs_home, p.logs_dir, p.bs_home, p.bs_home, p.bs_home };
-    const char *subs[7]  = { NULL, "/storages", "/worktrees", NULL, "/cache", "/skills", NULL };
+    BsPaths p; bs_paths_get(&p); char sroot[PATH_MAX];
+    sessions_root(sroot, sizeof(sroot));
+    const char *areas[6] = { "sessions", "worktrees", "logs", "cache", "skills", "total" };
+    const char *bases[6] = { sroot, p.bs_home, p.logs_dir, p.bs_home, p.bs_home, p.bs_home };
+    const char *subs[6]  = { NULL, "/worktrees", NULL, "/cache", "/skills", NULL };
     if (as_json) buf_push_c(out, '[');
-    for (size_t i = 0; i < 7; i++) {
+    for (size_t i = 0; i < 6; i++) {
         char pbuf[PATH_MAX + 32];
         const char *path = subs[i] ? (snprintf(pbuf, sizeof(pbuf), "%s%s", bases[i], subs[i]), pbuf) : bases[i];
         uint64_t bytes = walk_path_tree(path, false);
         if (as_json) {
             if (i > 0) buf_push_c(out, ',');
-            buf_push_c(out, '{'); bs_sess_json_str_kv(out, "area", areas[i], false); bs_sess_json_str_kv(out, "path", path, true);
+            buf_push_c(out, '{'); bs_jkv_str(out, false, "area", areas[i]); bs_jkv_str(out, true, "path", path);
             buf_printf(out, ",\"bytes\":%llu}", (unsigned long long)bytes);
         } else buf_printf(out, "%-14s %12llu  %s\n", areas[i], (unsigned long long)bytes, path);
     }

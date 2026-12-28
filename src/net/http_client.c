@@ -38,18 +38,15 @@ static int parse_url(const char *url, ParsedUrl *out) {
         if (pv == 0) return -1;
         out->port = (uint16_t)pv;
     }
-    if (out->port != (out->is_https ? 443 : 80))
-        snprintf(out->host_header, sizeof(out->host_header), is_ipv6 ? "[%s]:%u" : "%s:%u", out->host, (unsigned)out->port);
-    else
-        snprintf(out->host_header, sizeof(out->host_header), is_ipv6 ? "[%s]" : "%s", out->host);
+    if (out->port != (out->is_https ? 443 : 80)) snprintf(out->host_header, sizeof(out->host_header), is_ipv6 ? "[%s]:%u" : "%s:%u", out->host, (unsigned)out->port);
+    else snprintf(out->host_header, sizeof(out->host_header), is_ipv6 ? "[%s]" : "%s", out->host);
 
     size_t plen = (size_t)(path_end - auth_end);
-    if (plen == 0) { strcpy(out->path, "/"); }
+    if (plen == 0) strcpy(out->path, "/");
     else {
-        size_t need_slash = (*auth_end == '?') ? 1 : 0;
-        if (need_slash + plen >= sizeof(out->path)) return -1;
-        if (need_slash) out->path[0] = '/';
-        memcpy(out->path + need_slash, auth_end, plen);
+        size_t ns = (*auth_end == '?') ? 1 : 0; if (ns + plen >= sizeof(out->path)) return -1;
+        if (ns) { out->path[0] = '/'; }
+        memcpy(out->path + ns, auth_end, plen);
     }
     return 0;
 }
@@ -70,22 +67,19 @@ static int resolve_redirect_url(const ParsedUrl *cur, const char *loc, Buf *out)
         for (size_t i = plen; i > 0; i--) if (cur->path[i - 1] == '/') { dir_len = i; break; }
         plen = dir_len;
     }
-    buf_push(out, cur->path, plen);
-    buf_puts(out, loc);
-    return 0;
+    buf_push(out, cur->path, plen); buf_puts(out, loc); return 0;
 }
 
 /* ---------- HTTP/1.1 Framing & Streaming ---------- */
 
-typedef struct { int status; bool has_content_length, is_chunked, conn_close; uint64_t content_length; char *content_type, *location; } ParsedHead;
-static void parsed_head_free(ParsedHead *h) { if (h) { free(h->content_type); free(h->location); memset(h, 0, sizeof(*h)); } }
-
-static void rx_consume(Buf *rx, size_t n) {
-    if (n >= rx->len) { rx->len = 0; if (rx->data) rx->data[0] = '\0'; return; }
-    memmove(rx->data, rx->data + n, rx->len - n);
-    rx->len -= n; rx->data[rx->len] = '\0';
+typedef struct { int status, retry_after_ms; bool has_content_length, is_chunked, conn_close; uint64_t content_length; char *content_type, *location, *mcp_session_id; } ParsedHead;
+static void parsed_head_free(ParsedHead *h) { if (h) { free(h->content_type); free(h->location); free(h->mcp_session_id); memset(h, 0, sizeof(*h)); } }
+static bool parse_nonneg_i64(const char *s, size_t n, int64_t *out) {
+    if (!n) return false;
+    int64_t v = 0;
+    for (size_t i = 0; i < n; i++) { if (!isdigit((unsigned char)s[i])) return false; if (v < 1000000000LL) v = v * 10 + (s[i] - '0'); }
+    *out = v; return true;
 }
-
 #define HDR_IS(p, nl, lit) ((nl) == sizeof(lit) - 1 && strncasecmp((p), (lit), sizeof(lit) - 1) == 0)
 
 static int parse_http_head_block(const char *block, size_t len, ParsedHead *out) {
@@ -117,19 +111,17 @@ static int parse_http_head_block(const char *block, size_t len, ParsedHead *out)
         memcpy(vbuf, val, cn); vbuf[cn] = '\0';
         if (HDR_IS(p, nl, "Content-Length")) {
             uint64_t cl = 0; bool ok = (vl > 0);
-            for (size_t i = 0; i < vl && ok; i++)
-                if (!isdigit((unsigned char)val[i]) || cl > (UINT64_MAX - 9) / 10) ok = false;
-                else cl = cl * 10 + (uint64_t)(val[i] - '0');
+            for (size_t i = 0; i < vl && ok; i++) { if (!isdigit((unsigned char)val[i]) || cl > (UINT64_MAX - 9) / 10) ok = false; else cl = cl * 10 + (uint64_t)(val[i] - '0'); }
             if (ok) { out->has_content_length = true; out->content_length = cl; }
-        } else if (HDR_IS(p, nl, "Transfer-Encoding")) {
-            if (strcasestr(vbuf, "chunked")) out->is_chunked = true;
-        } else if (HDR_IS(p, nl, "Connection")) {
-            if (strcasestr(vbuf, "close")) out->conn_close = true;
-            else if (strcasestr(vbuf, "keep-alive")) out->conn_close = false;
-        } else if (HDR_IS(p, nl, "Content-Type") || HDR_IS(p, nl, "Location")) {
-            char **dst = HDR_IS(p, nl, "Location") ? &out->location : &out->content_type;
-            free(*dst);
-            if ((*dst = malloc(vl + 1))) { memcpy(*dst, val, vl); (*dst)[vl] = '\0'; }
+        } else if (HDR_IS(p, nl, "Transfer-Encoding")) { if (strcasestr(vbuf, "chunked")) out->is_chunked = true;
+        } else if (HDR_IS(p, nl, "Connection")) { if (strcasestr(vbuf, "close")) out->conn_close = true; else if (strcasestr(vbuf, "keep-alive")) out->conn_close = false;
+        } else if (HDR_IS(p, nl, "Content-Type") || HDR_IS(p, nl, "Location") || (HDR_IS(p, nl, "Mcp-Session-Id") && vl > 0)) {
+            char **dst = HDR_IS(p, nl, "Location") ? &out->location : HDR_IS(p, nl, "Content-Type") ? &out->content_type : &out->mcp_session_id;
+            free(*dst); if ((*dst = malloc(vl + 1))) { memcpy(*dst, val, vl); (*dst)[vl] = '\0'; }
+        } else if (HDR_IS(p, nl, "Retry-After-Ms")) {
+            int64_t ms = 0; if (parse_nonneg_i64(val, vl, &ms)) out->retry_after_ms = (ms > 60000) ? 60000 : (int)ms;
+        } else if (HDR_IS(p, nl, "Retry-After") && out->retry_after_ms == 0) {
+            int64_t sec = 0; if (parse_nonneg_i64(val, vl, &sec)) out->retry_after_ms = (sec >= 60) ? 60000 : (int)(sec * 1000);
         }
     }
     if (out->is_chunked) { out->has_content_length = false; out->content_length = 0; }
@@ -162,7 +154,7 @@ static int http_read_headers(NetHttpConn *c, Buf *rx, int timeout_ms, volatile s
         ssize_t hend = rx_read_until(c, rx, NET_HTTP_MAX_HEADER_BYTES, timeout_ms, cancel, true, &sep);
         if (hend < 0) return (int)hend;
         if (parse_http_head_block(rx->data, (size_t)hend, out) != 0) return -1;
-        rx_consume(rx, (size_t)hend + sep);
+        buf_consume(rx, (size_t)hend + sep);
         if (out->status < 100 || out->status >= 200 || out->status == 101) return 0;
         parsed_head_free(out);
     }
@@ -175,7 +167,7 @@ static int stream_body_bytes(NetHttpConn *c, Buf *rx, uint64_t rem, bool until_e
         if (rx->len > 0) {
             size_t take = (!until_eof && rem < (uint64_t)rx->len) ? (size_t)rem : rx->len;
             int crc = cb(rx->data, take, ctx);
-            rx_consume(rx, take);
+            buf_consume(rx, take);
             if (!until_eof) rem -= take;
             if (crc != 0) return crc;
             continue;
@@ -212,13 +204,13 @@ static int stream_chunked_body(NetHttpConn *c, Buf *rx, int timeout_ms,
             if (d >= 16 || chunk_rem > (UINT64_MAX - d) / 16) return -1;
             chunk_rem = chunk_rem * 16 + d;
         }
-        rx_consume(rx, (size_t)ll + 1);
+        buf_consume(rx, (size_t)ll + 1);
         if (chunk_rem == 0) {
             for (;;) {
                 ssize_t tl = rx_read_until(c, rx, NET_HTTP_MAX_HEADER_BYTES, timeout_ms, cancel, false, &sep);
                 if (tl < 0) return (int)tl;
                 bool blank = (tl == 0 || (tl == 1 && rx->data[0] == '\r'));
-                rx_consume(rx, (size_t)tl + 1);
+                buf_consume(rx, (size_t)tl + 1);
                 if (blank) return 0;
             }
         }
@@ -226,7 +218,7 @@ static int stream_chunked_body(NetHttpConn *c, Buf *rx, int timeout_ms,
         if (drc != 0) return drc;
         ssize_t crlf_l = rx_read_until(c, rx, 16, timeout_ms, cancel, false, &sep);
         if (crlf_l < 0 || crlf_l > 1 || (crlf_l == 1 && rx->data[0] != '\r')) return -1;
-        rx_consume(rx, (size_t)crlf_l + 1);
+        buf_consume(rx, (size_t)crlf_l + 1);
     }
 }
 
@@ -246,10 +238,7 @@ typedef struct { NetHttpConn conn; Buf rx; ParsedHead head; char method[32]; } H
 
 static int buf_sink_cb(const char *data, size_t len, void *ctx) {
     BufSinkCtx *s = (BufSinkCtx *)ctx;
-    if (s->buf) {
-        if (s->buf->len + len > s->max_bytes) return -1;
-        buf_push(s->buf, data, len);
-    }
+    if (s->buf) { if (s->buf->len + len > s->max_bytes) return -1; buf_push(s->buf, data, len); }
     return 0;
 }
 
@@ -299,18 +288,28 @@ static int http_open_and_send(const char *method, const char *url, const HttpHea
         if (redir == 0) memcpy(init_host, u.host, sizeof(init_host));
         build_http_request(&u, x->method, headers, n_headers, cur_body, cur_blen,
                            strcasecmp(u.host, init_host) != 0, strip_ct, &req);
-        int rrc = -1;
-        for (int attempt = 0; attempt < 2; attempt++) {
-            if (net_conn_open(u.host, u.port, u.is_https, pin_norm, timeout_ms, &x->conn) != 0) break;
+        int rrc = -1, pooled_tries = 0, fresh_tries = 0;
+        for (;;) {
+            if (cancel && *cancel) { rrc = -2; break; }
+            int orc = net_conn_open_c(u.host, u.port, u.is_https, pin_norm, timeout_ms, cancel, &x->conn);
+            if (orc != 0) { rrc = (orc == -2) ? -2 : -1; break; }
             bool pooled = x->conn.from_pool;
-            if (net_io_write_all(x->conn.fd, x->conn.ssl, req.data, req.len, timeout_ms) == 0) {
+            uint64_t t0 = now_mono_ms();
+            int wrc = net_io_write_all_c(x->conn.fd, x->conn.ssl, req.data, req.len, timeout_ms, cancel);
+            int hrc = -1;
+            if (wrc == 0) {
                 buf_clear(&x->rx);
-                int hrc = http_read_headers(&x->conn, &x->rx, timeout_ms, cancel, &x->head);
+                hrc = http_read_headers(&x->conn, &x->rx, timeout_ms, cancel, &x->head);
                 if (hrc == 0) { if (x->head.conn_close) x->conn.keep_alive = false; rrc = 0; break; }
                 if (hrc == -2) { net_conn_close(&x->conn); rrc = -2; break; }
-            }
+            } else if (wrc == -2) { net_conn_close(&x->conn); rrc = -2; break; }
+            bool idemp = !strcasecmp(x->method, "GET") || !strcasecmp(x->method, "HEAD") || !strcasecmp(x->method, "OPTIONS");
+            bool fast_empty = (wrc != 0) || (x->rx.len == 0 && (now_mono_ms() - t0) < 5000ULL);
             net_conn_close(&x->conn);
-            if (!pooled) break;
+            if (cancel && *cancel) { rrc = -2; break; }
+            if (pooled) { if (fast_empty && ++pooled_tries <= 4) continue; }
+            else if ((wrc != 0 || (idemp && fast_empty)) && ++fresh_tries < 2) continue;
+            break;
         }
         if (rrc != 0) break;
 
@@ -335,15 +334,15 @@ static int http_open_and_send(const char *method, const char *url, const HttpHea
         }
         res = 0; break;
     }
-    buf_free(&req); buf_free(&cur_url);
-    return res;
+    buf_free(&req); buf_free(&cur_url); return res;
 }
 
 /* ---------- Public HTTP APIs ---------- */
 
 void http_response_free(HttpResponse *r) {
     if (!r) return;
-    free(r->content_type); free(r->location); r->content_type = r->location = NULL; buf_free(&r->body); r->status = 0;
+    free(r->content_type); free(r->location); free(r->mcp_session_id);
+    r->content_type = r->location = r->mcp_session_id = NULL; buf_free(&r->body); r->status = r->retry_after_ms = 0;
 }
 
 int http_request(const char *method, const char *url, const HttpHeader *headers, size_t n_headers,
@@ -360,13 +359,12 @@ int http_request(const char *method, const char *url, const HttpHeader *headers,
         ok = !(x.head.has_content_length && x.head.content_length > NET_HTTP_MAX_BODY_BYTES) &&
              http_read_chunked_or_len(&x.conn, &x.head, x.method, &x.rx, eff_to, NULL, buf_sink_cb, &sink) == 0;
         if (ok) {
-            out->status = x.head.status;
-            out->content_type = x.head.content_type; out->location = x.head.location;
-            x.head.content_type = x.head.location = NULL; rc = 0;
+            out->status = x.head.status; out->retry_after_ms = x.head.retry_after_ms;
+            out->content_type = x.head.content_type; out->location = x.head.location; out->mcp_session_id = x.head.mcp_session_id;
+            x.head.content_type = x.head.location = x.head.mcp_session_id = NULL; rc = 0;
         } else { http_response_free(out); buf_init(&out->body); }
     }
-    http_xfer_end(&x, ok);
-    return rc;
+    http_xfer_end(&x, ok); return rc;
 }
 
 typedef struct { Buf line, event_name, data_buf; size_t rx_off; bool has_data; http_sse_cb cb; void *ctx; } SseParser;
@@ -397,24 +395,23 @@ static int sse_process_line(SseParser *p, const char *line, size_t len) {
 
 static void sse_compact_rx(SseParser *p) {
     if (p->rx_off >= p->line.len) { buf_clear(&p->line); p->rx_off = 0; }
-    else if (p->rx_off >= 4096) { rx_consume(&p->line, p->rx_off); p->rx_off = 0; }
+    else if (p->rx_off >= 4096) { buf_consume(&p->line, p->rx_off); p->rx_off = 0; }
 }
 static int sse_chunk_cb(const char *data, size_t len, void *ctx) {
     SseParser *p = (SseParser *)ctx; buf_push(&p->line, data, len); size_t start = p->rx_off;
-    for (size_t i = start; i < p->line.len; i++) {
-        if (p->line.data[i] == '\n') {
-            int rc = sse_process_line(p, p->line.data + start, i - start); start = i + 1;
-            if (rc != 0) { p->rx_off = start; sse_compact_rx(p); return rc; }
-        }
+    for (size_t i = start; i < p->line.len; i++) if (p->line.data[i] == '\n') {
+        int rc = sse_process_line(p, p->line.data + start, i - start); start = i + 1;
+        if (rc != 0) { p->rx_off = start; sse_compact_rx(p); return rc; }
     }
     p->rx_off = start; sse_compact_rx(p); return 0;
 }
 
 int http_stream_sse(const char *method, const char *url, const HttpHeader *headers, size_t n_headers,
                     const void *body, size_t body_len, const char *pin_fp_hex, int timeout_ms,
-                    volatile sig_atomic_t *cancel, int *out_status, Buf *out_err_body,
-                    http_sse_cb cb, void *ctx) {
+                    volatile sig_atomic_t *cancel, int *out_status, int *out_retry_after_ms,
+                    Buf *out_err_body, http_sse_cb cb, void *ctx) {
     if (out_status) *out_status = 0;
+    if (out_retry_after_ms) *out_retry_after_ms = 0;
     if (out_err_body) buf_clear(out_err_body);
     char pin_norm[65];
     if (!method || !url || !cb || !net_normalize_pin_hex(pin_fp_hex, pin_norm)) return -1;
@@ -422,6 +419,7 @@ int http_stream_sse(const char *method, const char *url, const HttpHeader *heade
     HttpXfer x; int final_rc = -1; bool rel = false;
     if (http_open_and_send(method, url, headers, n_headers, body, body_len, pin_norm, timeout_ms, cancel, &x) == 0) {
         if (out_status) *out_status = x.head.status;
+        if (out_retry_after_ms) *out_retry_after_ms = x.head.retry_after_ms;
         if (x.head.status < 200 || x.head.status >= 300) {
             BufSinkCtx esink = { out_err_body, NET_HTTP_MAX_BODY_BYTES };
             rel = (http_read_chunked_or_len(&x.conn, &x.head, x.method, &x.rx, timeout_ms, cancel, buf_sink_cb, &esink) == 0);
@@ -431,26 +429,22 @@ int http_stream_sse(const char *method, const char *url, const HttpHeader *heade
             buf_init(&parser.line); buf_init(&parser.event_name); buf_init(&parser.data_buf);
             int src = http_read_chunked_or_len(&x.conn, &x.head, x.method, &x.rx, timeout_ms, cancel, sse_chunk_cb, &parser);
             if (src == 0) {
+                int trc = 0;
                 if (parser.line.len > parser.rx_off)
-                    (void)sse_process_line(&parser, parser.line.data + parser.rx_off, parser.line.len - parser.rx_off);
-                (void)sse_dispatch_block(&parser); rel = true; final_rc = 0;
+                    trc = sse_process_line(&parser, parser.line.data + parser.rx_off, parser.line.len - parser.rx_off);
+                if (trc == 0) trc = sse_dispatch_block(&parser);
+                rel = (trc == 0); final_rc = (trc < 0) ? -1 : 0;
             } else if (src == 1) final_rc = 0;
             buf_free(&parser.line); buf_free(&parser.event_name); buf_free(&parser.data_buf);
         }
     }
-    http_xfer_end(&x, rel);
-    return final_rc;
+    http_xfer_end(&x, rel); return final_rc;
 }
 
 typedef struct { int fd; uint64_t total; } FileSinkCtx;
 static int file_sink_cb(const char *data, size_t len, void *ctx) {
-    FileSinkCtx *s = (FileSinkCtx *)ctx;
-    for (size_t off = 0; off < len; ) {
-        ssize_t w = write(s->fd, data + off, len - off);
-        if (w < 0) { if (errno == EINTR) continue; return -1; }
-        off += (size_t)w; s->total += (uint64_t)w;
-    }
-    return 0;
+    FileSinkCtx *s = (FileSinkCtx *)ctx; if (bs_write_all_fd(s->fd, data, len) != 0) return -1;
+    s->total += (uint64_t)len; return 0;
 }
 
 int http_download_file(const char *url, const HttpHeader *headers, size_t n_headers,
@@ -482,6 +476,5 @@ int http_download_file(const char *url, const HttpHeader *headers, size_t n_head
             } else unlink(tmp_path);
         }
     }
-    http_xfer_end(&x, rel);
-    return final_rc;
+    http_xfer_end(&x, rel); return final_rc;
 }

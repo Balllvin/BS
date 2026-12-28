@@ -7,17 +7,6 @@
 typedef struct { pid_t pid; uint16_t port; } TunChild;
 typedef struct { TunChild *items; size_t n; } TunnelMgr;
 
-void peers_buf_jstr(Buf *b, const char *s) {
-    buf_push_c(b, '"');
-    json_escape_append(b, s ? s : "", s ? strlen(s) : 0);
-    buf_push_c(b, '"');
-}
-
-void peers_buf_jstr_or_null(Buf *b, const char *s) {
-    if (s && *s) peers_buf_jstr(b, s);
-    else buf_puts(b, "null");
-}
-
 bool peers_valid_peer_name(const char *s) {
     if (!s || !*s || strlen(s) > 32 || s[0] == '-') return false;
     for (; *s; s++) if (!isalnum((unsigned char)*s) && *s != '-' && *s != '_' && *s != '.') return false;
@@ -29,16 +18,6 @@ bool peers_valid_ssh_host(const char *s) {
     for (const unsigned char *p = (const unsigned char *)s; *p; p++)
         if (isspace(*p) || iscntrl(*p) || strchr(";|&`$", *p)) return false;
     return true;
-}
-
-Json *peers_read_json_obj(Arena *a, const char *path, size_t max_b) {
-    Buf raw; buf_init(&raw); Json *res = NULL; char err[64];
-    if (!read_file_buf(path, max_b, &raw) && raw.len) {
-        Json *j = json_parse(a, raw.data, raw.len, err, sizeof(err));
-        if (j && j->kind == J_OBJ) res = j;
-    }
-    buf_free(&raw);
-    return res;
 }
 
 static void ssh_ctrl_opt(Buf *out) {
@@ -58,29 +37,34 @@ int peers_run_proc_io(char *const argv[], const void *in_d, size_t in_l, int to_
     pid_t pid = fork();
     if (pid < 0) { close(p_out[0]); close(p_out[1]); close(p_err[0]); close(p_err[1]); if (in_d) { close(p_in[0]); close(p_in[1]); } return -1; }
     if (!pid) {
+        (void)setpgid(0, 0); signal(SIGPIPE, SIG_DFL);
         if (in_d) { dup2(p_in[0], 0); close(p_in[0]); close(p_in[1]); }
         else { int dn = open("/dev/null", O_RDONLY); if (dn >= 0) { dup2(dn, 0); if (dn > 2) close(dn); } }
         dup2(p_out[1], 1); dup2(p_err[1], 2); close(p_out[0]); close(p_out[1]); close(p_err[0]); close(p_err[1]);
         execvp(argv[0], argv); _exit(127);
     }
-    if (in_d) { close(p_in[0]); fcntl(p_in[1], F_SETFL, O_NONBLOCK); }
+    (void)setpgid(pid, pid);
+    if (in_d) { signal(SIGPIPE, SIG_IGN); close(p_in[0]); fcntl(p_in[1], F_SETFL, O_NONBLOCK); }
     close(p_out[1]); close(p_err[1]); fcntl(p_out[0], F_SETFL, O_NONBLOCK); fcntl(p_err[0], F_SETFL, O_NONBLOCK);
     size_t ioff = 0; int fds[3] = { in_d ? p_in[1] : -1, p_out[0], p_err[0] };
-    for (uint64_t dl = now_ms() + (uint64_t)(to_ms > 0 ? to_ms : 8000); fds[0] >= 0 || fds[1] >= 0 || fds[2] >= 0;) {
+    for (uint64_t dl = now_mono_ms() + (uint64_t)(to_ms > 0 ? to_ms : 8000); fds[0] >= 0 || fds[1] >= 0 || fds[2] >= 0;) {
         struct pollfd pf[3]; nfds_t nf = 0; int map[3];
         for (int k = 0; k < 3; k++) if (fds[k] >= 0) { pf[nf] = (struct pollfd){ fds[k], k ? POLLIN : POLLOUT, 0 }; map[nf++] = k; }
-        uint64_t t = now_ms(); if (t >= dl) { kill(pid, SIGKILL); break; }
-        int prc = poll(pf, nf, (int)(dl - t)); if (prc <= 0) { if (prc < 0 && errno == EINTR) continue; kill(pid, SIGKILL); break; }
+        uint64_t t = now_mono_ms(); if (t >= dl) { kill(-pid, SIGKILL); break; }
+        int prc = poll(pf, nf, (int)(dl - t)); if (prc <= 0) { if (prc < 0 && errno == EINTR) continue; kill(-pid, SIGKILL); break; }
         for (nfds_t i = 0; i < nf; i++) {
-            int k = map[i];
+            short rev = pf[i].revents; int k = map[i];
+            if (!rev) continue;
             if (!k) {
+                if (rev & (POLLERR | POLLHUP | POLLNVAL)) { close(fds[0]); fds[0] = -1; continue; }
+                if (!(rev & POLLOUT)) continue;
                 ssize_t w = (ioff < in_l) ? write(fds[0], (const char *)in_d + ioff, in_l - ioff) : 0;
                 if (w > 0) ioff += (size_t)w;
-                if (ioff >= in_l || (w < 0 && errno != EAGAIN && errno != EINTR)) { close(fds[0]); fds[0] = -1; }
-            } else {
+                if (ioff >= in_l || (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) { close(fds[0]); fds[0] = -1; }
+            } else if (rev & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
                 char tmp[8192]; ssize_t n = read(fds[k], tmp, sizeof(tmp));
                 if (n > 0) buf_push(k == 1 ? out : err_b, tmp, (size_t)n);
-                else if (!n || (n < 0 && errno != EAGAIN && errno != EINTR)) { close(fds[k]); fds[k] = -1; }
+                else if (!n || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) { close(fds[k]); fds[k] = -1; }
             }
         }
     }
@@ -109,7 +93,8 @@ int peers_run_ssh(const char *const *targets, size_t nt, const char *rcmd,
         buf_clear(out); buf_clear(err_b);
         char *argv[] = {
             "ssh", "-o", "BatchMode=yes", "-o", "ControlMaster=auto", "-o", "ControlPersist=10m",
-            "-o", cp.data, "-o", "ConnectTimeout=5", (char *)targets[i], (char *)rcmd, NULL
+            "-o", cp.data, "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3", "-o", "TCPKeepAlive=yes", (char *)targets[i], (char *)rcmd, NULL
         };
         if (!peers_run_proc_io(argv, in_d, in_l, to_ms, out, err_b)) {
             if (matched) snprintf(matched, 128, "%s", targets[i]);
@@ -124,7 +109,7 @@ bool peers_resolve_cred(const char *name, const PeerConfig *peer, PeerCred *out)
     memset(out, 0, sizeof(*out));
     if (!name) return false;
     BsPaths bp; bs_paths_get(&bp); Arena a; arena_init(&a, 4096);
-    Json *st = peers_read_json_obj(&a, bp.peer_tokens_file, 1024 * 1024);
+    Json *st = json_parse_file_obj(&a, bp.peer_tokens_file, 1024 * 1024);
     Json *ps = st ? json_get(st, "peers") : NULL, *c = ps ? json_get(ps, name) : NULL;
     if (c) {
         snprintf(out->token, sizeof(out->token), "%s", json_str(c, "token", ""));
@@ -197,12 +182,12 @@ static void parse_probe_json(const Json *v, PeerProbe *pr) {
 }
 
 void peers_probe_peer(const BsConfig *cfg, const char *name, const PeerConfig *peer, PeerProbe *pr) {
-    memset(pr, 0, sizeof(*pr)); PeerCred cred; uint64_t t0 = now_ms();
+    memset(pr, 0, sizeof(*pr)); PeerCred cred; uint64_t t0 = now_mono_ms();
     if (peers_resolve_cred(name, peer, &cred)) {
         Arena a; arena_init(&a, 4096);
         Json *v = peers_peerd_json(&cred, "GET", "/v1/status", NULL, 0, 1500, &a);
         if (v) {
-            pr->reachable = true; pr->latency_ms = now_ms() - t0;
+            pr->reachable = true; pr->latency_ms = now_mono_ms() - t0;
             snprintf(pr->target, sizeof(pr->target), "%s", cred.url);
             snprintf(pr->transport, sizeof(pr->transport), "peerd-tls");
             parse_probe_json(v, pr); arena_free(&a); return;
@@ -222,11 +207,11 @@ void peers_probe_peer(const BsConfig *cfg, const char *name, const PeerConfig *p
         "   ms=[m[\"id\"] for m in json.loads(r.read().decode(\"utf-8\",\"ignore\")).get(\"data\",[]) if isinstance(m,dict) and m.get(\"id\")];\n"
         "   if ms: srvs.append({\"port\":p,\"models\":ms})\n except Exception: pass\n"
         "print(json.dumps({\"os\":platform.system().lower(),\"arch\":platform.machine(),\"version\":ver,\"home\":os.path.expanduser(\"~\"),\"servers\":srvs}))'";
-    Buf out, err_b; buf_init(&out); buf_init(&err_b); t0 = now_ms(); char matched[128] = {0};
+    Buf out, err_b; buf_init(&out); buf_init(&err_b); t0 = now_mono_ms(); char matched[128] = {0};
     if (!peers_run_ssh(targets, nt, k_probe_py, NULL, 0, 8000, matched, &out, &err_b)) {
         Arena a; arena_init(&a, 4096); char err[64];
         Json *v = json_parse(&a, out.data, out.len, err, sizeof(err));
-        pr->reachable = true; pr->latency_ms = now_ms() - t0;
+        pr->reachable = true; pr->latency_ms = now_mono_ms() - t0;
         snprintf(pr->target, sizeof(pr->target), "%s", matched);
         snprintf(pr->transport, sizeof(pr->transport), "ssh");
         parse_probe_json(v, pr); arena_free(&a);
@@ -336,7 +321,7 @@ int peers_pair_peerd(const char *peer_name, uint16_t port, Buf *msg) {
     }
     PeerCred cred = {0}; snprintf(cred.token, sizeof(cred.token), "%s", tok); snprintf(cred.fp, sizeof(cred.fp), "%s", fp);
     snprintf(cred.url, sizeof(cred.url), "https://%s:%u", host_ip, (unsigned)port);
-    BsPaths bp; bs_paths_get(&bp); Json *store = peers_read_json_obj(&a, bp.peer_tokens_file, 1024 * 1024);
+    BsPaths bp; bs_paths_get(&bp); Json *store = json_parse_file_obj(&a, bp.peer_tokens_file, 1024 * 1024);
     if (!store) store = json_new_obj(&a);
     Json *peers = json_get(store, "peers");
     if (!peers || peers->kind != J_OBJ) { peers = json_new_obj(&a); json_obj_set(&a, store, "peers", peers); }
@@ -377,7 +362,7 @@ void *tunnel_mgr_open(const BsConfig *cfg, const char *provider, char *out_url, 
     const PeerConfig *peer = config_find_peer(cfg, pc->tunnel_host); PeerCred cred;
     if (peer && peers_resolve_cred(pc->tunnel_host, peer, &cred) &&
         (!strcmp(rhost, "127.0.0.1") || !strcmp(rhost, "localhost")) &&
-        peers_peerd_ok(&cred, "GET", "/v1/status", NULL, 0, 600)) {
+        peers_peerd_ok(&cred, "GET", "/v1/status", NULL, 0, 2000)) {
         size_t ul = strlen(cred.url); while (ul > 0 && cred.url[ul - 1] == '/') ul--;
         snprintf(out_url, ucap, "%.*s/v1/proxy/%u/v1", (int)ul, cred.url, (unsigned)pc->tunnel_remote_port);
         snprintf(out_pin, pcap, "%s", cred.fp);
@@ -396,29 +381,30 @@ void *tunnel_mgr_open(const BsConfig *cfg, const char *provider, char *out_url, 
     }
     if (!lport) return NULL;
     const char *targets[2]; size_t nt = peers_ssh_targets(cfg, pc->tunnel_host, peer, targets);
-    Buf cp; buf_init(&cp); ssh_ctrl_opt(&cp);
     char fwd[128]; snprintf(fwd, sizeof(fwd), "127.0.0.1:%u:%s:%u",
                             (unsigned)lport, rhost, (unsigned)pc->tunnel_remote_port);
     for (size_t i = 0; i < nt; i++) {
         if (!peers_valid_ssh_host(targets[i])) continue;
         pid_t pid = fork();
         if (!pid) {
+            (void)setpgid(0, 0); signal(SIGPIPE, SIG_DFL);
             int dn = open("/dev/null", O_RDWR);
             if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
             char *argv[] = {
-                "ssh", "-o", "BatchMode=yes", "-o", "ControlMaster=auto", "-o", "ControlPersist=10m",
-                "-o", cp.data, "-o", "ConnectTimeout=5", "-o", "ExitOnForwardFailure=yes",
-                "-N", "-L", fwd, (char *)targets[i], NULL
+                "ssh", "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none",
+                "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+                "-o", "TCPKeepAlive=yes", "-o", "ExitOnForwardFailure=yes", "-N", "-L", fwd, (char *)targets[i], NULL
             };
             execvp("ssh", argv); _exit(127);
         }
         if (pid < 0) continue;
-        for (uint64_t dl = now_ms() + 5000; now_ms() < dl;) {
+        (void)setpgid(pid, pid);
+        for (uint64_t dl = now_mono_ms() + 5000; now_mono_ms() < dl;) {
             int st = 0; if (waitpid(pid, &st, WNOHANG) != 0) break;
             int fd = socket(AF_INET, SOCK_STREAM, 0);
             struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(lport), .sin_addr = { htonl(INADDR_LOOPBACK) } };
             if (fd >= 0 && !connect(fd, (struct sockaddr *)&sa, sizeof(sa))) {
-                close(fd); buf_free(&cp); TunnelMgr *m = calloc(1, sizeof(TunnelMgr)); m->items = calloc(1, sizeof(TunChild));
+                close(fd); TunnelMgr *m = calloc(1, sizeof(TunnelMgr)); m->items = calloc(1, sizeof(TunChild));
                 m->items[0] = (TunChild){ pid, lport }; m->n = 1;
                 snprintf(out_url, ucap, "http://127.0.0.1:%u/v1", (unsigned)lport); snprintf(out_via, vcap, "ssh");
                 return m;
@@ -426,9 +412,8 @@ void *tunnel_mgr_open(const BsConfig *cfg, const char *provider, char *out_url, 
             if (fd >= 0) close(fd);
             struct pollfd p = { -1, 0, 0 }; (void)poll(&p, 0, 25);
         }
-        kill(pid, SIGKILL); (void)waitpid(pid, NULL, 0);
+        kill(-pid, SIGKILL); (void)waitpid(pid, NULL, 0);
     }
-    buf_free(&cp);
     return NULL;
 }
 
@@ -441,7 +426,7 @@ void tunnel_mgr_close(void *mgr_v) {
 
 int peerd_ensure_creds(char out_tok[65], char out_fp[65], Buf *cert_pem, Buf *key_pem) {
     bs_ensure_home(); BsPaths p; bs_paths_get(&p); Arena a; arena_init(&a, 4096);
-    Json *store = peers_read_json_obj(&a, p.peer_tokens_file, 1024 * 1024); if (!store) store = json_new_obj(&a);
+    Json *store = json_parse_file_obj(&a, p.peer_tokens_file, 1024 * 1024); if (!store) store = json_new_obj(&a);
     const char *cur_tok = json_str(store, "serverToken", ""); bool dirty = strlen(cur_tok) < 32;
     if (dirty) { gen_random_hex(32, out_tok); json_obj_set(&a, store, "serverToken", json_new_str(&a, out_tok)); }
     else snprintf(out_tok, 65, "%s", cur_tok);

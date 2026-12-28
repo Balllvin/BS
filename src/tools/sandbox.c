@@ -11,13 +11,9 @@ static const char *const HIDDEN_HOME[42] = {
     "Library/Application Support/Microsoft Edge", "Library/Application Support/Chromium", "Library/Safari", "Library/Cookies", "Library/Keychains",
 };
 
-static const char *const BS_HOME_HIDDEN[13] = {
-    "keys.json", "config.json", "logs", "session-titles.json", "session-index.json", "cache/session-index.json",
+static const char *const BS_HOME_HIDDEN[15] = {
+    "keys.json", "config.json", "logs", "sessions", "harness", "session-titles.json", "session-index.json", "cache/session-index.json",
     "peer-sync-state.json", "peer-tokens.json", "peerd-key.pem", "sync-backups", "cache/v8", "kv-cache", "kv-cache-splash",
-};
-
-static const char *const BS_HARNESS_HIDDEN[7] = {
-    ".credentials.yaml", "credentials.yaml", "sessions", "storages", "bs.patch.yml", ".env", ".env.disabled-by-bscode",
 };
 
 typedef struct { char **items; size_t len, cap; } SbStrArr;
@@ -25,9 +21,7 @@ typedef struct { char **items; size_t len, cap; } SbStrArr;
 static void sa_push(SbStrArr *a, const char *s) {
     if (a->len + 1 >= a->cap) {
         a->cap = a->cap ? a->cap * 2 : 32;
-        char **np = (char **)realloc(a->items, a->cap * sizeof(char *));
-        if (!np) abort();
-        a->items = np;
+        if (!(a->items = (char **)realloc(a->items, a->cap * sizeof(char *)))) abort();
     }
     a->items[a->len++] = bs_strdup(s); a->items[a->len] = NULL;
 }
@@ -44,8 +38,7 @@ static void join_norm_pair(const char *base, const char *tail, char *out, size_t
 
 static void sa_push_join(SbStrArr *a, const char *base, const char *rel) {
     if (!base || !base[0] || !rel || !rel[0]) return;
-    char norm[PATH_MAX]; join_norm_pair(base, rel, norm, sizeof(norm));
-    if (norm[0]) sa_push(a, norm);
+    char norm[PATH_MAX]; join_norm_pair(base, rel, norm, sizeof(norm)); if (norm[0]) sa_push(a, norm);
 }
 
 static int cmp_str_ptr(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
@@ -79,17 +72,13 @@ static void resolve_real_or_norm(const char *p, char *out, size_t cap) {
 }
 
 static bool read_link_resolved(const char *link_path, const char *tail, char *out, size_t cap) {
-    struct stat st;
+    struct stat st; char target[PATH_MAX], base[PATH_MAX];
     if (lstat(link_path, &st) != 0 || !S_ISLNK(st.st_mode)) return false;
-    char target[PATH_MAX];
-    ssize_t n = readlink(link_path, target, sizeof(target) - 1);
-    if (n <= 0) return false;
+    ssize_t n = readlink(link_path, target, sizeof(target) - 1); if (n <= 0) return false;
     target[n] = '\0';
-    char base[PATH_MAX];
     if (target[0] == '/') normalize_lexical_path(target, base, sizeof(base));
     else {
-        char dir[PATH_MAX]; snprintf(dir, sizeof(dir), "%s", link_path);
-        char *sl = strrchr(dir, '/');
+        char dir[PATH_MAX]; snprintf(dir, sizeof(dir), "%s", link_path); char *sl = strrchr(dir, '/');
         if (sl == dir) dir[1] = '\0'; else if (sl) *sl = '\0'; else snprintf(dir, sizeof(dir), "/");
         join_norm_pair(dir, target, base, sizeof(base));
     }
@@ -123,16 +112,12 @@ static void resolve_canonical_path(const char *abs_norm, char *out, size_t cap) 
 
 static void scan_dotenv_dir(const char *dir, const char *proj_lex, const char *proj_real, SbStrArr *sa) {
     if (!dir || !dir[0]) return;
-    char d_real[PATH_MAX];
-    resolve_real_or_norm(dir, d_real, sizeof(d_real));
+    char d_real[PATH_MAX]; resolve_real_or_norm(dir, d_real, sizeof(d_real));
     if (proj_lex[0] && (path_inside(dir, proj_lex) || path_inside(d_real, proj_lex))) return;
     if (proj_real[0] && (path_inside(dir, proj_real) || path_inside(d_real, proj_real))) return;
-    sa_push_join(sa, dir, ".env");
-    if (strcmp(d_real, dir) != 0) sa_push_join(sa, d_real, ".env");
-    DIR *dp = opendir(dir);
-    if (!dp) return;
-    struct dirent *ent;
-    while ((ent = readdir(dp)) != NULL) if (is_dotenv_name(ent->d_name)) sa_push_join(sa, dir, ent->d_name);
+    sa_push_join(sa, dir, ".env"); if (strcmp(d_real, dir) != 0) sa_push_join(sa, d_real, ".env");
+    DIR *dp = opendir(dir); if (!dp) return;
+    for (struct dirent *ent; (ent = readdir(dp)) != NULL;) if (is_dotenv_name(ent->d_name)) sa_push_join(sa, dir, ent->d_name);
     closedir(dp);
 }
 
@@ -148,33 +133,20 @@ void hidden_paths_build(const char *cwd, HiddenPaths *out) {
     memset(out, 0, sizeof(*out));
     BsPaths bp; bs_paths_get(&bp);
     const char *home = bp.home[0] ? bp.home : getenv("HOME");
-    char home_norm[PATH_MAX] = { 0 }, home_real[PATH_MAX] = { 0 };
-    if (home && home[0]) {
-        resolve_abs_norm(home, home_norm, sizeof(home_norm));
-        resolve_real_or_norm(home_norm, home_real, sizeof(home_real));
-    }
+    char home_norm[PATH_MAX] = { 0 }, home_real[PATH_MAX] = { 0 }, proj_lex[PATH_MAX] = { 0 }, proj_real[PATH_MAX] = { 0 };
+    if (home && home[0]) { resolve_abs_norm(home, home_norm, sizeof(home_norm)); resolve_real_or_norm(home_norm, home_real, sizeof(home_real)); }
     SbStrArr sa = { 0 };
     if (home_norm[0]) push_hidden_list(&sa, home_norm, home_real, HIDDEN_HOME, sizeof(HIDDEN_HOME) / sizeof(HIDDEN_HOME[0]));
     if (bp.bs_home[0]) {
-        char bh_norm[PATH_MAX], bh_real[PATH_MAX], harness_norm[PATH_MAX], harness_real[PATH_MAX];
-        resolve_abs_norm(bp.bs_home, bh_norm, sizeof(bh_norm));
-        resolve_canonical_path(bh_norm, bh_real, sizeof(bh_real));
+        char bh_norm[PATH_MAX], bh_real[PATH_MAX];
+        resolve_abs_norm(bp.bs_home, bh_norm, sizeof(bh_norm)); resolve_canonical_path(bh_norm, bh_real, sizeof(bh_real));
         push_hidden_list(&sa, bh_norm, bh_real, BS_HOME_HIDDEN, sizeof(BS_HOME_HIDDEN) / sizeof(BS_HOME_HIDDEN[0]));
-        if (bp.harness_home[0]) resolve_abs_norm(bp.harness_home, harness_norm, sizeof(harness_norm));
-        else join_norm_pair(bh_norm, "harness", harness_norm, sizeof(harness_norm));
-        resolve_canonical_path(harness_norm, harness_real, sizeof(harness_real));
-        push_hidden_list(&sa, harness_norm, harness_real, BS_HARNESS_HIDDEN, sizeof(BS_HARNESS_HIDDEN) / sizeof(BS_HARNESS_HIDDEN[0]));
     }
-    char proj_lex[PATH_MAX] = { 0 }, proj_real[PATH_MAX] = { 0 };
-    if (cwd && cwd[0]) {
-        resolve_abs_norm(cwd, proj_lex, sizeof(proj_lex));
-        resolve_real_or_norm(proj_lex, proj_real, sizeof(proj_real));
-    }
+    if (cwd && cwd[0]) { resolve_abs_norm(cwd, proj_lex, sizeof(proj_lex)); resolve_real_or_norm(proj_lex, proj_real, sizeof(proj_real)); }
     if (home_norm[0]) scan_dotenv_dir(home_norm, proj_lex, proj_real, &sa);
     if (proj_lex[0]) {
         const char *bases[2] = { proj_lex, proj_real };
-        int nb = (strcmp(proj_lex, proj_real) != 0) ? 2 : 1;
-        for (int b = 0; b < nb; b++) {
+        for (int b = 0, nb = strcmp(proj_lex, proj_real) ? 2 : 1; b < nb; b++) {
             char cur[PATH_MAX]; snprintf(cur, sizeof(cur), "%s", bases[b]);
             for (;;) {
                 char *sl = strrchr(cur, '/'); if (!sl) break;
@@ -184,14 +156,10 @@ void hidden_paths_build(const char *cwd, HiddenPaths *out) {
             }
         }
     }
-    sa_sort_dedup(&sa);
-    out->paths = sa.items; out->n_paths = sa.len;
+    sa_sort_dedup(&sa); out->paths = sa.items; out->n_paths = sa.len;
 }
 
-void hidden_paths_free(HiddenPaths *hp) {
-    if (!hp) return;
-    str_list_free(hp->paths, hp->n_paths); hp->paths = NULL; hp->n_paths = 0;
-}
+void hidden_paths_free(HiddenPaths *hp) { if (hp) { str_list_free(hp->paths, hp->n_paths); hp->paths = NULL; hp->n_paths = 0; } }
 
 static bool hp_bsearch(const HiddenPaths *hp, const char *key) {
     return hp && hp->paths && hp->n_paths && bsearch(&key, hp->paths, hp->n_paths, sizeof(char *), cmp_str_ptr) != NULL;
@@ -279,15 +247,9 @@ char **bs_build_env_ov(const BsEnvOverride *ov, size_t n_ov) {
 }
 
 typedef struct {
-    char *const *argv, *const *envp;
-    const char *cwd, *bg_cmd;
-    int timeout_ms;
-    size_t max_out;
-    bool use_execvp, report_err;
-    volatile sig_atomic_t *cancel_flag, *bg_flag;
-    BgJobTable *bg_jobs;
-    char *out_bg_id;
-    size_t bg_id_cap;
+    char *const *argv, *const *envp; const char *cwd, *bg_cmd;
+    int timeout_ms; size_t max_out, bg_id_cap; bool use_execvp, report_err;
+    volatile sig_atomic_t *cancel_flag, *bg_flag; BgJobTable *bg_jobs; char *out_bg_id;
 } ProcOpts;
 
 static int run_proc_core(const ProcOpts *o, Buf *out, int *out_exit,
@@ -321,24 +283,25 @@ static int run_proc_core(const ProcOpts *o, Buf *out, int *out_exit,
     (void)setpgid(pid, pid); close(pfd[1]);
     int fl = fcntl(pfd[0], F_GETFL, 0); if (fl >= 0) (void)fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
     size_t cap_out = o->max_out ? o->max_out : (4U * 1024U * 1024U);
-    uint64_t deadline = (o->timeout_ms > 0) ? (now_ms() + (uint64_t)o->timeout_ms) : 0;
+    uint64_t deadline = (o->timeout_ms > 0) ? (now_mono_ms() + (uint64_t)o->timeout_ms) : 0;
     bool eof = false;
     while (!eof) {
-        if (o->cancel_flag && *o->cancel_flag) { *out_cancelled = true; kill(-pid, SIGKILL); break; }
-        if (o->bg_flag && *o->bg_flag) {
-            *o->bg_flag = 0;
+        bool want_cancel = (o->cancel_flag && __atomic_load_n(o->cancel_flag, __ATOMIC_ACQUIRE));
+        if (o->bg_flag && __atomic_load_n(o->bg_flag, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(o->bg_flag, 0, __ATOMIC_RELEASE);
             if (o->bg_jobs && bg_adopt_running_child(o->bg_jobs, pid, pid, pfd[0], o->bg_cmd,
                     out ? out->data : NULL, out ? out->len : 0, o->out_bg_id, o->bg_id_cap) == 0) return 1;
         }
-        int poll_ms = (o->cancel_flag || o->bg_flag) ? 100 : -1;
+        if (want_cancel) { *out_cancelled = true; kill(-pid, SIGKILL); break; }
+        int poll_ms = (o->cancel_flag || o->bg_flag) ? BG_POLL_STEP_MS : -1;
         if (deadline > 0) {
-            uint64_t cur = now_ms(); if (cur >= deadline) { *out_timed_out = true; kill(-pid, SIGKILL); break; }
+            uint64_t cur = now_mono_ms(); if (cur >= deadline) { *out_timed_out = true; kill(-pid, SIGKILL); break; }
             uint64_t rem = deadline - cur; int rem_ms = (rem > (uint64_t)INT_MAX) ? INT_MAX : (int)rem;
             if (poll_ms < 0 || rem_ms < poll_ms) poll_ms = rem_ms;
         }
         struct pollfd fds[1] = { { .fd = pfd[0], .events = POLLIN, .revents = 0 } };
         int pr = poll(fds, 1, poll_ms);
-        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr < 0) { if (errno == EINTR) continue; if (o->report_err && out) buf_printf(out, "\n[poll failed: %s]\n", strerror(errno)); kill(-pid, SIGKILL); break; }
         if (pr > 0 && (fds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
             for (;;) {
                 char tmp[4096]; ssize_t nr = read(pfd[0], tmp, sizeof(tmp));
@@ -365,12 +328,50 @@ int bs_run_argv(char *const argv[], char *const envp[], const char *cwd,
     if (out_combined) buf_clear(out_combined);
     if (!argv || !argv[0]) return -1;
     bool timed_out = false, cancelled = false, trunc = false; size_t total = 0;
-    ProcOpts o = { .argv = argv, .envp = envp, .cwd = cwd, .timeout_ms = timeout_ms,
-                   .max_out = max_out, .use_execvp = (envp == NULL) };
+    ProcOpts o = { .argv = argv, .envp = envp, .cwd = cwd, .timeout_ms = timeout_ms, .max_out = max_out, .use_execvp = !envp };
     if (run_proc_core(&o, out_combined, out_exit, &timed_out, &cancelled, &trunc, &total) != 0) return -1;
     if (timed_out) { if (out_exit) *out_exit = -1; errno = ETIMEDOUT; return -1; }
     return 0;
 }
+
+#if defined(__linux__) || defined(__APPLE__)
+static bool read_git_ptr_file(const char *path, char *buf, size_t cap) {
+    struct stat st; if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    FILE *fp = fopen(path, "rb"); if (!fp) return false;
+    size_t n = fread(buf, 1, cap - 1, fp); fclose(fp); buf[n] = '\0';
+    char *nl = strpbrk(buf, "\r\n"); if (nl) *nl = '\0';
+    trim_ascii(buf); return buf[0] != '\0';
+}
+
+static bool git_child_is(const char *dir, const char *name, bool want_dir) {
+    char p[PATH_MAX]; struct stat st;
+    return bs_path_join2(p, sizeof(p), dir, name) && stat(p, &st) == 0 && (want_dir ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode));
+}
+static bool is_valid_git_meta(const char *dir, const char *cwd_real, const HiddenPaths *hp, const char *dotgit, bool common) {
+    struct stat st;
+    if (dir[0] != '/' || !strcmp(dir, "/") || stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    if (path_inside(cwd_real, dir) || (hp && hidden_paths_match(hp, dir)) || !git_child_is(dir, "HEAD", false)) return false;
+    if (!common && dotgit) {
+        char bp[PATH_MAX], bline[PATH_MAX + 16], breal[PATH_MAX];
+        if (bs_path_join2(bp, sizeof(bp), dir, "gitdir") && read_git_ptr_file(bp, bline, sizeof(bline)) && realpath(bline, breal) && !strcmp(breal, dotgit)) return true;
+    }
+    size_t dl = strlen(dir);
+    bool git_named = strstr(dir, "/.git/") != NULL || (dl >= 5 && !strcmp(dir + dl - 5, "/.git")) || (common && dl >= 4 && !strcmp(dir + dl - 4, ".git"));
+    return git_named && git_child_is(dir, "objects", true) && git_child_is(dir, "refs", true) && git_child_is(dir, "config", false);
+}
+static void resolve_linked_git_dirs(const char *cwd_real, const HiddenPaths *hp, char gitdir[PATH_MAX], char commondir[PATH_MAX]) {
+    gitdir[0] = '\0'; commondir[0] = '\0';
+    char dotgit[PATH_MAX], line[PATH_MAX + 16], joined[PATH_MAX], cdfile[PATH_MAX];
+    if (!bs_path_join2(dotgit, sizeof(dotgit), cwd_real, ".git") || !read_git_ptr_file(dotgit, line, sizeof(line)) || strncmp(line, "gitdir:", 7) != 0) return;
+    char *p = line + 7; trim_ascii(p); if (!p[0]) return;
+    if (p[0] == '/') snprintf(joined, sizeof(joined), "%s", p); else join_norm_pair(cwd_real, p, joined, sizeof(joined));
+    if (!realpath(joined, gitdir) || !is_valid_git_meta(gitdir, cwd_real, hp, dotgit, false)) { gitdir[0] = '\0'; return; }
+    if (bs_path_join2(cdfile, sizeof(cdfile), gitdir, "commondir") && read_git_ptr_file(cdfile, line, sizeof(line))) {
+        if (line[0] == '/') snprintf(joined, sizeof(joined), "%s", line); else join_norm_pair(gitdir, line, joined, sizeof(joined));
+        if (!realpath(joined, commondir) || !strcmp(commondir, gitdir) || !is_valid_git_meta(commondir, cwd_real, hp, NULL, true)) commondir[0] = '\0';
+    }
+}
+#endif
 
 #if defined(__linux__)
 static void build_bwrap_argv(const char *bwrap_bin, const char *cmd, const char *cwd,
@@ -380,7 +381,12 @@ static void build_bwrap_argv(const char *bwrap_bin, const char *cmd, const char 
     sa_push(av, "--tmpfs"); sa_push(av, "/tmp");
     if (!allow_net) sa_push(av, "--unshare-net");
     char cwd_real[PATH_MAX]; resolve_real_or_norm(cwd, cwd_real, sizeof(cwd_real));
-    if (sandbox == SANDBOX_WORKSPACE_WRITE) { sa_push(av, "--bind"); sa_push(av, cwd_real); sa_push(av, cwd_real); }
+    if (sandbox == SANDBOX_WORKSPACE_WRITE) {
+        sa_push(av, "--bind"); sa_push(av, cwd_real); sa_push(av, cwd_real);
+        char gitdir[PATH_MAX], commondir[PATH_MAX]; resolve_linked_git_dirs(cwd_real, hp, gitdir, commondir);
+        if (gitdir[0]) { sa_push(av, "--bind"); sa_push(av, gitdir); sa_push(av, gitdir); }
+        if (commondir[0]) { sa_push(av, "--bind"); sa_push(av, commondir); sa_push(av, commondir); }
+    }
     for (size_t i = 0; hp && i < hp->n_paths; i++) {
         struct stat st; if (stat(hp->paths[i], &st) != 0) continue;
         char cp[PATH_MAX]; resolve_real_or_norm(hp->paths[i], cp, sizeof(cp));
@@ -405,20 +411,21 @@ static void sb_append_quoted(Buf *b, const char *s) {
 
 static bool is_seatbelt_literal(const char *p) {
     const char *sl = strrchr(p, '/'); if (is_dotenv_name(sl ? sl + 1 : p)) return true;
-    size_t len = strlen(p);
-    static const char *const exts[] = { ".json", ".yaml", ".pem", ".netrc", "credentials" };
-    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
-        size_t el = strlen(exts[i]); if (len >= el && !strcmp(p + len - el, exts[i])) return true;
-    }
+    size_t len = strlen(p); static const char *const exts[] = { ".json", ".yaml", ".pem", ".netrc", "credentials" };
+    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) if (len >= strlen(exts[i]) && !strcmp(p + len - strlen(exts[i]), exts[i])) return true;
     struct stat st; return stat(p, &st) == 0 && S_ISREG(st.st_mode);
 }
 
 static void build_seatbelt_profile(const char *cwd, SandboxPreset sandbox, bool allow_net, const HiddenPaths *hp, Buf *out) {
     buf_init(out); buf_puts(out, "(version 1) (allow default) (deny file-write*)");
     if (sandbox == SANDBOX_WORKSPACE_WRITE) {
-        char cwd_real[PATH_MAX]; resolve_real_or_norm(cwd, cwd_real, sizeof(cwd_real));
+        char cwd_real[PATH_MAX], gitdir[PATH_MAX], commondir[PATH_MAX];
+        resolve_real_or_norm(cwd, cwd_real, sizeof(cwd_real));
+        resolve_linked_git_dirs(cwd_real, hp, gitdir, commondir);
         buf_puts(out, " (allow file-write* (subpath "); sb_append_quoted(out, cwd_real);
         buf_puts(out, ") (subpath \"/tmp\") (subpath \"/private/tmp\") (subpath \"/var/folders\") (subpath \"/private/var/folders\"))");
+        if (gitdir[0]) { buf_puts(out, " (allow file-write* (subpath "); sb_append_quoted(out, gitdir); buf_puts(out, "))"); }
+        if (commondir[0]) { buf_puts(out, " (allow file-write* (subpath "); sb_append_quoted(out, commondir); buf_puts(out, "))"); }
     }
     if (!allow_net) buf_puts(out, " (deny network*)");
     for (size_t i = 0; hp && i < hp->n_paths; i++) {
@@ -434,19 +441,14 @@ static int prepare_sandbox_argv(const char *cmd, const char *work_cwd, SandboxPr
     if (sandbox == SANDBOX_DANGER_FULL_ACCESS) { sa_push(av, "/bin/sh"); sa_push(av, "-c"); sa_push(av, cmd); return 0; }
 #if defined(__linux__)
     char bwrap_bin[PATH_MAX];
-    if (!find_in_path("bwrap", bwrap_bin, sizeof(bwrap_bin))) {
-        buf_puts(out, "bubblewrap (bwrap) not found in PATH; install bubblewrap or use always-approve\n"); return -1;
-    }
+    if (!find_in_path("bwrap", bwrap_bin, sizeof(bwrap_bin))) { buf_puts(out, "bubblewrap (bwrap) not found in PATH; install bubblewrap or use always-approve\n"); return -1; }
     build_bwrap_argv(bwrap_bin, cmd, work_cwd, sandbox, allow_net, hp, av); return 0;
 #elif defined(__APPLE__)
     Buf profile; build_seatbelt_profile(work_cwd, sandbox, allow_net, hp, &profile);
-    sa_push(av, "/usr/bin/sandbox-exec"); sa_push(av, "-p");
-    sa_push(av, profile.data ? profile.data : "(version 1) (allow default)");
-    sa_push(av, "/bin/sh"); sa_push(av, "-c"); sa_push(av, cmd);
-    buf_free(&profile); return 0;
+    sa_push(av, "/usr/bin/sandbox-exec"); sa_push(av, "-p"); sa_push(av, profile.data ? profile.data : "(version 1) (allow default)");
+    sa_push(av, "/bin/sh"); sa_push(av, "-c"); sa_push(av, cmd); buf_free(&profile); return 0;
 #else
-    (void)work_cwd; (void)allow_net; (void)hp;
-    buf_puts(out, "sandboxing is only supported on Linux (bwrap) and macOS (sandbox-exec)\n"); return -1;
+    (void)work_cwd; (void)allow_net; (void)hp; buf_puts(out, "sandboxing is only supported on Linux (bwrap) and macOS (sandbox-exec)\n"); return -1;
 #endif
 }
 
@@ -454,15 +456,13 @@ int run_sandboxed_cmd_bg(const char *cmd, const char *cwd, SandboxPreset sandbox
                          const HiddenPaths *hp, int timeout_ms, volatile sig_atomic_t *cancel_flag,
                          volatile sig_atomic_t *bg_flag, BgJobTable *bg_jobs, bool *out_backgrounded,
                          char *out_bg_id, size_t bg_id_cap, Buf *out, int *out_exit) {
-    if (out_exit) *out_exit = -1; if (out_backgrounded) *out_backgrounded = false;
+    if (out_exit) *out_exit = -1;
+    if (out_backgrounded) *out_backgrounded = false;
     if (out_bg_id && bg_id_cap > 0) out_bg_id[0] = '\0';
     if (!cmd || !out) return -1;
-    buf_clear(out);
-    const char *work_cwd = (cwd && cwd[0]) ? cwd : ".";
-    SbStrArr av = { 0 };
+    buf_clear(out); const char *work_cwd = (cwd && cwd[0]) ? cwd : "."; SbStrArr av = { 0 };
     if (prepare_sandbox_argv(cmd, work_cwd, sandbox, allow_net, hp, &av, out) != 0) { sa_free(&av); return -1; }
-    char **envp = build_sanitized_env();
-    bool timed_out = false, cancelled = false, trunc = false; size_t total = 0;
+    char **envp = build_sanitized_env(); bool timed_out = false, cancelled = false, trunc = false; size_t total = 0;
     ProcOpts o = { .argv = av.items, .envp = envp, .cwd = work_cwd, .bg_cmd = cmd, .timeout_ms = timeout_ms,
                    .max_out = BS_SANDBOX_MAX_OUTPUT, .report_err = true, .cancel_flag = cancel_flag,
                    .bg_flag = bg_flag, .bg_jobs = bg_jobs, .out_bg_id = out_bg_id, .bg_id_cap = bg_id_cap };

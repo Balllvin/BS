@@ -1,16 +1,6 @@
 #include "bs_agent.h"
 
-static bool ci_has(const char *hay, const char *needle) {
-    return (!needle || !*needle) ? true : (hay && bs_fast_memmem_ci(hay, strlen(hay), needle, strlen(needle)));
-}
-
-static size_t utf8_safe_len(const char *s, size_t max_b) {
-    if (!s) return 0;
-    size_t n = strlen(s);
-    if (n <= max_b) return n;
-    for (n = max_b; n > 0 && ((unsigned char)s[n] & 0xC0U) == 0x80U; n--) {}
-    return n;
-}
+static bool ci_has(const char *hay, const char *needle) { return (!needle || !*needle) ? true : (hay && bs_fast_memmem_ci(hay, strlen(hay), needle, strlen(needle))); }
 
 void bs_sess_utf8_copy_trunc(char *dst, size_t cap, const char *src, size_t max_chars) {
     if (!dst || !cap) return;
@@ -21,6 +11,32 @@ void bs_sess_utf8_copy_trunc(char *dst, size_t cap, const char *src, size_t max_
         for (size_t k = 1; k < cl; k++) if ((s[k] & 0xC0) != 0x80) { cl = k; break; }
         if (out_i + cl >= cap) break;
         memcpy(dst + out_i, s, cl); out_i += cl; s += cl;
+    }
+    dst[out_i] = '\0';
+}
+
+static bool is_internal_user_msg(const char *s) {
+    if (!s) return true;
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (!*s || !strncmp(s, "<system-reminder>", 17) || !strncmp(s, "[Subagent #", 11) || !strncmp(s, "[auto-recovery]", 15)) return true;
+    size_t n = strlen(s);
+    while (n > 0 && isspace((unsigned char)s[n - 1])) n--;
+    return n == 9 && !memcmp(s, "Continue.", 9);
+}
+
+static void copy_clean_oneline(char *dst, size_t cap, const char *src, size_t max_chars) {
+    if (!dst || !cap) return;
+    if (!src) { dst[0] = '\0'; return; }
+    const unsigned char *s = (const unsigned char *)src; size_t out_i = 0, chars = 0; bool pend_sp = false;
+    while (*s && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) s++;
+    while (*s && chars < max_chars) {
+        if (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') { pend_sp = true; s++; continue; }
+        size_t cl = (*s < 0x80) ? 1 : ((*s & 0xE0) == 0xC0) ? 2 : ((*s & 0xF0) == 0xE0) ? 3 : ((*s & 0xF8) == 0xF0) ? 4 : 1;
+        for (size_t k = 1; k < cl; k++) if ((s[k] & 0xC0) != 0x80) { cl = k; break; }
+        size_t sp = pend_sp ? 1 : 0;
+        if (out_i + sp + cl >= cap || chars + sp + 1 > max_chars) break;
+        if (sp) { dst[out_i++] = ' '; chars++; pend_sp = false; }
+        memcpy(dst + out_i, s, cl); out_i += cl; s += cl; chars++;
     }
     dst[out_i] = '\0';
 }
@@ -65,10 +81,7 @@ static void heap_push(CandHeap *h, const char *path, const char *fname, uint64_t
     c->mtime_ms = mtime; c->size = sz;
     if (h->bounded) heap_sift(h->items, h->len, (size_t)(c - h->items), c != &h->items[0]);
 }
-static int cmp_cand_desc(const void *pa, const void *pb) {
-    const SessionCand *a = (const SessionCand *)pa, *b = (const SessionCand *)pb;
-    return (a->mtime_ms < b->mtime_ms) - (a->mtime_ms > b->mtime_ms);
-}
+static int cmp_cand_desc(const void *pa, const void *pb) { const SessionCand *a = (const SessionCand *)pa, *b = (const SessionCand *)pb; return (a->mtime_ms < b->mtime_ms) - (a->mtime_ms > b->mtime_ms); }
 
 static bool scan_project_cb(const char *proj_dir, void *ctx) {
     struct stat pst; if (stat(proj_dir, &pst) != 0 || !S_ISDIR(pst.st_mode)) return true;
@@ -85,14 +98,15 @@ static bool scan_project_cb(const char *proj_dir, void *ctx) {
     }
     buf_free(&sdir); buf_free(&lpath); closedir(dp); return true;
 }
-typedef struct { SessionMeta *m; char event_title[256]; } MetaStreamCtx;
+
+typedef struct { SessionMeta *m; char event_title[256]; Arena a; Buf txt; } MetaStreamCtx;
 static int summarize_event_cb(const char *line, size_t len, void *vctx) {
     MetaStreamCtx *sc = (MetaStreamCtx *)vctx;
     bool mt = len < 2048 && memmem(line, len, "\"turn/end\"", 10) != NULL;
     bool mti = len < 4096 && memmem(line, len, "\"session/title\"", 15) != NULL;
     bool mu = !sc->m->first_prompt[0] && (memmem(line, len, "\"user/message\"", 14) || memmem(line, len, "\"message/add\"", 13));
     if (!mt && !mti && !mu) return 0;
-    Arena a; arena_init(&a, 2048); Json *ev = json_parse(&a, line, len, NULL, 0);
+    arena_reset(&sc->a); Json *ev = json_parse(&sc->a, line, len, NULL, 0);
     const char *tp = (ev && ev->kind == J_OBJ) ? json_str(ev, "type", "") : "";
     const Json *data = (ev && ev->kind == J_OBJ) ? json_get(ev, "data") : NULL;
     if (data && !strcmp(tp, "session/title")) {
@@ -102,20 +116,13 @@ static int summarize_event_cb(const char *line, size_t len, void *vctx) {
         if (!strcmp(json_str(json_get(data, "reason"), "kind", ""), "completed")) sc->m->turns++;
     } else if (data && !strcmp(tp, "user/message") && !sc->m->first_prompt[0] &&
                !strcmp(json_str(json_get(data, "source"), "kind", ""), "user")) {
-        Buf txt; buf_init(&txt); bs_sess_text_of_json(json_get(data, "content"), &txt);
-        if (txt.data && txt.len > 0) bs_sess_utf8_copy_trunc(sc->m->first_prompt, sizeof(sc->m->first_prompt), txt.data, 200);
-        buf_free(&txt);
+        buf_clear(&sc->txt); bs_sess_text_of_json(json_get(data, "content"), &sc->txt);
+        if (sc->txt.data && sc->txt.len > 0 && !is_internal_user_msg(sc->txt.data))
+            copy_clean_oneline(sc->m->first_prompt, sizeof(sc->m->first_prompt), sc->txt.data, 160);
     }
-    arena_free(&a); return 0;
+    return 0;
 }
-Json *bs_sess_load_titles_obj(Arena *a) {
-    BsPaths p; bs_paths_get(&p); Buf raw; buf_init(&raw); Json *obj = NULL;
-    if (read_file_buf(p.session_titles, 4 * 1024 * 1024, &raw) == 0 && raw.len > 0) {
-        Json *parsed = json_parse(a, raw.data, raw.len, NULL, 0);
-        if (parsed && parsed->kind == J_OBJ) obj = parsed;
-    }
-    buf_free(&raw); return obj;
-}
+Json *bs_sess_load_titles_obj(Arena *a) { BsPaths p; bs_paths_get(&p); return json_parse_file_obj(a, p.session_titles, 4 * 1024 * 1024); }
 
 bool bs_sess_build_meta_from_cand(const char *file_path, const char *file_name, uint64_t mtime_ms,
                                   uint64_t size, const Json *titles_obj, SessionMeta *out) {
@@ -128,11 +135,13 @@ bool bs_sess_build_meta_from_cand(const char *file_path, const char *file_name, 
     snprintf(out->file, sizeof(out->file), "%s", file_path); snprintf(out->file_name, sizeof(out->file_name), "%s", file_name);
     out->mtime_ms = mtime_ms; out->size = size; arena_free(&a);
 
-    MetaStreamCtx sc = { .m = out }; (void)session_stream_events(file_path, summarize_event_cb, &sc);
+    MetaStreamCtx sc = { .m = out }; arena_init(&sc.a, 2048); buf_init(&sc.txt);
+    (void)session_stream_events(file_path, summarize_event_cb, &sc);
+    arena_free(&sc.a); buf_free(&sc.txt);
     const char *ct = titles_obj ? json_str(titles_obj, out->id, "") : "";
     if (*ct) bs_sess_utf8_copy_trunc(out->title, sizeof(out->title), ct, 200);
+    else if (out->first_prompt[0]) copy_clean_oneline(out->title, sizeof(out->title), out->first_prompt, 80);
     else if (sc.event_title[0]) snprintf(out->title, sizeof(out->title), "%s", sc.event_title);
-    else if (out->first_prompt[0]) bs_sess_utf8_copy_trunc(out->title, sizeof(out->title), out->first_prompt, 40);
     else snprintf(out->title, sizeof(out->title), "(untitled)");
     return true;
 }
@@ -185,21 +194,21 @@ bool bs_sess_find_dir_by_id(const char *id, const char *cwd, char *out_dir, size
     bs_sess_each_project_dir(root, (cwd && *cwd) ? cwd : NULL, find_id_cb, &fc);
     return fc.hit;
 }
-typedef struct { const char *needle; size_t nlen; bool hit; } SearchCtx;
+
+typedef struct { const char *needle; size_t nlen; bool hit; Arena a; Buf txt; } SearchCtx;
 static int event_search_cb(const char *line, size_t len, void *vctx) {
     SearchCtx *sc = (SearchCtx *)vctx;
     if (sc->nlen && !bs_fast_memmem_ci(line, len, sc->needle, sc->nlen)) return 0;
-    Arena a; arena_init(&a, 2048); Json *ev = json_parse(&a, line, len, NULL, 0);
+    arena_reset(&sc->a); Json *ev = json_parse(&sc->a, line, len, NULL, 0);
     const char *tp = (ev && ev->kind == J_OBJ) ? json_str(ev, "type", "") : "";
     const Json *data = (ev && ev->kind == J_OBJ) ? json_get(ev, "data") : NULL, *content = NULL;
     if (!strcmp(tp, "user/message") && !strcmp(json_str(json_get(data, "source"), "kind", ""), "user")) content = json_get(data, "content");
     else if (!strcmp(tp, "assistant/message")) content = json_get(json_get(data, "message"), "content");
     if (content) {
-        Buf txt; buf_init(&txt); bs_sess_text_of_json(content, &txt);
-        if (txt.data && bs_fast_memmem_ci(txt.data, txt.len, sc->needle, sc->nlen)) sc->hit = true;
-        buf_free(&txt);
+        buf_clear(&sc->txt); bs_sess_text_of_json(content, &sc->txt);
+        if (sc->txt.data && bs_fast_memmem_ci(sc->txt.data, sc->txt.len, sc->needle, sc->nlen)) sc->hit = true;
     }
-    arena_free(&a); return sc->hit ? 1 : 0;
+    return sc->hit ? 1 : 0;
 }
 static int match_session_in_list(const SessionMeta *all, size_t n, const char *q) {
     if (!all || !n || !q || !*q) return -1;
@@ -220,9 +229,13 @@ static int match_session_in_list(const SessionMeta *all, size_t n, const char *q
         }
         buf_free(&hay);
     }
-    for (size_t i = 0; i < n && found_idx < 0; i++) {
-        SearchCtx sc = { q, qlen, false }; (void)session_stream_events(all[i].file, event_search_cb, &sc);
-        if (sc.hit) found_idx = (int)i;
+    if (found_idx < 0) {
+        SearchCtx sc = { .needle = q, .nlen = qlen }; arena_init(&sc.a, 2048); buf_init(&sc.txt);
+        for (size_t i = 0; i < n && found_idx < 0; i++) {
+            sc.hit = false; (void)session_stream_events(all[i].file, event_search_cb, &sc);
+            if (sc.hit) found_idx = (int)i;
+        }
+        arena_free(&sc.a); buf_free(&sc.txt);
     }
     return found_idx;
 }
@@ -262,7 +275,8 @@ typedef struct {
     int64_t around_index;
     bool track_tail, saw_compact;
     uint64_t seen_hashes[50];
-    Buf *matches_buf, last_line;
+    Buf *matches_buf, last_line, txt, think;
+    Arena a;
 } MsgSearchCtx;
 
 static uint64_t fnv1a_role_text(const char *role, const char *txt, size_t len) {
@@ -271,14 +285,6 @@ static uint64_t fnv1a_role_text(const char *role, const char *txt, size_t len) {
     h = (h ^ 0xFFU) * 1099511628211ULL;
     for (size_t i = 0; i < len; i++) h = (h ^ (unsigned char)txt[i]) * 1099511628211ULL;
     return h;
-}
-static size_t find_ci_pos(const char *hay, size_t hlen, const char *needle, size_t nlen) {
-    for (size_t i = 0; nlen && i + nlen <= hlen; i++) {
-        size_t j = 0;
-        while (j < nlen && tolower((unsigned char)hay[i + j]) == tolower((unsigned char)needle[j])) j++;
-        if (j == nlen) return i;
-    }
-    return 0;
 }
 static void extract_assistant_parts(const Json *content, const Json *tcs, const char *rc_str, Buf *text_out, Buf *think_out) {
     if (rc_str && *rc_str) buf_puts(think_out, rc_str);
@@ -313,28 +319,25 @@ static void emit_search_match(MsgSearchCtx *sc, size_t idx, const char *role, co
     if (check_dedup) for (size_t i = 0; i < sc->n_matches; i++) if (sc->seen_hashes[i] == h) return;
     sc->seen_hashes[sc->n_matches] = h;
     Buf snip; buf_init(&snip);
-    if (sc->around_index >= 0) {
-        size_t n = utf8_safe_len(body->data, 4000); buf_push(&snip, body->data, n);
-        if (n < body->len) buf_puts(&snip, "\n...");
-    } else if (sc->qlen > 0 && body->len > 600) {
-        size_t pos = find_ci_pos(body->data, body->len, sc->q, sc->qlen), st = pos > 200 ? pos - 200 : 0;
+    size_t max_b = sc->around_index >= 0 ? 4000 : 600, st = 0;
+    if (sc->around_index < 0 && sc->qlen > 0 && body->len > max_b) {
+        const char *hit = bs_memmem_ci(body->data, body->len, sc->q, sc->qlen);
+        size_t pos = hit ? (size_t)(hit - body->data) : 0;
+        st = pos > 200 ? pos - 200 : 0;
         while (st > 0 && st < body->len && ((unsigned char)body->data[st] & 0xC0U) == 0x80U) st++;
-        size_t take = utf8_safe_len(body->data + st, 600);
-        if (st > 0) buf_puts(&snip, "...");
-        buf_push(&snip, body->data + st, take);
-        if (st + take < body->len) buf_puts(&snip, "...");
-    } else {
-        size_t n = utf8_safe_len(body->data, 600); buf_push(&snip, body->data, n);
-        if (n < body->len) buf_puts(&snip, "...");
     }
+    size_t take = bs_utf8_trunc_len(body->data + st, max_b);
+    if (st > 0) buf_puts(&snip, "...");
+    buf_push(&snip, body->data + st, take);
+    if (st + take < body->len) buf_puts(&snip, sc->around_index >= 0 ? "\n..." : "...");
     if (sc->n_matches > 0) buf_push_c(sc->matches_buf, ',');
     sc->n_matches++; buf_push_c(sc->matches_buf, '{');
-    bs_sess_json_str_kv(sc->matches_buf, "session_id", sc->sid ? sc->sid : "", false);
-    if (sc->title && *sc->title) bs_sess_json_str_kv(sc->matches_buf, "title", sc->title, true);
-    bs_sess_json_str_kv(sc->matches_buf, "scope", sc->scope_lbl, true);
-    buf_printf(sc->matches_buf, ",\"index\":%zu", idx); bs_sess_json_str_kv(sc->matches_buf, "role", role, true);
-    if (tcid && *tcid) bs_sess_json_str_kv(sc->matches_buf, "tool_call_id", tcid, true);
-    bs_sess_json_str_kv(sc->matches_buf, "content", snip.data ? snip.data : "", true);
+    bs_jkv_str(sc->matches_buf, false, "session_id", sc->sid ? sc->sid : "");
+    if (sc->title && *sc->title) bs_jkv_str(sc->matches_buf, true, "title", sc->title);
+    bs_jkv_str(sc->matches_buf, true, "scope", sc->scope_lbl);
+    buf_printf(sc->matches_buf, ",\"index\":%zu", idx); bs_jkv_str(sc->matches_buf, true, "role", role);
+    if (tcid && *tcid) bs_jkv_str(sc->matches_buf, true, "tool_call_id", tcid);
+    bs_jkv_str(sc->matches_buf, true, "content", snip.data ? snip.data : "");
     buf_push_c(sc->matches_buf, '}'); buf_free(&snip);
 }
 static bool extract_event_fields(const Json *ev, Buf *txt, Buf *think, const char **role_out, const char **tcid_out) {
@@ -388,29 +391,27 @@ static int search_disk_cb(const char *line, size_t len, void *vctx) {
         if (sc->n_matches >= sc->limit) return sc->track_tail ? 0 : 1;
         if (sc->pre_qlen > 0 && !bs_fast_memmem_ci(line, len, sc->pre_q, sc->pre_qlen)) return 0;
     }
-    Arena a; arena_init(&a, 4096); Json *ev = json_parse(&a, line, len, NULL, 0);
-    Buf txt, think; buf_init(&txt); buf_init(&think); const char *role = "", *tcid = "";
-    if (extract_event_fields(ev, &txt, &think, &role, &tcid)) match_and_emit(sc, idx, role, tcid, &txt, &think, false);
-    buf_free(&txt); buf_free(&think); arena_free(&a);
+    arena_reset(&sc->a); buf_clear(&sc->txt); buf_clear(&sc->think);
+    Json *ev = json_parse(&sc->a, line, len, NULL, 0);
+    const char *role = "", *tcid = "";
+    if (extract_event_fields(ev, &sc->txt, &sc->think, &role, &tcid)) match_and_emit(sc, idx, role, tcid, &sc->txt, &sc->think, false);
     return (!sc->track_tail && sc->n_matches >= sc->limit) ? 1 : 0;
 }
 static size_t find_mem_tail_start(MsgSearchCtx *sc, char *const *mem, size_t n_mem) {
     if (!sc->last_line.len || !n_mem) return 0;
-    Arena a; arena_init(&a, 4096); Json *ev = json_parse(&a, sc->last_line.data, sc->last_line.len, NULL, 0);
-    Buf dt, dth; buf_init(&dt); buf_init(&dth); const char *drole = "", *dtcid = "";
-    bool ok = extract_event_fields(ev, &dt, &dth, &drole, &dtcid);
-    uint64_t dh = ok ? fnv1a_role_text(drole, dt.len ? dt.data : dth.data, dt.len ? dt.len : dth.len) : 0;
-    buf_free(&dt); buf_free(&dth); arena_free(&a);
-    if (!ok) return 0;
+    arena_reset(&sc->a); buf_clear(&sc->txt); buf_clear(&sc->think);
+    Json *ev = json_parse(&sc->a, sc->last_line.data, sc->last_line.len, NULL, 0);
+    const char *drole = "", *dtcid = "";
+    if (!extract_event_fields(ev, &sc->txt, &sc->think, &drole, &dtcid)) return 0;
+    uint64_t dh = fnv1a_role_text(drole, sc->txt.len ? sc->txt.data : sc->think.data, sc->txt.len ? sc->txt.len : sc->think.len);
     for (size_t k = n_mem; k > 0; k--) {
         if (!mem[k - 1]) continue;
-        arena_init(&a, 4096); Json *m = json_parse(&a, mem[k - 1], strlen(mem[k - 1]), NULL, 0);
+        arena_reset(&sc->a); buf_clear(&sc->txt); buf_clear(&sc->think);
+        Json *m = json_parse(&sc->a, mem[k - 1], strlen(mem[k - 1]), NULL, 0);
         const char *mr = (m && m->kind == J_OBJ) ? json_str(m, "role", "") : "";
-        Buf mt, mth; buf_init(&mt); buf_init(&mth);
-        if (!strcmp(mr, "assistant")) extract_assistant_parts(json_get(m, "content"), json_get(m, "tool_calls"), json_str(m, "reasoning_content", NULL), &mt, &mth);
-        else bs_sess_text_of_json(json_get(m, "content"), &mt);
-        uint64_t mh = fnv1a_role_text(mr, mt.len ? mt.data : mth.data, mt.len ? mt.len : mth.len);
-        buf_free(&mt); buf_free(&mth); arena_free(&a);
+        if (!strcmp(mr, "assistant")) extract_assistant_parts(json_get(m, "content"), json_get(m, "tool_calls"), json_str(m, "reasoning_content", NULL), &sc->txt, &sc->think);
+        else bs_sess_text_of_json(json_get(m, "content"), &sc->txt);
+        uint64_t mh = fnv1a_role_text(mr, sc->txt.len ? sc->txt.data : sc->think.data, sc->txt.len ? sc->txt.len : sc->think.len);
         if (mh == dh) return k;
     }
     return 0;
@@ -435,22 +436,15 @@ int session_search_messages(const char *cwd, const char *active_session_file, co
     if (!out_json) return -1;
     buf_clear(out_json);
     const char *es = (scope && *scope) ? scope : "current", *er = (role_filter && *role_filter) ? role_filter : "any";
-    if (strcmp(es, "current") && strcmp(es, "previous") && strcmp(es, "all")) {
-        buf_puts(out_json, "{\"ok\":false,\"error\":\"invalid scope\"}"); return -1;
-    }
-    if (strcmp(er, "any") && strcmp(er, "user") && strcmp(er, "assistant") && strcmp(er, "tool") && strcmp(er, "thinking")) {
-        buf_puts(out_json, "{\"ok\":false,\"error\":\"invalid role\"}"); return -1;
-    }
+    if (strcmp(es, "current") && strcmp(es, "previous") && strcmp(es, "all")) { buf_puts(out_json, "{\"ok\":false,\"error\":\"invalid scope\"}"); return -1; }
+    if (strcmp(er, "any") && strcmp(er, "user") && strcmp(er, "assistant") && strcmp(er, "tool") && strcmp(er, "thinking")) { buf_puts(out_json, "{\"ok\":false,\"error\":\"invalid role\"}"); return -1; }
     size_t lim = limit == 0 ? 10 : (limit > 50 ? 50 : limit), qlen = (query && *query) ? strlen(query) : 0;
     const char *q = qlen ? query : NULL;
     Buf matches; buf_init(&matches);
     MsgSearchCtx sc = { .q = q, .qlen = qlen, .role = er, .limit = lim, .around_index = around_index, .matches_buf = &matches };
     pick_prefilter(q, qlen, &sc.pre_q, &sc.pre_qlen);
-    if (around_index >= 0) {
-        sc.min_idx = (uint64_t)around_index > context ? (size_t)((uint64_t)around_index - context) : 0;
-        sc.max_idx = (size_t)((uint64_t)around_index + context);
-    }
-    buf_init(&sc.last_line);
+    if (around_index >= 0) { sc.min_idx = (uint64_t)around_index > context ? (size_t)((uint64_t)around_index - context) : 0; sc.max_idx = (size_t)((uint64_t)around_index + context); }
+    buf_init(&sc.last_line); buf_init(&sc.txt); buf_init(&sc.think); arena_init(&sc.a, 4096);
     if (!strcmp(es, "current") || !strcmp(es, "all")) {
         sc.sid = active_session_id; sc.title = ""; sc.scope_lbl = "current";
         bool has_file = active_session_file && *active_session_file;
@@ -464,14 +458,13 @@ int session_search_messages(const char *cwd, const char *active_session_file, co
             if (around_index >= 0 && (idx < sc.min_idx || idx > sc.max_idx)) continue;
             size_t mlen = strlen(mem_history[i]);
             if (around_index < 0 && sc.pre_qlen > 0 && !bs_fast_memmem_ci(mem_history[i], mlen, sc.pre_q, sc.pre_qlen)) continue;
-            Arena a; arena_init(&a, 4096); Json *m = json_parse(&a, mem_history[i], mlen, NULL, 0);
+            arena_reset(&sc.a); buf_clear(&sc.txt); buf_clear(&sc.think);
+            Json *m = json_parse(&sc.a, mem_history[i], mlen, NULL, 0);
             const char *mr = (m && m->kind == J_OBJ) ? json_str(m, "role", "") : "";
-            Buf txt, think; buf_init(&txt); buf_init(&think);
-            if (!strcmp(mr, "assistant")) extract_assistant_parts(json_get(m, "content"), json_get(m, "tool_calls"), json_str(m, "reasoning_content", NULL), &txt, &think);
-            else bs_sess_text_of_json(json_get(m, "content"), &txt);
-            if (!(dedup && sc.saw_compact && !strcmp(mr, "user") && txt.data && !strncmp(txt.data, "[Compacted context]", 19)))
-                match_and_emit(&sc, idx, mr, json_str(m, "tool_call_id", ""), &txt, &think, dedup);
-            buf_free(&txt); buf_free(&think); arena_free(&a);
+            if (!strcmp(mr, "assistant")) extract_assistant_parts(json_get(m, "content"), json_get(m, "tool_calls"), json_str(m, "reasoning_content", NULL), &sc.txt, &sc.think);
+            else bs_sess_text_of_json(json_get(m, "content"), &sc.txt);
+            if (!(dedup && sc.saw_compact && !strcmp(mr, "user") && sc.txt.data && !strncmp(sc.txt.data, "[Compacted context]", 19)))
+                match_and_emit(&sc, idx, mr, json_str(m, "tool_call_id", ""), &sc.txt, &sc.think, dedup);
         }
     }
     buf_free(&sc.last_line); sc.track_tail = false;
@@ -487,6 +480,7 @@ int session_search_messages(const char *cwd, const char *active_session_file, co
             free(items);
         }
     }
+    buf_free(&sc.txt); buf_free(&sc.think); arena_free(&sc.a);
     buf_printf(out_json, "{\"ok\":true,\"matches\":[%s],\"total_scanned\":%zu}", matches.data ? matches.data : "", sc.total_scanned);
     buf_free(&matches); return 0;
 }

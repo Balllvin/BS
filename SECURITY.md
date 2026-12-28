@@ -7,40 +7,44 @@ Please report security issues privately through GitHub Security Advisories on
 
 ## Network & telemetry
 
-BS has zero telemetry. Harness telemetry, feedback upload, vendor login, and
-remote listeners are disabled. Outbound connections occur only to:
+BS has zero telemetry, zero OpenTelemetry collectors, zero feedback uploads,
+and no remote kill switches. Outbound connections occur only to:
 
-1. **Your configured model provider** (`openrouter.ai` or a provider you added).
-2. **OpenRouter web tools** (`openrouter:web_search` / `openrouter:web_fetch`)
-   when enabled and using an OpenRouter key (blocked in `strict` sandbox).
-3. **GitHub (`api.github.com` / `github.com`)** when checking for or downloading
-   `bscode` releases (`bscode update`, or the optional daily notice). Disable the
-   daily check with `auto_update = false` or `BSCODE_NO_UPDATE_CHECK=1`.
-4. **npm registry (`registry.npmjs.org`)** during `install.sh` or `bscode update`
-   when installing dependencies from `npm-shrinkwrap.json`.
+1. **Your configured model provider** (`openrouter.ai`, a local server, or a
+   provider you added).
+2. **OpenRouter web tools** (`web_search` / `web_fetch`) when enabled and
+   authorized (blocked in `strict` sandbox).
+3. **Configured peers (`bscode peerd`)** over pinned-TLS (SHA-256 certificate
+   fingerprint verification + constant-time Bearer token auth) or SSH when you
+   run peer sync/tunneling.
+4. **GitHub (`api.github.com` / `github.com`)** when checking for or downloading
+   `bscode` releases (`bscode update`, or the optional daily notice). Disable
+   the daily check with `auto_update = false` (`updateCheck: false`) or
+   `BSCODE_NO_UPDATE_CHECK=1`.
 
 Run `/privacy` in the TUI at any time to inspect active endpoints and storage
 paths.
 
-## API keys & secret protection
+## API keys & storage isolation
 
-- Saved keys live in `~/.bs/keys.json` with `0600` permissions inside `~/.bs`
-  (`0700`). BS never silently reads `.env` files (use `bscode login --import-env`
-  to import explicitly).
-- API keys are passed to the harness over a private bridge pipe rather than
-  process environment variables, so tool subprocesses (`bash`, skills, MCP)
-  cannot inspect them via `env`.
-- Logs, stderr, and session transcripts redact bearer tokens and known key
-  prefixes.
-- Sensitive paths (`~/.bs/keys.json`, `~/.bs/logs`, `~/.ssh`, `~/.aws`, browser
-  profiles, `.env` files, and similar credential locations) are hidden from the
-  shell sandbox and refused by file tools.
+- Saved keys live in `~/.bs/keys.json` (`0600`) inside `~/.bs` (`0700`). BS
+  reads keys only from environment variables and `~/.bs/keys.json` and does not
+  read `~/.dsh/.credentials.yaml` or project `.env` files (use
+  `bscode login --import-env` to import explicitly).
+- Sessions live in `~/.bs/sessions` (`0700`, files `0600`), completely isolated
+  from third-party agent directories.
+- Tool subprocess environments scrub variables containing `KEY`, `TOKEN`, or
+  `SECRET`.
+- Sensitive paths (`~/.bs/keys.json`, `~/.bs/config.json`, `~/.bs/sessions`,
+  `~/.bs/logs`, `~/.bs/peer-tokens.json`, `~/.bs/peerd-key.pem`, `~/.ssh`,
+  `~/.aws`, browser profiles, `.env` files, and legacy `.dsh` paths) are hidden
+  from the shell sandbox and refused by file tools.
 
 ## Sandbox & destructive command guard
 
 - `ask` (default) and `workspace-write` confine writes to the project and temp
-  directories and block shell network access unless explicitly approved or
-  started with `--tool-network`.
+  directories (`bwrap` on Linux, `sandbox-exec` on macOS) and block shell
+  network access unless explicitly approved or started with `--tool-network`.
 - In `ask` mode, destructive shell commands (`rm`, `rmdir`, `shred`, `mkfs`,
   `dd of=`, `truncate`, `find -delete`, recursive `chmod`/`chown`,
   `git reset --hard`, `git clean -f`, force pushes, `git checkout -- .`,
@@ -56,25 +60,15 @@ paths.
 
 ## Reproducible installs & updates
 
-- `install.sh` and `bscode update` verify `SHA256SUMS` before unpacking, stage
-  into a temporary directory, and run `npm ci --omit=dev --ignore-scripts`
-  against the shipped `npm-shrinkwrap.json` so exact versions and integrity
-  hashes are enforced and no dependency lifecycle scripts run.
-- Every staged file is verified against the release manifest and smoke-tested
-  before replacing the active installation.
-- Audit any installed copy anytime with `bscode update --verify`.
+- `install.sh` and `bscode update` download the standalone native C11 release
+  archive, verify its SHA-256 against `SHA256SUMS` before unpacking, smoke-test
+  the binary, and replace `~/.local/bin/bscode` atomically.
+- Audit any installed binary anytime with `bscode update --verify`.
 
 ## Known limitations
 
 - `always-approve`, `--sandbox off`, `sandbox_mode off`, and `!cmd` in the TUI
   are unsandboxed by design.
 - `auto` mode auto-approves destructive commands within the workspace sandbox.
-- On Linux Landlock, sensitive files created after a command starts inside an
-  already-granted folder are not retroactively hidden (bubblewrap does not have
-  this limitation).
-- Running with `BS_NO_BRIDGE=1` disables bridge-enforced network blocking and
-  path hiding (env scrubbing and file-tool checks remain active).
 - MCP servers run outside the shell sandbox with a scrubbed environment; only
   configure trusted servers.
-- The bridge plugin hooks internals of `@deepseek-ai/dsh` `0.2.2-rc.5`; run
-  `bscode doctor` after any backend change to verify bridge health.

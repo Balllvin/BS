@@ -2,42 +2,49 @@
 
 /* ---------- Render Line Buffers & Plain Wrapping ---------- */
 
-static void rlines_reserve(TuiRLines *rl, size_t extra) {
+void tui_rlines_reserve(TuiRLines *rl, size_t extra) {
     if (rl->len + extra <= rl->cap) return;
     size_t ncap = rl->cap ? rl->cap * 2 : 64;
     while (ncap < rl->len + extra) ncap *= 2;
     MdLine *nl = (MdLine *)realloc(rl->lines, ncap * sizeof(MdLine));
     if (!nl) abort();
-    rl->lines = nl;
-    rl->cap = ncap;
+    rl->lines = nl; rl->cap = ncap;
+}
+
+static void tui_rlines_push_plain_take(TuiRLines *rl, Buf *ln, int fg, int bg, bool hb, bool bd, bool it) {
+    tui_rlines_reserve(rl, 1);
+    size_t len = 0; char *txt = buf_take(ln, &len);
+    MdSpan *sp = (MdSpan *)malloc(sizeof(MdSpan)); if (!sp) abort();
+    *sp = (MdSpan){txt, len, fg, bg, hb, bd, it, false, false, 0};
+    rl->lines[rl->len++] = (MdLine){sp, 1, 1, bg, hb};
 }
 
 void tui_rlines_push_plain(TuiRLines *rl, const char *txt, int fg, int bg, bool hb, bool bd, bool it) {
-    rlines_reserve(rl, 1);
+    tui_rlines_reserve(rl, 1);
     const char *s = txt ? txt : "";
-    MdSpan *sp = (MdSpan *)malloc(sizeof(MdSpan));
-    if (!sp) abort();
+    MdSpan *sp = (MdSpan *)malloc(sizeof(MdSpan)); if (!sp) abort();
     *sp = (MdSpan){bs_strdup(s), strlen(s), fg, bg, hb, bd, it, false, false, 0};
     rl->lines[rl->len++] = (MdLine){sp, 1, 1, bg, hb};
 }
 
-void tui_rlines_free(TuiRLines *rl) {
-    if (!rl) return;
-    for (size_t i = 0; i < rl->len; i++) {
-        MdLine *ln = &rl->lines[i];
-        for (size_t j = 0; j < ln->n_spans; j++) free(ln->spans[j].text);
-        free(ln->spans);
-    }
-    free(rl->lines);
-    memset(rl, 0, sizeof(*rl));
+bool tui_copy_chat_selection(TuiState *t) {
+    if (!t || !t->csel_active || t->cols < 2) return false;
+    TuiRLines cl = {0}; tui_build_transcript(t, t->cols - 1, &cl);
+    Buf sel; buf_init(&sel);
+    md_extract_lines_sel(&cl, t->csel_l0, t->csel_c0, t->csel_l1, t->csel_c1, &sel);
+    tui_rlines_free(&cl);
+    bool ok = (sel.len > 0);
+    if (ok) { tui_copy_to_clipboard(sel.data, sel.len); char msg[64]; snprintf(msg, sizeof(msg), "copied %zu chars", tui_utf8_cols(sel.data, sel.len)); tui_set_toast(t, msg); }
+    buf_free(&sel); return ok;
 }
 
 void tui_wrap_plain(TuiRLines *rl, const char *p1, const char *p2, const char *text,
                     int w, int fg, int bg, bool hb, bool bd, bool it) {
     if (!rl) return;
     const char *pfx1 = p1 ? p1 : "", *pfx2 = p2 ? p2 : "";
-    int cw = w - (int)tui_utf8_cols(pfx1, strlen(pfx1));
-    if (cw < 8) cw = 8;
+    int pc1 = (int)tui_utf8_cols(pfx1, strlen(pfx1)), pc2 = (int)tui_utf8_cols(pfx2, strlen(pfx2));
+    int cw = w - (pc1 > pc2 ? pc1 : pc2);
+    if (cw < 4) cw = 4;
     const char *p = text ? text : "";
     bool first = true;
     do {
@@ -54,10 +61,8 @@ void tui_wrap_plain(TuiRLines *rl, const char *p1, const char *p2, const char *t
             Buf ln; buf_init(&ln);
             buf_puts(&ln, first ? pfx1 : pfx2);
             buf_push(&ln, p + off, end - off);
-            tui_rlines_push_plain(rl, ln.data ? ln.data : "", fg, bg, hb, bd, it);
-            buf_free(&ln);
-            first = false;
-            off = end;
+            tui_rlines_push_plain_take(rl, &ln, fg, bg, hb, bd, it);
+            first = false; off = end;
             while (off < slen && p[off] == ' ') off++;
         } while (off < slen);
         p = nl ? nl + 1 : p + slen;
@@ -68,7 +73,7 @@ void tui_wrap_plain(TuiRLines *rl, const char *p1, const char *p2, const char *t
 
 static void clone_md_lines(TuiRLines *rl, const MdLines *ml) {
     if (!ml->len) return;
-    rlines_reserve(rl, ml->len);
+    tui_rlines_reserve(rl, ml->len);
     for (size_t i = 0; i < ml->len; i++) {
         const MdLine *src = &ml->lines[i];
         MdLine dst = {NULL, src->n_spans, src->n_spans, src->line_bg, src->has_line_bg};
@@ -90,7 +95,7 @@ static void append_md_lines(TuiRLines *rl, Entry *e, int w, int sbg, bool sel) {
         MdLines ml = {0};
         md_render("...", w, "\xe2\x97\x8f ", "  ", C_TEAL, C_FG, sbg, sel, sel, &ml);
         if (ml.len > 0) {
-            rlines_reserve(rl, ml.len);
+            tui_rlines_reserve(rl, ml.len);
             memcpy(&rl->lines[rl->len], ml.lines, ml.len * sizeof(MdLine));
             rl->len += ml.len;
         }
@@ -101,11 +106,7 @@ static void append_md_lines(TuiRLines *rl, Entry *e, int w, int sbg, bool sel) {
         e->cached_w != w || e->cached_sbg != sbg || e->cached_sel != sel) {
         md_lines_free(&e->cached_md);
         md_render(txt, w, "\xe2\x97\x8f ", "  ", C_TEAL, C_FG, sbg, sel, sel, &e->cached_md);
-        e->cached_len = e->text.len;
-        e->cached_w = w;
-        e->cached_sbg = sbg;
-        e->cached_sel = sel;
-        e->cached_valid = true;
+        e->cached_len = e->text.len; e->cached_w = w; e->cached_sbg = sbg; e->cached_sel = sel; e->cached_valid = true;
     }
     clone_md_lines(rl, &e->cached_md);
 }
@@ -121,23 +122,21 @@ static void render_tool_entry(const TuiState *t, const Entry *e, int w, int sbg,
     if (!*txt) return;
 
     size_t ml = open ? 4096 : (e->ok ? 1 : 3), ln = 0, tl = 0;
+    Buf one; buf_init(&one);
     for (const char *p = txt; *p; ) {
         const char *nl = strchr(p, '\n');
         size_t len = nl ? (size_t)(nl - p) : strlen(p);
         if (ln < ml) {
             bool del = len > 0 && p[0] == '-' && (len < 3 || strncmp(p, "---", 3) != 0);
             bool ins = len > 0 && p[0] == '+' && (len < 3 || strncmp(p, "+++", 3) != 0);
-            Buf one; buf_init(&one); buf_push(&one, p, len);
+            buf_clear(&one); buf_push(&one, p, len);
             tui_wrap_plain(rl, ln == 0 ? "  \xe2\x8e\xbf " : "    ", "    ",
-                           one.data ? one.data : "", w,
-                           del ? C_RED : ins ? C_GREEN : C_COMMENT,
-                           del ? C_DEL_BG : ins ? C_INS_BG : sbg,
-                           del || ins || sel, false, false);
-            buf_free(&one);
+                           one.data ? one.data : "", w, del ? C_RED : ins ? C_GREEN : C_COMMENT,
+                           del ? C_DEL_BG : ins ? C_INS_BG : sbg, del || ins || sel, false, false);
         }
-        ln++; tl++;
-        p = nl ? nl + 1 : p + len;
+        ln++; tl++; p = nl ? nl + 1 : p + len;
     }
+    buf_free(&one);
     if (tl > ml) {
         char mr[96];
         snprintf(mr, sizeof(mr), "    ... %zu more lines (ctrl+o / Enter)", tl - ml);
@@ -163,36 +162,20 @@ static void render_plan_entry(const char *txt, int w, int sbg, bool sel, TuiRLin
 
 static void render_entry_lines(TuiState *t, Entry *e, int w, int sbg, bool sel, TuiRLines *rl, bool *tog) {
     const char *txt = e->text.data ? e->text.data : "";
-    if (e->kind == ENT_USER) {
-        tui_wrap_plain(rl, " \xe2\x9d\xaf ", "   ", txt, w, C_FG, sel ? C_PB_ACT : C_BG_HL, true, false, false);
-    } else if (e->kind == ENT_ASST) {
-        append_md_lines(rl, e, w, sbg, sel);
-    } else if (e->kind == ENT_THOUGHT) {
+    if (e->kind == ENT_USER) tui_wrap_plain(rl, " \xe2\x9d\xaf ", "   ", txt, w, C_FG, sel ? C_PB_ACT : C_BG_HL, true, false, false);
+    else if (e->kind == ENT_ASST) append_md_lines(rl, e, w, sbg, sel);
+    else if (e->kind == ENT_THOUGHT) {
         bool open = t->expand_all || ((bool)t->expand_thinking != (bool)e->expanded);
         *tog = (*txt != '\0');
         if (!open) {
-            char m[128];
-            snprintf(m, sizeof(m), "%s %s (%zu bytes)  ctrl+e to expand",
-                     e->open ? TUI_SPIN[t->tick % 10] : "\xe2\x9c\xbb",
-                     e->open ? "Thinking..." : "Thought", e->text.len);
+            char m[128]; snprintf(m, sizeof(m), "%s %s (%zu bytes)  ctrl+e to expand", e->open ? TUI_SPIN[t->tick % 10] : "\xe2\x9c\xbb", e->open ? "Thinking..." : "Thought", e->text.len);
             tui_rlines_push_plain(rl, m, C_DARK5, sbg, sel, false, true);
-        } else {
-            tui_rlines_push_plain(rl, "\xe2\x9c\xbb Thinking", C_DARK5, sbg, sel, false, true);
-            tui_wrap_plain(rl, "  ", "  ", txt, w, C_DARK5, sbg, sel, false, true);
-        }
-    } else if (e->kind == ENT_TOOL) {
-        *tog = (*txt != '\0');
-        render_tool_entry(t, e, w, sbg, sel, rl);
-    } else if (e->kind == ENT_SUBAGENT) {
-        tui_render_subagent_card(t, e, w, sbg, sel, rl);
-    } else if (e->kind == ENT_PLAN) {
-        render_plan_entry(txt, w, sbg, sel, rl);
-    } else if (e->kind == ENT_NOTICE) {
-        const char *pfx = e->level == 2 ? "\xe2\x9c\x97 " : e->level == 1 ? "! " : "\xc2\xb7 ";
-        tui_wrap_plain(rl, pfx, "  ", txt, w, e->level == 2 ? C_RED : e->level == 1 ? C_YELLOW : C_DARK5, sbg, sel, false, false);
-    } else {
-        tui_wrap_plain(rl, "", "", txt, w, C_COMMENT, sbg, sel, false, false);
-    }
+        } else { tui_rlines_push_plain(rl, "\xe2\x9c\xbb Thinking", C_DARK5, sbg, sel, false, true); tui_wrap_plain(rl, "  ", "  ", txt, w, C_DARK5, sbg, sel, false, true); }
+    } else if (e->kind == ENT_TOOL) { *tog = (*txt != '\0'); render_tool_entry(t, e, w, sbg, sel, rl); }
+    else if (e->kind == ENT_SUBAGENT) tui_render_subagent_card(t, e, w, sbg, sel, rl);
+    else if (e->kind == ENT_PLAN) render_plan_entry(txt, w, sbg, sel, rl);
+    else if (e->kind == ENT_NOTICE) tui_wrap_plain(rl, e->level == 2 ? "\xe2\x9c\x97 " : e->level == 1 ? "! " : "\xc2\xb7 ", "  ", txt, w, e->level == 2 ? C_RED : e->level == 1 ? C_YELLOW : C_DARK5, sbg, sel, false, false);
+    else tui_wrap_plain(rl, "", "", txt, w, C_COMMENT, sbg, sel, false, false);
 }
 
 void tui_build_transcript(TuiState *t, int w, TuiRLines *rl) {
@@ -230,7 +213,7 @@ void tui_drop_push(TuiState *t, const char *left, const char *right, const char 
     t->drop[t->n_drop++] = (DropRow){bs_strdup(left ? left : ""), bs_strdup(right ? right : ""), bs_strdup(value ? value : "")};
 }
 
-static void format_model_hint(const BsConfig *cfg, const CatalogModel *m, char *out, size_t cap) {
+void tui_format_model_hint(const BsConfig *cfg, const CatalogModel *m, char *out, size_t cap) {
     char cb[24] = "";
     if (m->ctx > 0) tui_fmt_tok((uint64_t)m->ctx, cb, sizeof(cb));
     bool is_loc = is_localhost_provider(cfg, m->provider);
@@ -299,7 +282,7 @@ static void drop_push_models(TuiState *t, const char *qbuf, bool include_inherit
             if (!hit) continue;
             used[i] = true;
             char hint[160], val[256];
-            format_model_hint(&t->s->cfg, &models[i], hint, sizeof(hint));
+            tui_format_model_hint(&t->s->cfg, &models[i], hint, sizeof(hint));
             if (is_loc && localhost_disp_unique(&t->s->cfg, models, n_models, disp)) snprintf(val, sizeof(val), "%s", disp);
             else snprintf(val, sizeof(val), "%s:%s", models[i].provider, id);
             tui_drop_push(t, disp, hint, val);
@@ -341,7 +324,7 @@ static void rebuild_arg_dropdown(TuiState *t, const char *cmd, char *qbuf) {
         drop_push_opt(t, qbuf, sub ? "inherit" : "default", sub ? "same as parent effort" : hint, sub ? "inherit" : "default");
         for (size_t i = 0; i < nl; i++) drop_push_opt(t, qbuf, lv[i], hint, lv[i]);
         t->drop_kind = DROP_ARG;
-        snprintf(t->drop_title, sizeof(t->drop_title), " %s (%s)%s ", sub ? "Subagent effort" : "Effort", disp,
+        snprintf(t->drop_title, sizeof(t->drop_title), " %s (%.56s)%s ", sub ? "Subagent effort" : "Effort", disp,
                  so ? " \xc2\xb7 session" : pr ? " \xc2\xb7 project" : "");
     } else if (!strcmp(cmd, "/mode")) {
         set_drop_scope_flags(t, cmd, qbuf, true, false, &so, NULL);
@@ -365,14 +348,29 @@ static void rebuild_arg_dropdown(TuiState *t, const char *cmd, char *qbuf) {
         static const char *const sy[3][2] = {{"--pull","pull sessions from peers"},{"--push","push sessions to peers"},{"--cwd","sync current project only"}};
         drop_push_opt_table(t, qbuf, sy, 3);
         t->drop_kind = DROP_ARG; snprintf(t->drop_title, sizeof(t->drop_title), " Sync ");
+    } else if (!strcmp(cmd, "/remote")) {
+        set_drop_scope_flags(t, cmd, qbuf, false, false, NULL, NULL);
+        char eh[128], ch[128]; tui_host_names(&t->s->cfg, eh, ch);
+        bool is_rem = eh[0] && ch[0] && strcasecmp(eh, ch) != 0, ch_seen = !is_rem;
+        if (eh[0]) drop_push_opt(t, qbuf, eh, is_rem ? "active \xc2\xb7 remote (running here)" : "active \xc2\xb7 local (this computer)", eh);
+        for (size_t i = 0; i < t->s->cfg.n_peers; i++) {
+            const PeerConfig *peer = &t->s->cfg.peers[i];
+            if (eh[0] && !strcasecmp(peer->name, eh)) continue;
+            bool is_cl = ch[0] && !strcasecmp(peer->name, ch); if (is_cl) ch_seen = true;
+            const char *h = is_cl ? "local (this computer)" : (peer->peerd_url ? peer->peerd_url : (peer->ssh ? peer->ssh : "peer"));
+            drop_push_opt(t, qbuf, peer->name, h, peer->name);
+        }
+        if (!ch_seen && ch[0]) drop_push_opt(t, qbuf, ch, "local (this computer)", ch);
+        t->drop_kind = DROP_ARG; snprintf(t->drop_title, sizeof(t->drop_title), " Remote host ");
     } else {
         static const char *const vs[4][2] = {{"off","no variant suffix"},{"nitro","throughput priority"},{"floor","lowest price"},{"exacto","tool-calling accuracy"}};
-        static const char *const ma[7][2] = {{"off","default (0)"},{"1","solo (no subagents)"},{"2","up to 2 agents"},{"3","up to 3 agents"},{"4","up to 4 agents"},{"6","up to 6 agents"},{"8","up to 8 agents"}};
+        static const char *const ma[8][2] = {{"5","default per chat (5)"},{"1","solo (no subagents)"},{"2","up to 2 agents"},{"4","up to 4 agents"},{"8","up to 8 agents"},{"total 20","mac/local limit (20)"},{"total 10","mac/local limit (10)"},{"off","default (0)"}};
+        static const char *const mta[5][2] = {{"20","default mac/local limit (20)"},{"10","up to 10 on mac"},{"15","up to 15 on mac"},{"30","up to 30 on mac"},{"off","unlimited (0)"}};
         static const char *const ds[5][2] = {{"readme","project overview"},{"commands","all CLI & slash commands"},{"security","sandbox & privacy"},{"changelog","release notes"},{"credits","upstream credits"}};
         static const char *const ms[2][2] = {{"on","enable mouse wheel & clicks"},{"off","disable mouse capture"}};
         static const char *const im[2][2] = {{"paste","attach from clipboard"},{"clear","remove attachments"}};
         static const struct { const char *cmd, *title; bool s, p; const char *const (*rows)[2]; size_t n; } TBL[] = {
-            {"/variant"," Variant ",true,true,vs,4}, {"/max-agents"," Max agents ",true,true,ma,7},
+            {"/variant"," Variant ",true,true,vs,4}, {"/max-agents"," Max agents ",true,true,ma,8}, {"/max-total-agents"," Total agents ",false,false,mta,5},
             {"/docs"," Docs ",false,false,ds,5}, {"/mouse"," Mouse ",false,false,ms,2}, {"/image"," Attach ",false,false,im,2},
         };
         for (size_t i = 0; i < sizeof(TBL) / sizeof(TBL[0]); i++) {
@@ -420,10 +418,7 @@ void tui_rebuild_dropdown(TuiState *t) {
 
 /* ---------- Prompt Layout ---------- */
 
-void tui_prompt_layout_free(PromptLayout *pl) {
-    if (!pl) return;
-    free(pl->rows); memset(pl, 0, sizeof(*pl));
-}
+void tui_prompt_layout_free(PromptLayout *pl) { if (pl) { free(pl->rows); memset(pl, 0, sizeof(*pl)); } }
 
 static void prompt_layout_push(PromptLayout *pl, size_t sb, size_t eb, int ncols, bool hard_end) {
     if (pl->n_rows == pl->cap_rows) {

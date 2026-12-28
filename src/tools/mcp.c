@@ -10,20 +10,11 @@ struct McpClient {
     uint64_t next_id;
     Buf rx;
     char *url;
+    char *session_id;
     HttpHeader *headers;
     size_t n_headers;
+    pthread_mutex_t mu;
 };
-
-static void jstr(Buf *b, const char *s) { buf_push_c(b, '"'); json_escape_append(b, s, strlen(s)); buf_push_c(b, '"'); }
-
-static int write_all_mcp(int fd, const void *buf, size_t len) {
-    const char *p = (const char *)buf;
-    for (size_t off = 0; off < len; ) {
-        ssize_t nw = write(fd, p + off, len - off);
-        if (nw > 0) off += (size_t)nw; else if (nw < 0 && errno == EINTR) continue; else return -1;
-    }
-    return 0;
-}
 
 static char **merge_env(const HttpHeader *extra, size_t n_extra) {
     char **base = build_sanitized_env(); if (!extra || !n_extra) return base;
@@ -69,43 +60,53 @@ static int extract_rpc_result(const Json *msg, Json **out_res, char *err, size_t
     return 0;
 }
 
-static int mcp_rpc(McpClient *c, const char *method, const char *params_json, bool is_notify, int timeout_ms,
-                   Arena *a, Json **out_res, char *err, size_t err_cap) {
+static int mcp_rpc_locked(McpClient *c, const char *method, const char *params_json, bool is_notify, int timeout_ms,
+                          Arena *a, Json **out_res, char *err, size_t err_cap, bool *out_expired) {
+    if (out_expired) *out_expired = false;
     if (!c || !method) return -1;
     int tmo = timeout_ms > 0 ? timeout_ms : c->timeout_ms; uint64_t rid = is_notify ? 0 : c->next_id++;
     Buf req; buf_init(&req); buf_puts(&req, "{\"jsonrpc\":\"2.0\"");
     if (!is_notify) buf_printf(&req, ",\"id\":%llu", (unsigned long long)rid);
-    buf_puts(&req, ",\"method\":"); jstr(&req, method);
+    buf_puts(&req, ",\"method\":"); bs_jstr(&req, method);
     if (params_json && params_json[0]) buf_printf(&req, ",\"params\":%s", params_json);
     buf_puts(&req, "}\n");
     if (c->is_http) {
-        HttpHeader *hdrs = (HttpHeader *)malloc((c->n_headers + 2) * sizeof(HttpHeader)); if (!hdrs) abort();
+        HttpHeader *hdrs = (HttpHeader *)malloc((c->n_headers + 3) * sizeof(HttpHeader)); if (!hdrs) abort();
         size_t nh = 0; bool has_ct = false, has_acc = false;
         for (size_t i = 0; i < c->n_headers; i++) {
             if (!strcasecmp(c->headers[i].name, "content-type")) has_ct = true;
             if (!strcasecmp(c->headers[i].name, "accept")) has_acc = true;
+            if ((c->session_id && c->session_id[0]) && !strcasecmp(c->headers[i].name, "mcp-session-id")) continue;
             hdrs[nh++] = c->headers[i];
         }
         if (!has_ct) hdrs[nh++] = (HttpHeader){"Content-Type", "application/json"};
         if (!has_acc) hdrs[nh++] = (HttpHeader){"Accept", "application/json, text/event-stream"};
-        HttpResponse resp;
+        if ((c->session_id && c->session_id[0])) hdrs[nh++] = (HttpHeader){"Mcp-Session-Id", c->session_id};
+        HttpResponse resp = {0};
         int rc = http_request("POST", c->url, hdrs, nh, req.data, req.len - 1, NULL, tmo, &resp);
         free(hdrs); buf_free(&req);
-        if (rc != 0 || resp.status < 200 || resp.status >= 300) { if (err) snprintf(err, err_cap, "MCP HTTP %d", resp.status); http_response_free(&resp); return -1; }
+        if (rc != 0 || resp.status < 200 || resp.status >= 300) {
+            if (rc == 0 && out_expired && (resp.status == 404 ||
+                (resp.status == 400 && resp.body.data && resp.body.len && bs_fast_memmem_ci(resp.body.data, resp.body.len, "session", 7))))
+                *out_expired = true;
+            if (err) { if (rc != 0) snprintf(err, err_cap, "MCP HTTP transport error"); else snprintf(err, err_cap, "MCP HTTP %d", resp.status); }
+            http_response_free(&resp); return -1;
+        }
+        if (resp.mcp_session_id && resp.mcp_session_id[0]) { free(c->session_id); c->session_id = bs_strdup(resp.mcp_session_id); }
         if (is_notify) { http_response_free(&resp); return 0; }
         Json *msg = parse_http_rpc_body(a, &resp, rid); http_response_free(&resp);
         return extract_rpc_result(msg, out_res, err, err_cap);
     }
-    int wrc = write_all_mcp(c->in_fd, req.data, req.len); buf_free(&req);
+    int wrc = bs_write_all_fd(c->in_fd, req.data, req.len); buf_free(&req);
     if (wrc != 0) { if (err) snprintf(err, err_cap, "MCP stdin write failed"); return -1; }
     if (is_notify) return 0;
-    uint64_t deadline = now_ms() + (uint64_t)tmo;
+    uint64_t deadline = now_mono_ms() + (uint64_t)tmo;
     for (;;) {
         char *nl = c->rx.data ? (char *)memchr(c->rx.data, '\n', c->rx.len) : NULL;
         if (!nl) {
-            uint64_t cur = now_ms(); if (cur >= deadline) { if (err) snprintf(err, err_cap, "MCP %s timed out", method); return -1; }
+            uint64_t cur = now_mono_ms(); if (cur >= deadline) { if (err) snprintf(err, err_cap, "MCP %s timed out", method); return -1; }
             struct pollfd pfd = {c->out_fd, POLLIN, 0}; int pr = poll(&pfd, 1, (int)(deadline - cur));
-            if (pr < 0) { if (errno == EINTR) continue; return -1; }
+            if (pr < 0) { if (errno == EINTR) continue; if (err) snprintf(err, err_cap, "MCP %s poll failed: %s", method, strerror(errno)); return -1; }
             if (pr == 0) continue;
             char tmp[4096]; ssize_t nr = read(c->out_fd, tmp, sizeof(tmp));
             if (nr > 0) buf_push(&c->rx, tmp, (size_t)nr);
@@ -113,16 +114,37 @@ static int mcp_rpc(McpClient *c, const char *method, const char *params_json, bo
             continue;
         }
         size_t llen = (size_t)(nl - c->rx.data); Json *msg = json_parse(a, c->rx.data, llen, NULL, 0);
-        memmove(c->rx.data, nl + 1, c->rx.len - (llen + 1)); c->rx.len -= (llen + 1);
+        buf_consume(&c->rx, llen + 1);
         if (msg && (uint64_t)json_i64(msg, "id", -1) == rid) return extract_rpc_result(msg, out_res, err, err_cap);
     }
+}
+
+static int mcp_http_init_locked(McpClient *c) {
+    free(c->session_id); c->session_id = NULL;
+    Arena a; arena_init(&a, 4096); Json *res = NULL;
+    int rc = mcp_rpc_locked(c, "initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"" BS_COMMAND "\",\"version\":\"" BS_VERSION "\"}}", false, c->timeout_ms, &a, &res, NULL, 0, NULL);
+    arena_free(&a);
+    if (rc != 0) return -1;
+    Arena na; arena_init(&na, 1024);
+    (void)mcp_rpc_locked(c, "notifications/initialized", NULL, true, c->timeout_ms, &na, NULL, NULL, 0, NULL);
+    arena_free(&na);
+    return 0;
+}
+
+static int mcp_rpc(McpClient *c, const char *method, const char *params_json, bool is_notify, int timeout_ms,
+                   Arena *a, Json **out_res, char *err, size_t err_cap) {
+    if (!c || !method) return -1;
+    pthread_mutex_lock(&c->mu);
+    int rc = mcp_rpc_locked(c, method, params_json, is_notify, timeout_ms, a, out_res, err, err_cap, NULL);
+    pthread_mutex_unlock(&c->mu);
+    return rc;
 }
 
 McpClient *mcp_connect(const McpServerConfig *cfg, int timeout_ms) {
     if (!cfg || !cfg->enabled) return NULL;
     int tmo = timeout_ms > 0 ? timeout_ms : MCP_DEF_TIMEOUT_MS;
     McpClient *c = (McpClient *)calloc(1, sizeof(McpClient)); if (!c) abort();
-    c->timeout_ms = tmo; c->next_id = 1; c->pid = -1; c->in_fd = -1; c->out_fd = -1; buf_init(&c->rx);
+    pthread_mutex_init(&c->mu, NULL); c->timeout_ms = tmo; c->next_id = 1; c->pid = -1; c->in_fd = -1; c->out_fd = -1; buf_init(&c->rx);
     if (cfg->url && cfg->url[0]) {
         c->is_http = true; c->url = bs_strdup(cfg->url);
         if (cfg->n_headers && cfg->headers) {
@@ -149,10 +171,10 @@ McpClient *mcp_connect(const McpServerConfig *cfg, int timeout_ms) {
         int fl = fcntl(op[0], F_GETFL, 0); if (fl >= 0) fcntl(op[0], F_SETFL, fl | O_NONBLOCK);
         c->pid = pid; c->in_fd = ip[1]; c->out_fd = op[0];
     } else { mcp_disconnect(c); return NULL; }
-    Arena a; arena_init(&a, 4096); Json *res = NULL;
-    int rc = mcp_rpc(c, "initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"" BS_COMMAND "\",\"version\":\"" BS_VERSION "\"}}", false, tmo, &a, &res, NULL, 0);
-    arena_free(&a); if (rc != 0) { mcp_disconnect(c); return NULL; }
-    Arena na; arena_init(&na, 1024); (void)mcp_rpc(c, "notifications/initialized", NULL, true, tmo, &na, NULL, NULL, 0); arena_free(&na);
+    pthread_mutex_lock(&c->mu);
+    int rc = mcp_http_init_locked(c);
+    pthread_mutex_unlock(&c->mu);
+    if (rc != 0) { mcp_disconnect(c); return NULL; }
     return c;
 }
 
@@ -164,9 +186,9 @@ void mcp_disconnect(McpClient *c) {
         kill(c->pid, SIGTERM); int st = 0;
         if (waitpid(c->pid, &st, WNOHANG) == 0) { struct pollfd p = {-1, 0, 0}; (void)poll(&p, 0, 50); if (waitpid(c->pid, &st, WNOHANG) == 0) { kill(c->pid, SIGKILL); while (waitpid(c->pid, &st, 0) < 0 && errno == EINTR) {} } }
     }
-    buf_free(&c->rx); free(c->url);
+    buf_free(&c->rx); free(c->url); free(c->session_id);
     for (size_t i = 0; i < c->n_headers; i++) { free((char *)c->headers[i].name); free((char *)c->headers[i].value); }
-    free(c->headers); free(c);
+    free(c->headers); pthread_mutex_destroy(&c->mu); free(c);
 }
 
 int mcp_list_tools(McpClient *c, const char *server_name, McpTool **out, size_t *out_n) {
@@ -174,7 +196,7 @@ int mcp_list_tools(McpClient *c, const char *server_name, McpTool **out, size_t 
     *out = NULL; *out_n = 0; size_t cap = 0; char *cursor = NULL;
     for (int page = 0; page < 64; page++) {
         Buf prm; buf_init(&prm);
-        if (cursor && cursor[0]) { buf_puts(&prm, "{\"cursor\":"); jstr(&prm, cursor); buf_push_c(&prm, '}'); } else buf_puts(&prm, "{}");
+        if (cursor && cursor[0]) { buf_puts(&prm, "{\"cursor\":"); bs_jstr(&prm, cursor); buf_push_c(&prm, '}'); } else buf_puts(&prm, "{}");
         free(cursor); cursor = NULL;
         Arena a; arena_init(&a, 16384); Json *res = NULL;
         int rc = mcp_rpc(c, "tools/list", prm.data, false, c->timeout_ms, &a, &res, NULL, 0); buf_free(&prm);
@@ -197,11 +219,31 @@ int mcp_list_tools(McpClient *c, const char *server_name, McpTool **out, size_t 
 
 int mcp_call_tool(McpClient *c, const char *tool_name, const char *args_json, Buf *out) {
     if (!c || !tool_name || !out) return -1;
-    buf_clear(out); Buf prm; buf_init(&prm);
-    buf_puts(&prm, "{\"name\":"); jstr(&prm, tool_name);
-    buf_printf(&prm, ",\"arguments\":%s}", (args_json && args_json[0]) ? args_json : "{}");
-    Arena a; arena_init(&a, 16384); Json *res = NULL; char err[256] = {0};
-    int rc = mcp_rpc(c, "tools/call", prm.data, false, c->timeout_ms, &a, &res, err, sizeof(err)); buf_free(&prm);
+    buf_clear(out);
+    Arena a; arena_init(&a, 16384);
+    const char *raw_args = (args_json && args_json[0]) ? args_json : "{}";
+    char jerr[128] = {0};
+    Json *parsed_args = json_parse(&a, raw_args, strlen(raw_args), jerr, sizeof(jerr));
+    if (!parsed_args || parsed_args->kind != J_OBJ) {
+        buf_printf(out, "invalid JSON arguments for MCP tool: %s", jerr[0] ? jerr : "object expected");
+        arena_free(&a); return -1;
+    }
+    Buf prm; buf_init(&prm);
+    buf_puts(&prm, "{\"name\":"); bs_jstr(&prm, tool_name);
+    buf_puts(&prm, ",\"arguments\":"); json_write(&prm, parsed_args); buf_push_c(&prm, '}');
+    Json *res = NULL; char err[256] = {0}; bool expired = false;
+    pthread_mutex_lock(&c->mu);
+    int rc = mcp_rpc_locked(c, "tools/call", prm.data, false, c->timeout_ms, &a, &res, err, sizeof(err), &expired);
+    if (rc != 0 && c->is_http && expired) {
+        if (mcp_http_init_locked(c) == 0) {
+            res = NULL; err[0] = '\0';
+            rc = mcp_rpc_locked(c, "tools/call", prm.data, false, c->timeout_ms, &a, &res, err, sizeof(err), NULL);
+        } else {
+            snprintf(err, sizeof(err), "MCP session expired; this tool call was not run");
+        }
+    }
+    pthread_mutex_unlock(&c->mu);
+    buf_free(&prm);
     if (rc != 0) { buf_puts(out, err[0] ? err : "MCP tools/call failed"); arena_free(&a); return -1; }
     bool is_err = json_bool(res, "isError", false); Json *content = json_get(res, "content");
     if (content && content->kind == J_ARR && content->u.arr.len > 0) {

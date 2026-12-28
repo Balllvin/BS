@@ -21,6 +21,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -38,12 +39,19 @@
 
 #define BS_NAME "BS"
 #define BS_COMMAND "bscode"
-#define BS_VERSION "2.2.1"
+#define BS_VERSION "2.5.0"
 #define BS_DEFAULT_MODEL "poolside/laguna-s-2.1:free"
 #define BS_OPENROUTER_BASE "https://openrouter.ai/api/v1"
 #define BS_PEERD_DEFAULT_PORT 7473
 #define BS_UPDATE_REPO "Balllvin/BS"
 #define BS_COMPACT_TARGET_TOKENS 250000
+#if defined(__APPLE__)
+#define BS_OS_NAME "macos"
+#elif defined(__linux__)
+#define BS_OS_NAME "linux"
+#else
+#define BS_OS_NAME "unknown"
+#endif
 
 /* ---------- Growable Buffer & Bump Arena ---------- */
 typedef struct { char *data; size_t len, cap; } Buf;
@@ -81,6 +89,11 @@ static inline void *arena_alloc(Arena *a, size_t sz) {
     }
     return arena_alloc_slow(a, aligned);
 }
+static inline void arena_reset(Arena *a) {
+    if (!a || !a->head) return;
+    for (ArenaBlock *b = a->head->next; b; ) { ArenaBlock *nx = b->next; free(b); b = nx; }
+    a->head->next = NULL; a->head->used = 0;
+}
 
 /* ---------- Compact JSON AST (Arena + Hash Index) ---------- */
 typedef enum { J_NULL = 0, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ } JsonKind;
@@ -110,6 +123,14 @@ void json_obj_del(Json *obj, const char *key);
 void json_arr_push(Arena *a, Json *arr, Json *val);
 void json_escape_append(Buf *b, const char *s, size_t len);
 void json_write(Buf *b, const Json *v);
+Json *json_parse_file_obj(Arena *a, const char *path, size_t max_bytes);
+static inline void bs_jstr_n(Buf *b, const char *s, size_t n) { buf_push_c(b, '"'); json_escape_append(b, s ? s : "", s ? n : 0); buf_push_c(b, '"'); }
+static inline void bs_jstr(Buf *b, const char *s) { bs_jstr_n(b, s, s ? strlen(s) : 0); }
+static inline void bs_jkv_str(Buf *b, bool comma, const char *k, const char *v) { if (comma) buf_push_c(b, ','); bs_jstr(b, k); buf_push_c(b, ':'); bs_jstr(b, v); }
+static inline void bs_jstr_or_null(Buf *b, const char *s) { if (s && *s) bs_jstr(b, s); else buf_puts(b, "null"); }
+static inline void buf_consume(Buf *b, size_t n) { if (!b || !b->data || !n) return; if (n >= b->len) { b->len = 0; b->data[0] = '\0'; return; } memmove(b->data, b->data + n, b->len - n); b->len -= n; b->data[b->len] = '\0'; }
+static inline size_t bs_utf8_trunc_len(const char *s, size_t max_b) { if (!s) return 0; size_t n = strlen(s); if (n <= max_b) return n; for (n = max_b; n > 0 && ((unsigned char)s[n] & 0xC0U) == 0x80U; n--) {} return n; }
+static inline bool bs_str_is_blank(const char *s, size_t n) { if (!s) return true; for (size_t i = 0; i < n; i++) if (!isspace((unsigned char)s[i])) return false; return true; }
 
 /* ---------- Utilities, Crypto, Process, Zstd ---------- */
 void sha256_bytes(const void *data, size_t len, uint8_t out[32]);
@@ -121,7 +142,8 @@ bool ct_eq(const char *a, const char *b);
 void b64_encode(const uint8_t *in, size_t n, Buf *out);
 bool b64_decode(const char *in, size_t n, Buf *out);
 void gen_uuid_v4(char out[37]); void gen_random_hex(size_t bytes, char *out);
-uint64_t now_ms(void); void format_iso_utc(uint64_t ms, char out[32]);
+uint64_t now_ms(void); uint64_t now_mono_ms(void); void format_iso_utc(uint64_t ms, char out[32]);
+int bs_write_all_fd(int fd, const void *data, size_t len); bool bs_is_valid_utf8(const char *s, size_t len); int bs_hex_val(char c);
 int ensure_dir_p(const char *path, mode_t mode);
 int write_atomic(const char *path, const void *data, size_t len, mode_t mode);
 int read_file_buf(const char *path, size_t max_bytes, Buf *out);
@@ -130,7 +152,9 @@ bool find_in_path(const char *name, char *out, size_t out_cap);
 int set_file_mtime_ms(const char *path, uint64_t mtime_ms);
 bool glob_match(const char *pat, const char *text);
 void trim_ascii(char *s); char *bs_strdup(const char *s); void str_list_free(char **items, size_t n);
-bool bs_fast_memmem_ci(const char *hay, size_t hlen, const char *needle, size_t nlen);
+const char *bs_memmem_ci(const char *hay, size_t hlen, const char *needle, size_t nlen);
+static inline bool bs_fast_memmem_ci(const char *hay, size_t hlen, const char *needle, size_t nlen) { return bs_memmem_ci(hay, hlen, needle, nlen) != NULL; }
+const char *bs_sniff_media_mime(const uint8_t *u, size_t n);
 
 typedef struct { const char *key, *val; } BsEnvOverride;
 char **bs_build_env_ov(const BsEnvOverride *ov, size_t n_ov);
@@ -149,7 +173,7 @@ int zstd_stream_lines(const char *path, zstd_line_cb cb, void *ctx);
 int zstd_rewrite_frame0(const char *path, const char *new_line, size_t new_len, Buf *out_bytes);
 
 /* ---------- TLS + HTTP/1.1 ---------- */
-typedef struct { int status; char *content_type, *location; Buf body; } HttpResponse;
+typedef struct { int status, retry_after_ms; char *content_type, *location, *mcp_session_id; Buf body; } HttpResponse;
 typedef struct { const char *name, *value; } HttpHeader;
 typedef int (*http_chunk_cb)(const char *data, size_t len, void *ctx);
 typedef int (*http_sse_cb)(const char *event_name, const char *data, size_t len, void *ctx);
@@ -159,8 +183,8 @@ int http_request(const char *method, const char *url, const HttpHeader *headers,
                  const void *body, size_t body_len, const char *pin_fp_hex, int timeout_ms, HttpResponse *out);
 int http_stream_sse(const char *method, const char *url, const HttpHeader *headers, size_t n_headers,
                     const void *body, size_t body_len, const char *pin_fp_hex, int timeout_ms,
-                    volatile sig_atomic_t *cancel_flag, int *out_status, Buf *out_err_body,
-                    http_sse_cb cb, void *ctx);
+                    volatile sig_atomic_t *cancel_flag, int *out_status, int *out_retry_after_ms,
+                    Buf *out_err_body, http_sse_cb cb, void *ctx);
 int http_download_file(const char *url, const HttpHeader *headers, size_t n_headers,
                        const char *dest_path, int timeout_ms, uint64_t *out_bytes);
 void http_pool_clear(void);
@@ -187,7 +211,7 @@ typedef enum { MODE_ASK = 0, MODE_PLAN, MODE_AUTO, MODE_DONT_ASK, MODE_ALWAYS_AP
 typedef enum { SANDBOX_READ_ONLY = 0, SANDBOX_WORKSPACE_WRITE, SANDBOX_DANGER_FULL_ACCESS } SandboxPreset;
 
 typedef struct {
-    char home[PATH_MAX], bs_home[PATH_MAX], harness_home[PATH_MAX], config_file[PATH_MAX];
+    char home[PATH_MAX], bs_home[PATH_MAX], sessions_dir[PATH_MAX], config_file[PATH_MAX];
     char keys_file[PATH_MAX], peer_tokens_file[PATH_MAX], peerd_cert[PATH_MAX], peerd_key[PATH_MAX];
     char model_cache[PATH_MAX], update_cache[PATH_MAX], session_titles[PATH_MAX], logs_dir[PATH_MAX];
     char kv_cache[PATH_MAX], kv_cache_splash[PATH_MAX];
@@ -210,21 +234,25 @@ typedef struct {
     char *subagent_model_mode, *subagent_model, *subagent_effort_mode, *subagent_effort;
     SubagentOption *subagent_model_opts, *subagent_effort_opts;
     size_t n_fallback_models, n_subagent_model_opts, n_subagent_effort_opts, n_providers, n_peers, n_openrouter_models;
-    bool has_explicit_fallback, agents_skills, update_check, team, tool_network, show_thinking, remember_tool_approvals, plan_mode, show_tips;
+    bool has_explicit_fallback, agents_skills, update_check, team, tool_network, show_thinking, remember_tool_approvals, plan_mode, show_tips, no_mcp;
     ProviderConfig *providers; PeerConfig *peers; char **openrouter_models;
-    size_t max_steps, max_repeat_tool_calls, max_subagents, max_agents, compact_threshold, auto_continue, n_mcp_servers, n_allow_rules, n_deny_rules;
+    size_t max_steps, max_repeat_tool_calls, max_subagents, max_agents, max_total_agents, compact_threshold, auto_continue, n_mcp_servers, n_allow_rules, n_deny_rules;
     uint64_t kv_cache_ttl, approval_key_window_ms;
     int web_tools;
     char *update_channel, *harness_mode, *web_model, *sandbox, **allow_rules, **deny_rules, *rules;
-    char *default_selected_permission, *project_file, *raw_user_json;
+    char *default_selected_permission, *project_file, *raw_user_json, *remote_host;
     McpServerConfig *mcp_servers;
 } BsConfig;
 
-extern const char *const bs_cfg_efforts[7];
-static inline void bs_cfg_path_join(char *dst, size_t cap, const char *a, const char *b) {
+extern const char *const bs_cfg_efforts[8];
+static inline bool bs_path_join2(char *dst, size_t cap, const char *a, const char *b) {
+    if (!dst || !cap || !a || !b) return false;
     size_t al = strlen(a), bl = strlen(b);
-    if (al + 1 + bl >= cap) dst[0] = '\0'; else { memcpy(dst, a, al); dst[al] = '/'; memcpy(dst + al + 1, b, bl + 1); }
+    if (al && a[al - 1] == '/') al--;
+    if (al + 1 + bl >= cap) { dst[0] = '\0'; return false; }
+    memcpy(dst, a, al); dst[al] = '/'; memcpy(dst + al + 1, b, bl + 1); return true;
 }
+#define bs_cfg_path_join(dst, cap, a, b) ((void)bs_path_join2((dst), (cap), (a), (b)))
 static inline bool bs_cfg_in3(const char *s, const char *a, const char *b, const char *c) {
     return !strcmp(s, a) || !strcmp(s, b) || (c && !strcmp(s, c));
 }
@@ -323,10 +351,9 @@ int session_search_messages(const char *cwd, const char *active_session_file, co
 void bs_sess_norm_path(const char *in, char *out, size_t cap); bool bs_sess_valid_id(const char *id);
 uint64_t bs_sess_stat_mtime_ms(const struct stat *st);
 void bs_sess_utf8_copy_trunc(char *dst, size_t cap, const char *src, size_t max_chars);
-void bs_sess_resolve_harness_dir(const BsPaths *p, bool allow_env, char *out, size_t cap);
 void bs_sess_each_project_dir(const char *root, const char *cwd, bs_sess_proj_dir_cb cb, void *ctx);
 bool bs_sess_find_best_log(const char *dir, Buf *out_path, char *out_name, size_t name_cap);
-void bs_sess_json_str_kv(Buf *b, const char *k, const char *v, bool comma);
+static inline int bs_sess_resolve(const char *id, const char *cwd, SessionMeta *out) { return session_find((id && *id) ? id : "last", cwd, out); }
 void bs_sess_text_of_json(const Json *c, Buf *out); Json *bs_sess_load_titles_obj(Arena *a);
 bool bs_sess_build_meta_from_cand(const char *file_path, const char *file_name, uint64_t mtime_ms, uint64_t size,
                                   const Json *titles_obj, SessionMeta *out);
@@ -347,10 +374,11 @@ typedef struct { int fd; void *ssl; bool from_pool, keep_alive; char key[512]; }
 bool net_normalize_pin_hex(const char *pin, char out[65]);
 int net_remaining_ms(uint64_t dl, bool has_dl);
 int net_poll_fd_dl(int fd, short events, uint64_t dl, bool has_dl, volatile sig_atomic_t *cancel);
-int net_io_write_all(int fd, void *ssl, const void *buf, size_t len, int timeout_ms);
+int net_io_write_all_c(int fd, void *ssl, const void *buf, size_t len, int timeout_ms, volatile sig_atomic_t *cancel);
 ssize_t net_io_read_some(int fd, void *ssl, void *buf, size_t cap, int timeout_ms, volatile sig_atomic_t *cancel);
-int net_conn_open(const char *host, uint16_t port, bool is_https, const char *pin_norm, int timeout_ms, NetHttpConn *out);
+int net_conn_open_c(const char *host, uint16_t port, bool is_https, const char *pin_norm, int timeout_ms, volatile sig_atomic_t *cancel, NetHttpConn *out);
 void net_conn_close(NetHttpConn *c); void net_pool_release(NetHttpConn *c);
+void net_set_tcp_keepalive(int fd);
 
 typedef struct { char token[128], fp[65], url[256]; } PeerCred;
 typedef struct { uint16_t port; char **models; size_t n_models; } PeerSrv;
@@ -358,9 +386,7 @@ typedef struct {
     bool reachable; char target[260], transport[32], os[32], arch[32], version[64], home[PATH_MAX], err[256];
     uint64_t latency_ms; PeerSrv *srvs; size_t n_srvs;
 } PeerProbe;
-void peers_buf_jstr(Buf *b, const char *s); void peers_buf_jstr_or_null(Buf *b, const char *s);
 bool peers_valid_peer_name(const char *s); bool peers_valid_ssh_host(const char *s);
-Json *peers_read_json_obj(Arena *a, const char *path, size_t max_b);
 int peers_run_proc_io(char *const argv[], const void *in_d, size_t in_l, int to_ms, Buf *out, Buf *err_b);
 size_t peers_ssh_targets(const BsConfig *cfg, const char *name, const PeerConfig *peer, const char *out[2]);
 int peers_run_ssh(const char *const *targets, size_t nt, const char *rcmd, const void *in_d, size_t in_l,

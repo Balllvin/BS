@@ -8,17 +8,6 @@ typedef struct {
     bool done;
 } BgJobSnapshot;
 
-static int write_all_fd(int fd, const void *buf, size_t len) {
-    const unsigned char *p = (const unsigned char *)buf;
-    for (size_t off = 0; off < len;) {
-        ssize_t nw = write(fd, p + off, len - off);
-        if (nw > 0) off += (size_t)nw;
-        else if (nw < 0 && errno == EINTR) continue;
-        else return -1;
-    }
-    return 0;
-}
-
 static void timespec_after_ms(struct timespec *ts, uint64_t delta_ms) {
     clock_gettime(CLOCK_REALTIME, ts);
     uint64_t nsec = (uint64_t)ts->tv_nsec + (delta_ms % 1000ULL) * 1000000ULL;
@@ -44,10 +33,11 @@ static void *drainer_thread(void *arg) {
                 char tmp[8192];
                 ssize_t nr = read(job->out_fd, tmp, sizeof(tmp));
                 if (nr > 0) {
-                    if (job->log_fd >= 0) (void)write_all_fd(job->log_fd, tmp, (size_t)nr);
-                    pthread_mutex_lock(&tbl->mu);
-                    job->output_bytes += (size_t)nr;
-                    pthread_mutex_unlock(&tbl->mu);
+                    if (job->log_fd >= 0 && bs_write_all_fd(job->log_fd, tmp, (size_t)nr) == 0) {
+                        pthread_mutex_lock(&tbl->mu);
+                        job->output_bytes += (size_t)nr;
+                        pthread_mutex_unlock(&tbl->mu);
+                    }
                 } else if (nr == 0 || (nr < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
                     eof = true; break;
                 } else if (errno != EINTR) break;
@@ -62,7 +52,7 @@ static void *drainer_thread(void *arg) {
     int code = (wr == job->pid) ? (WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? 128 + WTERMSIG(st) : -1) : -1;
     pthread_mutex_lock(&tbl->mu);
     job->exit_code = code;
-    job->finished_ms = now_ms();
+    job->finished_ms = now_mono_ms();
     job->done = true;
     pthread_cond_broadcast(&tbl->cv);
     pthread_mutex_unlock(&tbl->mu);
@@ -74,18 +64,20 @@ static bool all_jobs_done_locked(const BgJobTable *tbl) {
     return true;
 }
 
-/* Returns 0=done, 1=cancelled, 2=deadline reached. Caller holds tbl->mu. */
+/* Returns 0=done, 1=cancelled, 2=deadline, 3=backgrounded, 4=subagent_done. Caller holds tbl->mu. */
 static int wait_locked_until(BgJobTable *tbl, const BgJob *job, uint64_t deadline,
-                             volatile sig_atomic_t *cancel_flag) {
+                             volatile sig_atomic_t *cancel_flag, volatile sig_atomic_t *bg_flag,
+                             bs_sub_wake_fn wake_cb, void *wake_ctx) {
     for (;;) {
         if (job ? job->done : all_jobs_done_locked(tbl)) return 0;
-        if (cancel_flag && *cancel_flag) return 1;
-        uint64_t cur = now_ms();
+        if (cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)) return 1;
+        if (bg_flag && __atomic_load_n(bg_flag, __ATOMIC_ACQUIRE)) { __atomic_store_n(bg_flag, 0, __ATOMIC_RELEASE); return 3; }
+        if (wake_cb && wake_cb(wake_ctx, NULL, NULL)) return 4;
+        uint64_t cur = now_mono_ms();
         if (cur >= deadline) return 2;
         uint64_t rem = deadline - cur;
-        uint64_t step = (cancel_flag && rem > BG_POLL_STEP_MS) ? BG_POLL_STEP_MS : rem;
-        struct timespec ts;
-        timespec_after_ms(&ts, step);
+        uint64_t step = ((cancel_flag || bg_flag || wake_cb) && rem > BG_POLL_STEP_MS) ? BG_POLL_STEP_MS : rem;
+        struct timespec ts; timespec_after_ms(&ts, step);
         pthread_cond_timedwait(&tbl->cv, &tbl->mu, &ts);
     }
 }
@@ -107,7 +99,7 @@ void bg_jobs_free(BgJobTable *tbl) {
         any_active = true;
     }
     if (any_active) {
-        (void)wait_locked_until(tbl, NULL, now_ms() + BG_KILL_GRACE_MS, NULL);
+        (void)wait_locked_until(tbl, NULL, now_mono_ms() + BG_KILL_GRACE_MS, NULL, NULL, NULL, NULL);
         for (size_t i = 0; i < tbl->len; i++) {
             if (!tbl->jobs[i]->done) send_group_signal(tbl->jobs[i]->pgid, tbl->jobs[i]->pid, SIGKILL);
         }
@@ -153,13 +145,13 @@ int bg_adopt_running_child(BgJobTable *tbl, pid_t pid, pid_t pgid, int out_fd,
     snprintf(job->log_path, sizeof(job->log_path), "/tmp/bscode-bg-%ld-%s.log", (long)getpid(), job->id);
     int log_fd = open(job->log_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (log_fd < 0) { free(job); return -1; }
-    if (captured && captured_len > 0 && write_all_fd(log_fd, captured, captured_len) != 0) goto fail;
+    if (captured && captured_len > 0 && bs_write_all_fd(log_fd, captured, captured_len) != 0) goto fail;
 
     job->tbl = tbl; job->pid = pid; job->pgid = (pgid > 0) ? pgid : pid;
     job->out_fd = out_fd; job->log_fd = log_fd;
     job->cmd = bs_strdup(cmd ? cmd : "");
     if (!job->cmd) goto fail;
-    job->started_ms = now_ms();
+    job->started_ms = now_mono_ms();
     job->output_bytes = (captured && captured_len > 0) ? captured_len : 0;
     job->exit_code = -1;
 
@@ -246,8 +238,7 @@ int bg_spawn_cmd(BgJobTable *tbl, const char *cmd, const char *cwd,
 }
 
 static int set_json_error(Buf *out, const char *msg) {
-    const char *m = msg ? msg : "error";
-    buf_clear(out); buf_puts(out, "{\"error\":\""); json_escape_append(out, m, strlen(m)); buf_puts(out, "\"}");
+    buf_clear(out); buf_puts(out, "{\"error\":"); bs_jstr(out, msg ? msg : "error"); buf_push_c(out, '}');
     return -1;
 }
 
@@ -278,7 +269,7 @@ static void job_snapshot_locked(const BgJob *job, BgJobSnapshot *snap) {
 
 static Json *snapshot_to_json(Arena *a, const BgJobSnapshot *snap) {
     Json *obj = json_new_obj(a);
-    uint64_t end_ms = snap->done ? snap->finished_ms : now_ms();
+    uint64_t end_ms = snap->done ? snap->finished_ms : now_mono_ms();
     json_obj_set(a, obj, "id", json_new_str(a, snap->id));
     json_obj_set(a, obj, "cmd", json_new_str(a, snap->cmd));
     json_obj_set(a, obj, "running", json_new_bool(a, !snap->done));
@@ -329,7 +320,11 @@ static void append_output_fields(Arena *a, Json *obj, const BgJobSnapshot *snap,
     uint64_t actual_off = 0, next_off = 0;
     bool trunc = false;
     if (read_log_output(snap->log_path, has_offset, req_offset, max_bytes,
-                        &data, &actual_off, &next_off, &trunc) != 0) buf_clear(&data);
+                        &data, &actual_off, &next_off, &trunc) != 0) {
+        int e = errno;
+        buf_clear(&data);
+        buf_printf(&data, "[failed to read job log %s: %s]", snap->log_path, strerror(e));
+    }
     json_obj_set(a, obj, "output", json_new_strn(a, data.data ? data.data : "", data.len));
     json_obj_set(a, obj, "offset", json_new_num(a, (double)actual_off));
     json_obj_set(a, obj, "next_offset", json_new_num(a, (double)next_off));
@@ -344,8 +339,8 @@ static size_t parse_tail_bytes(const Json *args) {
     return (v->u.num >= (double)BG_MAX_TAIL_BYTES) ? BG_MAX_TAIL_BYTES : (size_t)v->u.num;
 }
 
-int bg_job_tool_exec(BgJobTable *tbl, const char *args_json,
-                     volatile sig_atomic_t *cancel_flag, Buf *out) {
+int bg_job_tool_exec_ex(BgJobTable *tbl, const char *args_json, volatile sig_atomic_t *cancel_flag,
+                        volatile sig_atomic_t *bg_flag, bs_sub_wake_fn wake_cb, void *wake_ctx, Buf *out) {
     if (!out) return -1;
     buf_clear(out);
     if (!tbl) return set_json_error(out, "background job table unavailable");
@@ -383,12 +378,14 @@ int bg_job_tool_exec(BgJobTable *tbl, const char *args_json,
                 timeout_ms = (tv->u.num <= 0.0) ? 0
                            : (tv->u.num >= (double)BG_MAX_WAIT_MS) ? BG_MAX_WAIT_MS : (int)tv->u.num;
             }
-            int wr = wait_locked_until(tbl, job, now_ms() + (uint64_t)timeout_ms, cancel_flag);
+            int wr = wait_locked_until(tbl, job, now_mono_ms() + (uint64_t)timeout_ms, cancel_flag, bg_flag, wake_cb, wake_ctx);
             BgJobSnapshot snap; job_snapshot_locked(job, &snap);
             pthread_mutex_unlock(&tbl->mu);
             Json *obj = snapshot_to_json(&a, &snap);
             json_obj_set(&a, obj, "timed_out", json_new_bool(&a, wr == 2));
             json_obj_set(&a, obj, "cancelled", json_new_bool(&a, wr == 1));
+            if (wr == 3) json_obj_set(&a, obj, "backgrounded", json_new_bool(&a, true));
+            if (wr == 4) json_obj_set(&a, obj, "subagent_done", json_new_bool(&a, true));
             append_output_fields(&a, obj, &snap, false, 0, parse_tail_bytes(args));
             rc = write_json_out(out, obj);
         } else if (!strcmp(action, "kill")) {
@@ -396,9 +393,9 @@ int bg_job_tool_exec(BgJobTable *tbl, const char *args_json,
             if (!was_done) {
                 pid_t pgid = job->pgid, pid = job->pid;
                 send_group_signal(pgid, pid, SIGTERM);
-                if (wait_locked_until(tbl, job, now_ms() + BG_KILL_GRACE_MS, NULL) != 0) {
+                if (wait_locked_until(tbl, job, now_mono_ms() + BG_KILL_GRACE_MS, NULL, NULL, NULL, NULL) != 0) {
                     send_group_signal(pgid, pid, SIGKILL);
-                    (void)wait_locked_until(tbl, job, now_ms() + BG_KILL_GRACE_MS, NULL);
+                    (void)wait_locked_until(tbl, job, now_mono_ms() + BG_KILL_GRACE_MS, NULL, NULL, NULL, NULL);
                 }
             }
             BgJobSnapshot snap; job_snapshot_locked(job, &snap);
@@ -425,58 +422,49 @@ int bg_job_tool_exec(BgJobTable *tbl, const char *args_json,
     return rc;
 }
 
-int timer_tool_exec(BgJobTable *tbl, const char *args_json,
-                    volatile sig_atomic_t *cancel_flag, Buf *out) {
+int timer_tool_exec_ex(BgJobTable *tbl, const char *args_json, volatile sig_atomic_t *cancel_flag,
+                       volatile sig_atomic_t *bg_flag, bs_sub_wake_fn wake_cb, void *wake_ctx, Buf *out) {
     if (!out) return -1;
-    buf_clear(out);
-    Arena a; arena_init(&a, 2048);
+    buf_clear(out); Arena a; arena_init(&a, 2048);
     Json *args = parse_tool_args(&a, args_json, out);
     if (!args) { arena_free(&a); return -1; }
-
     const char *until_id = json_str(args, "until_job_id", NULL);
     if (until_id && !until_id[0]) until_id = NULL;
     const char *note = json_str(args, "note", NULL);
-    const Json *sv = json_get(args, "seconds");
-    double seconds = 0.0;
+    const Json *sv = json_get(args, "seconds"); double seconds = 0.0;
     if (sv && sv->kind == J_NUM && isfinite(sv->u.num)) seconds = sv->u.num;
     else if (until_id) seconds = 30.0;
     else { arena_free(&a); return set_json_error(out, "missing or invalid seconds"); }
-    if (seconds < 0.1) seconds = 0.1;
-    if (seconds > 300.0) seconds = 300.0;
-
+    if (seconds < 0.1) seconds = 0.1; else if (seconds > 300.0) seconds = 300.0;
+    bool until_is_sub = false;
     if (until_id) {
-        if (!tbl) { arena_free(&a); return set_json_error(out, "background job table unavailable"); }
-        pthread_mutex_lock(&tbl->mu);
-        BgJob *chk = job_find_locked(tbl, until_id);
-        pthread_mutex_unlock(&tbl->mu);
-        if (!chk) { arena_free(&a); return set_json_error(out, "unknown until_job_id"); }
+        BgJob *chk = NULL;
+        if (tbl) { pthread_mutex_lock(&tbl->mu); chk = job_find_locked(tbl, until_id); pthread_mutex_unlock(&tbl->mu); }
+        if (!chk && wake_cb) { (void)wake_cb(wake_ctx, until_id, &until_is_sub); }
+        if (!chk && !until_is_sub) { arena_free(&a); return set_json_error(out, tbl ? "unknown until_job_id" : "background job table unavailable"); }
     }
-
     uint64_t wait_ms = (uint64_t)llround(seconds * 1000.0);
     if (wait_ms < 100ULL) wait_ms = 100ULL; else if (wait_ms > 300000ULL) wait_ms = 300000ULL;
-    uint64_t start_ms = now_ms(), deadline = start_ms + wait_ms;
-    const char *reason = "elapsed";
-    BgJobSnapshot snap;
-    bool have_snap = false;
-    if (until_id) {
-        pthread_mutex_lock(&tbl->mu);
-        BgJob *job = job_find_locked(tbl, until_id);
+    uint64_t start_ms = now_mono_ms(), deadline = start_ms + wait_ms;
+    const char *reason = "elapsed"; BgJobSnapshot snap; bool have_snap = false;
+    if (until_id && !until_is_sub) {
+        pthread_mutex_lock(&tbl->mu); BgJob *job = job_find_locked(tbl, until_id);
         if (job) {
-            int wr = wait_locked_until(tbl, job, deadline, cancel_flag);
-            reason = (wr == 0) ? "job_done" : (wr == 1) ? "cancelled" : "elapsed";
+            int wr = wait_locked_until(tbl, job, deadline, cancel_flag, bg_flag, wake_cb, wake_ctx);
+            reason = (wr == 0) ? "job_done" : (wr == 1) ? "cancelled" : (wr == 3) ? "backgrounded" : (wr == 4) ? "subagent_done" : "elapsed";
             job_snapshot_locked(job, &snap); have_snap = true;
         }
         pthread_mutex_unlock(&tbl->mu);
     } else {
         for (;;) {
-            if (cancel_flag && *cancel_flag) { reason = "cancelled"; break; }
-            uint64_t cur = now_ms();
-            if (cur >= deadline) { reason = "elapsed"; break; }
-            uint64_t rem = deadline - cur;
-            bs_sleep_ms((int)((rem < BG_POLL_STEP_MS) ? rem : BG_POLL_STEP_MS));
+            if (wake_cb && wake_cb(wake_ctx, until_is_sub ? until_id : NULL, NULL)) { reason = "subagent_done"; break; }
+            if (cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)) { reason = "cancelled"; break; }
+            if (bg_flag && __atomic_load_n(bg_flag, __ATOMIC_ACQUIRE)) { __atomic_store_n(bg_flag, 0, __ATOMIC_RELEASE); reason = "backgrounded"; break; }
+            uint64_t cur = now_mono_ms(); if (cur >= deadline) { reason = "elapsed"; break; }
+            uint64_t rem = deadline - cur; bs_sleep_ms((int)((rem < BG_POLL_STEP_MS) ? rem : BG_POLL_STEP_MS));
         }
     }
-    uint64_t end_ms = now_ms();
+    uint64_t end_ms = now_mono_ms();
     double waited_sec = (end_ms >= start_ms) ? (double)(end_ms - start_ms) / 1000.0 : 0.0;
     Json *res = json_new_obj(&a);
     json_obj_set(&a, res, "waited_sec", json_new_num(&a, round(waited_sec * 1000.0) / 1000.0));

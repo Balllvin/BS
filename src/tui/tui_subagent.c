@@ -2,29 +2,16 @@
 
 static void sanitize_oneline(const char *src, char *out, size_t cap) {
     if (!out || !cap) return;
-    out[0] = '\0';
-    if (!src || !*src) return;
-    size_t slen = strlen(src);
-    Buf b; buf_init(&b);
-    for (size_t i = 0; i < slen && b.len + 4 < cap; ) {
+    out[0] = '\0'; if (!src || !*src) return;
+    size_t len = strlen(src), o = 0;
+    for (size_t i = 0; i < len && o + 1 < cap; ) {
         unsigned char c = (unsigned char)src[i];
-        if (c == '\n' || c == '\r' || c == '\t') {
-            if (b.len && b.data[b.len - 1] != ' ') buf_push_c(&b, ' ');
-            i++;
-        } else if (c < 0x20) i++;
-        else {
-            size_t nx = tui_utf8_next(src, slen, i);
-            if (b.len + (nx - i) >= cap) break;
-            buf_push(&b, src + i, nx - i);
-            i = nx;
-        }
+        if (c == '\n' || c == '\r' || c == '\t') { if (o > 0 && out[o - 1] != ' ') out[o++] = ' '; i++; }
+        else if (c < 0x20 || (c == ' ' && o == 0)) i++;
+        else { size_t nx = tui_utf8_next(src, len, i), cl = nx - i; if (o + cl >= cap) break; memcpy(out + o, src + i, cl); o += cl; i = nx; }
     }
-    const char *s = b.data ? b.data : "";
-    while (*s == ' ') s++;
-    snprintf(out, cap, "%s", s);
-    size_t len = strlen(out);
-    while (len > 0 && out[len - 1] == ' ') out[--len] = '\0';
-    buf_free(&b);
+    while (o > 0 && out[o - 1] == ' ') o--;
+    out[o] = '\0';
 }
 
 static void log_ensure_nl(SubagentView *sv) {
@@ -33,11 +20,7 @@ static void log_ensure_nl(SubagentView *sv) {
 
 static void log_append_output_line(SubagentView *sv, const char *src) {
     if (!src || !*src) return;
-    size_t len = strlen(src);
-    if (len > MAX_TOOL_OUTPUT) {
-        tui_append_cell_safe(&sv->log, src, MAX_TOOL_OUTPUT);
-        buf_printf(&sv->log, "\n... [truncated %zu bytes]", len - MAX_TOOL_OUTPUT);
-    } else tui_append_cell_safe(&sv->log, src, len);
+    tui_append_trunc(&sv->log, src, strlen(src));
     log_ensure_nl(sv);
 }
 
@@ -102,6 +85,7 @@ void tui_subagent_finish_active(TuiState *t) {
     uint64_t now = now_ms();
     for (size_t i = 0; i < t->n_subagents; i++) {
         if (!t->subagents[i].running) continue;
+        if (t->s && bs_agent_sub_is_active(t->s, t->subagents[i].id)) continue;
         t->subagents[i].running = false; t->subagents[i].has_finished = true; t->subagents[i].finished_ms = now;
         Entry *e = find_entry_for_subagent(t, (int)i);
         if (e) e->running = false;
@@ -199,7 +183,10 @@ bool tui_subagent_handle_event(TuiState *t, const UiEv *ev) {
     else if (!strcmp(ev->kind, "subagent_delta")) append_stream_section(t, ev, 2, "Output", "responding...");
     else if (!strcmp(ev->kind, "subagent_tool_start")) handle_subagent_tool_start(t, ev);
     else if (!strcmp(ev->kind, "subagent_tool_end")) handle_subagent_tool_end(t, ev);
-    else if (!strcmp(ev->kind, "subagent_status")) {
+    else if (!strcmp(ev->kind, "subagent_stats")) {
+        int sv_idx = -1; SubagentView *sv = ensure_subagent(t, ev->tool, &sv_idx);
+        if (ev->has_stats) { sv->decode_tok_s = ev->stats.decode_tok_s; sv->ttft_ms = ev->stats.ttft_ms; sv->has_stats = true; }
+    } else if (!strcmp(ev->kind, "subagent_status")) {
         int sv_idx = -1;
         SubagentView *sv = ensure_subagent(t, ev->tool, &sv_idx);
         if (ev->text && *ev->text) {
@@ -213,6 +200,7 @@ bool tui_subagent_handle_event(TuiState *t, const UiEv *ev) {
         int sv_idx = -1;
         SubagentView *sv = ensure_subagent(t, ev->tool, &sv_idx);
         sv->running = false; sv->ok = ev->ok; sv->has_finished = true; sv->has_result = true; sv->finished_ms = now_ms();
+        if (ev->has_stats) { sv->decode_tok_s = ev->stats.decode_tok_s; sv->ttft_ms = ev->stats.ttft_ms; sv->has_stats = true; }
         Entry *e = find_entry_for_subagent(t, sv_idx);
         if (e) { e->running = false; e->ok = ev->ok; }
         if (ev->text && *ev->text) sanitize_oneline(ev->text, sv->current_action, sizeof(sv->current_action));
@@ -254,6 +242,7 @@ bool tui_subagent_apply_loaded_result(TuiState *t, const char *tool_call_id, con
         for (size_t i = 0; i < t->n_subagents; i++) if (!t->subagents[i].has_result) { idx = (int)i; break; }
     }
     if (idx < 0) return false;
+    if (text && strstr(text, "\"status\":\"running_in_background\"")) return true;
     SubagentView *sv = &t->subagents[idx];
     sv->has_result = true; sv->ok = !is_err;
     Entry *e = find_entry_for_subagent(t, idx);
@@ -293,12 +282,7 @@ void tui_subagent_switch(TuiState *t, int delta) {
 
 static void push_card_header(TuiRLines *rl, const char *p1, int fg1, const char *p2, int fg2,
                              const char *p3, int fg3, int bg, bool hb) {
-    if (rl->len == rl->cap) {
-        size_t ncap = rl->cap ? rl->cap * 2 : 64;
-        MdLine *nl = (MdLine *)realloc(rl->lines, ncap * sizeof(MdLine));
-        if (!nl) abort();
-        rl->lines = nl; rl->cap = ncap;
-    }
+    tui_rlines_reserve(rl, 1);
     MdSpan *sp = (MdSpan *)calloc(3, sizeof(MdSpan));
     if (!sp) abort();
     sp[0] = (MdSpan){bs_strdup(p1), strlen(p1), fg1, bg, hb, true, false, false, false, 0};
@@ -316,11 +300,18 @@ void tui_render_subagent_card(const TuiState *t, const Entry *e, int w, int sbg,
     const char *icon = sv->running ? TUI_SPIN[t->tick % 10] : (sv->ok ? "\xe2\x9c\x93" : "\xe2\x9c\x97");
     const char *st_s = sv->running ? "running" : (sv->ok ? "done" : "error");
     int st_fg = sv->running ? C_TEAL : (sv->ok ? C_GREEN : C_RED);
-    char el[24], left[96], mid[128];
+    char el[24], left[96], tps[32] = "", mid[160];
     fmt_subagent_elapsed(sv, el, sizeof(el));
+    if (sv->has_stats && sv->decode_tok_s > 0.0) snprintf(tps, sizeof(tps), " \xc2\xb7 %.0f tok/s", sv->decode_tok_s);
     snprintf(left, sizeof(left), "%s Subagent #%zu", icon, sv->index ? sv->index : (size_t)e->subagent_idx + 1);
-    snprintf(mid, sizeof(mid), " \xc2\xb7 %s \xc2\xb7 %s \xc2\xb7 %zu tools", st_s, el, sv->tool_count);
-    push_card_header(rl, left, st_fg, mid, C_FG_DARK, "  [Open full screen ->]", C_CYAN, sbg, sel);
+    snprintf(mid, sizeof(mid), " \xc2\xb7 %s \xc2\xb7 %s \xc2\xb7 %zu tools%s", st_s, el, sv->tool_count, tps);
+    const char *cta = "  [Open full screen ->]";
+    size_t lc = tui_utf8_cols(left, strlen(left)), mc = tui_utf8_cols(mid, strlen(mid));
+    if (w > 0 && (int)(lc + mc + strlen(cta)) > w) {
+        cta = "  [View ->]";
+        if ((int)(lc + mc + strlen(cta)) > w && tps[0]) snprintf(mid, sizeof(mid), " \xc2\xb7 %s \xc2\xb7 %s \xc2\xb7 %zu tools", st_s, el, sv->tool_count);
+    }
+    push_card_header(rl, left, st_fg, mid, C_FG_DARK, cta, C_CYAN, sbg, sel);
     tui_wrap_plain(rl, "  Task: ", "        ", sv->task[0] ? sv->task : "(no task)", w, C_FG, sbg, sel, false, false);
     if (sv->current_action[0]) {
         tui_wrap_plain(rl, "  \xe2\x94\x94 ", "    ", sv->current_action, w,
@@ -333,14 +324,7 @@ static void flush_md_chunk(TuiRLines *rl, Buf *chunk, int w) {
     MdLines ml = {0};
     md_render(chunk->data, w, "", "", C_FG, C_FG, C_BG, false, false, &ml);
     if (ml.len > 0) {
-        size_t need = rl->len + ml.len;
-        if (need > rl->cap) {
-            size_t ncap = rl->cap ? rl->cap * 2 : 64;
-            while (ncap < need) ncap *= 2;
-            MdLine *nl = (MdLine *)realloc(rl->lines, ncap * sizeof(MdLine));
-            if (!nl) abort();
-            rl->lines = nl; rl->cap = ncap;
-        }
+        tui_rlines_reserve(rl, ml.len);
         memcpy(&rl->lines[rl->len], ml.lines, ml.len * sizeof(MdLine));
         rl->len += ml.len;
     }
@@ -354,12 +338,12 @@ static bool is_struct_hdr(const char *ln) {
 
 static void build_subagent_log_lines(const SubagentView *sv, int w, TuiRLines *rl) {
     if (!sv->log.data || !sv->log.len) return;
-    Buf md; buf_init(&md);
+    Buf md, one; buf_init(&md); buf_init(&one);
     bool in_think = false, in_md = false;
     for (const char *p = sv->log.data; *p; ) {
         const char *nl = strchr(p, '\n');
         size_t len = nl ? (size_t)(nl - p) : strlen(p);
-        Buf one; buf_init(&one); buf_push(&one, p, len);
+        buf_clear(&one); buf_push(&one, p, len);
         const char *ln = one.data ? one.data : "";
         if (is_struct_hdr(ln)) {
             flush_md_chunk(rl, &md, w);
@@ -367,22 +351,15 @@ static void build_subagent_log_lines(const SubagentView *sv, int w, TuiRLines *r
             tui_rlines_push_plain(rl, ln + 4, C_TEAL, C_BG, false, true, false);
             in_think = !strcmp(ln + 4, "Thinking");
             in_md = (!strcmp(ln + 4, "Output") || !strncmp(ln + 4, "Final Summary", 13));
-        } else if (!in_md && !strncmp(ln, "> Tool: ", 8)) {
-            tui_wrap_plain(rl, "", "  ", ln, w, C_CYAN, C_BG, false, true, false);
-        } else if (!in_md && (!strncmp(ln, "\xe2\x9c\x93 ", 4) || !strncmp(ln, "\xe2\x9c\x97 ", 4))) {
-            tui_wrap_plain(rl, "", "  ", ln, w, !strncmp(ln, "\xe2\x9c\x93 ", 4) ? C_GREEN : C_RED, C_BG, false, false, false);
-        } else if (!in_md && !strncmp(ln, "[status] ", 9)) {
-            tui_wrap_plain(rl, "", "  ", ln, w, C_MAGENTA, C_BG, false, false, false);
-        } else if (in_md) {
-            buf_puts(&md, ln); buf_push_c(&md, '\n');
-        } else if (!*ln) {
-            tui_rlines_push_plain(rl, "", C_FG, C_BG, false, false, false);
-        } else {
-            tui_wrap_plain(rl, "  ", "  ", ln, w, in_think ? C_DARK5 : C_FG, C_BG, false, false, in_think);
-        }
-        buf_free(&one); p = nl ? nl + 1 : p + len;
+        } else if (!in_md && !strncmp(ln, "> Tool: ", 8)) tui_wrap_plain(rl, "", "  ", ln, w, C_CYAN, C_BG, false, true, false);
+        else if (!in_md && (!strncmp(ln, "\xe2\x9c\x93 ", 4) || !strncmp(ln, "\xe2\x9c\x97 ", 4))) tui_wrap_plain(rl, "", "  ", ln, w, !strncmp(ln, "\xe2\x9c\x93 ", 4) ? C_GREEN : C_RED, C_BG, false, false, false);
+        else if (!in_md && !strncmp(ln, "[status] ", 9)) tui_wrap_plain(rl, "", "  ", ln, w, C_MAGENTA, C_BG, false, false, false);
+        else if (in_md) { buf_puts(&md, ln); buf_push_c(&md, '\n'); }
+        else if (!*ln) tui_rlines_push_plain(rl, "", C_FG, C_BG, false, false, false);
+        else tui_wrap_plain(rl, "  ", "  ", ln, w, in_think ? C_DARK5 : C_FG, C_BG, false, false, in_think);
+        p = nl ? nl + 1 : p + len;
     }
-    flush_md_chunk(rl, &md, w); buf_free(&md);
+    buf_free(&one); flush_md_chunk(rl, &md, w); buf_free(&md);
 }
 
 void tui_render_subagent_modal(TuiState *t, Buf *b) {
@@ -414,12 +391,13 @@ void tui_render_subagent_modal(TuiState *t, Buf *b) {
 
     int mid_x = bx + back_len + 2, mid_end = (t->sub_nav_y > 0) ? t->sub_prev_x0 - 2 : x + mw - 2, mid_w = mid_end - mid_x;
     if (mid_w > 4) {
-        char el[24], hdr[192];
+        char el[24], pf[64] = "", hdr[224];
         fmt_subagent_elapsed(sv, el, sizeof(el));
+        if (sv->has_stats && sv->decode_tok_s > 0.0) snprintf(pf, sizeof(pf), " \xc2\xb7 %.0f tok/s", sv->decode_tok_s);
         size_t total_m = t->n_subagents > sv->total ? t->n_subagents : (sv->total ? sv->total : t->n_subagents);
-        snprintf(hdr, sizeof(hdr), "Subagent #%zu of %zu \xc2\xb7 %s \xc2\xb7 %s \xc2\xb7 %zu tools",
+        snprintf(hdr, sizeof(hdr), "Subagent #%zu of %zu \xc2\xb7 %s \xc2\xb7 %s \xc2\xb7 %zu tools%s",
                  sv->index ? sv->index : (size_t)t->active_subagent + 1, total_m,
-                 sv->running ? "RUNNING" : (sv->ok ? "DONE" : "ERROR"), el, sv->tool_count);
+                 sv->running ? "RUNNING" : (sv->ok ? "DONE" : "ERROR"), el, sv->tool_count, pf);
         tui_b_line(b, hy, mid_x, sv->running ? C_TEAL : (sv->ok ? C_GREEN : C_RED), true, hdr, mid_w);
     }
 
@@ -447,7 +425,7 @@ void tui_render_subagent_modal(TuiState *t, Buf *b) {
         tui_rlines_free(&bl);
     }
     tui_b_line(b, y + mh - 2, x + 2, C_DARK3, false,
-               "Click [<- Back] / Esc / q / Backspace: return \xc2\xb7 Up/Down/PgUp/wheel: scroll \xc2\xb7 Left/Right/Tab: switch subagent", iw);
+               "Esc/q: back \xc2\xb7 \xe2\x86\x91\xe2\x86\x93/wheel: scroll \xc2\xb7 \xe2\x86\x90\xe2\x86\x92/Tab: switch", iw);
 }
 
 bool tui_subagent_handle_click(TuiState *t, int mx, int my) {
