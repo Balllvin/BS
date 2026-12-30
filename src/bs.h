@@ -39,11 +39,11 @@
 
 #define BS_NAME "BS"
 #define BS_COMMAND "bscode"
-#define BS_VERSION "3.0.0"
+#define BS_VERSION "3.0.1"
 #define BS_DEFAULT_MODEL "poolside/laguna-s-2.1:free"
 #define BS_OPENROUTER_BASE "https://openrouter.ai/api/v1"
 #define BS_PEERD_DEFAULT_PORT 7473
-#define BS_UPDATE_REPO "Balllvin/BS"
+#define BS_UPDATE_REPO "Balllvin/bs-private"
 #define BS_COMPACT_TARGET_TOKENS 250000
 #if defined(__APPLE__)
 #define BS_OS_NAME "macos"

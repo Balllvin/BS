@@ -215,7 +215,7 @@ static void handle_mouse_click(TuiState *t, int mx, int my) {
         t->focus = 0; t->desired_col = -1;
         if (my >= t->prompt_y0 + 1 && my <= t->prompt_y1 - 1) {
             t->cursor = prompt_pos_at_xy(t, mx, my);
-            t->psel_anchor = (ssize_t)t->cursor; t->drag_kind = 1; t->drag_x0 = mx; t->drag_y0 = my;
+            t->psel_anchor = (ssize_t)t->cursor; t->drag_kind = 1; t->drag_moved = false; t->csel_active = false; t->drag_x0 = mx; t->drag_y0 = my;
         } else t->psel_anchor = -1;
         return;
     }
@@ -233,7 +233,7 @@ static void handle_mouse_click(TuiState *t, int mx, int my) {
                 break;
             }
         }
-        t->psel_anchor = -1; t->drag_kind = 2; t->drag_moved = false; t->drag_x0 = mx; t->drag_y0 = my;
+        t->psel_anchor = -1; t->csel_active = false; t->drag_kind = 2; t->drag_moved = false; t->drag_x0 = mx; t->drag_y0 = my;
         t->csel_l0 = t->csel_l1 = li; t->csel_c0 = t->csel_c1 = col;
     } else if (my > t->chat_y1) t->focus = 0;
 }
@@ -264,7 +264,7 @@ static void handle_mouse_drag(TuiState *t, int mx, int my) {
 }
 
 static void handle_mouse_up(TuiState *t, int mx, int my) {
-    (void)mx; (void)my;
+    if ((t->drag_kind == 1 || t->drag_kind == 2) && (mx != t->drag_x0 || my != t->drag_y0)) handle_mouse_drag(t, mx, my);
     int dk = t->drag_kind; t->drag_kind = 0;
     if (dk == 1) {
         if (t->drag_moved && psel_copy(t)) return;

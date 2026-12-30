@@ -1,4 +1,5 @@
 #include "bs_agent.h"
+#include <termios.h>
 
 static const char *active_harness_name(const TuiState *t) {
     const char *raw = (t && t->s && t->s->harness[0]) ? t->s->harness : "native";
@@ -446,4 +447,54 @@ void tui_exec_lora_picker(TuiState *t, const char *act_arg, const char *val) {
         return;
     }
     apply_lora_choice(t, val, act_arg, true);
+}
+
+static volatile sig_atomic_t g_pty_winch = 0;
+static void pty_on_winch(int sig) { (void)sig; g_pty_winch = 1; }
+static bool pty_clip_cb(const char *d, size_t l, void *ctx) { (void)ctx; return tui_copy_local_clipboard(d, l); }
+static void osc52_flush(Osc52Filter *f, Buf *out) { if (f->raw.len) buf_push(out, f->raw.data, f->raw.len); buf_clear(&f->raw); f->st = 0; f->pfx = 0; }
+static void osc52_done(Osc52Filter *f, Buf *out, bool (*on_clip)(const char *, size_t, void *), void *ctx) {
+    size_t trim = (f->st == 4) ? 2 : 1, end = f->raw.len > trim ? f->raw.len - trim : 0; bool ok = false;
+    const char *p1 = (const char *)memchr(f->raw.data, ';', end), *p2 = p1 ? (const char *)memchr(p1 + 1, ';', end - (size_t)(p1 + 1 - f->raw.data)) : NULL;
+    if (p2) { size_t off = (size_t)(p2 + 1 - f->raw.data); Buf dec; buf_init(&dec); if (end > off && b64_decode(p2 + 1, end - off, &dec) && dec.len > 0 && on_clip) ok = on_clip(dec.data, dec.len, ctx); buf_free(&dec); }
+    if (!ok) buf_push(out, f->raw.data, f->raw.len);
+    buf_clear(&f->raw); f->st = 0; f->pfx = 0;
+}
+void bs_osc52_filter_feed(Osc52Filter *f, const uint8_t *in, size_t n, Buf *out, bool (*on_clip)(const char *, size_t, void *), void *ctx) {
+    if (!f || !out) return;
+    for (size_t i = 0; i < n; ) {
+        unsigned char c = in[i++];
+        if (f->st == 0) { if (c == 0x1b) { f->st = 1; buf_clear(&f->raw); buf_push_c(&f->raw, 0x1b); } else buf_push_c(out, (char)c); }
+        else if (f->st == 1) { if (c == ']') { f->st = 2; f->pfx = 0; buf_push_c(&f->raw, ']'); } else { osc52_flush(f, out); i--; } }
+        else if (f->st == 2) {
+            bool m = (f->pfx == 0) ? (c == '5') : (f->pfx == 1) ? (c == '2') : (f->pfx == 2) ? (c == ';') : (c == ';' || (f->pfx < 7 && c && strchr("cps01234567", c)));
+            if (!m) { osc52_flush(f, out); i--; } else { buf_push_c(&f->raw, (char)c); if (f->pfx >= 3 && c == ';') f->st = 3; else f->pfx++; }
+        } else if (f->st == 3) {
+            if (c == 0x07) { buf_push_c(&f->raw, 0x07); osc52_done(f, out, on_clip, ctx); }
+            else if (c == 0x1b) { buf_push_c(&f->raw, 0x1b); f->st = 4; }
+            else if (f->raw.len >= 196608) { osc52_flush(f, out); buf_push_c(out, (char)c); } else buf_push_c(&f->raw, (char)c);
+        } else if (c == '\\') { buf_push_c(&f->raw, '\\'); osc52_done(f, out, on_clip, ctx); } else { osc52_flush(f, out); i--; }
+    }
+}
+int bs_remote_ssh_pty(char *const argv[]) {
+    int mfd = posix_openpt(O_RDWR | O_NOCTTY); if (mfd < 0 || grantpt(mfd) != 0 || unlockpt(mfd) != 0) { if (mfd >= 0) close(mfd); execvp("ssh", argv); return 127; }
+    const char *sn = ptsname(mfd); int sfd = sn ? open(sn, O_RDWR | O_NOCTTY) : -1; if (sfd < 0) { close(mfd); execvp("ssh", argv); return 127; }
+    fcntl(mfd, F_SETFD, FD_CLOEXEC); fcntl(sfd, F_SETFD, FD_CLOEXEC);
+    struct termios orig_tio, raw; bool tio_ok = (tcgetattr(STDIN_FILENO, &orig_tio) == 0); struct winsize ws;
+    if (ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) == 0) ioctl(sfd, TIOCSWINSZ, &ws);
+    if (tio_ok) { raw = orig_tio; cfmakeraw(&raw); tcsetattr(STDIN_FILENO, TCSANOW, &raw); }
+    struct sigaction sa, osa; memset(&sa, 0, sizeof(sa)); sa.sa_handler = pty_on_winch; sigaction(SIGWINCH, &sa, &osa); g_pty_winch = 0;
+    pid_t pid = fork(); if (pid < 0) { sigaction(SIGWINCH, &osa, NULL); if (tio_ok) tcsetattr(STDIN_FILENO, TCSANOW, &orig_tio); close(sfd); close(mfd); execvp("ssh", argv); return 127; }
+    if (pid == 0) { sigaction(SIGWINCH, &osa, NULL); setsid(); ioctl(sfd, TIOCSCTTY, 0); dup2(sfd, 0); dup2(sfd, 1); dup2(sfd, 2); close(sfd); close(mfd); execvp("ssh", argv); _exit(127); }
+    close(sfd); Osc52Filter flt = {0}; Buf out; buf_init(&out); bool in_open = true; uint8_t rb[8192];
+    for (;;) {
+        if (g_pty_winch) { g_pty_winch = 0; if (ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) == 0) ioctl(mfd, TIOCSWINSZ, &ws); }
+        struct pollfd pf[2] = { { .fd = mfd, .events = POLLIN }, { .fd = in_open ? STDIN_FILENO : -1, .events = POLLIN } };
+        if (poll(pf, 2, 200) < 0) { if (errno == EINTR) continue; break; }
+        if (in_open && (pf[1].revents & (POLLIN | POLLHUP | POLLERR))) { ssize_t r = read(STDIN_FILENO, rb, sizeof(rb)); if (r > 0) tui_write_all(mfd, (const char *)rb, (size_t)r); else if (r == 0 || errno != EINTR) in_open = false; }
+        if (pf[0].revents & (POLLIN | POLLHUP | POLLERR)) { ssize_t r = read(mfd, rb, sizeof(rb)); if (r > 0) { buf_clear(&out); bs_osc52_filter_feed(&flt, rb, (size_t)r, &out, pty_clip_cb, NULL); if (out.len) tui_write_all(STDOUT_FILENO, out.data, out.len); } else if (r == 0 || errno != EINTR) break; }
+    }
+    buf_clear(&out); osc52_flush(&flt, &out); if (out.len) tui_write_all(STDOUT_FILENO, out.data, out.len);
+    buf_free(&flt.raw); buf_free(&out); close(mfd); sigaction(SIGWINCH, &osa, NULL); if (tio_ok) tcsetattr(STDIN_FILENO, TCSANOW, &orig_tio);
+    int wstatus = 0; while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {} return WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : (WIFSIGNALED(wstatus) ? 128 + WTERMSIG(wstatus) : 1);
 }

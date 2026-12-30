@@ -2252,6 +2252,32 @@ static void test_phase2_ui_selection_resilience(void) {
         CHECK(strstr(ct.toast, "copied ") != NULL);
         CHECK(!ct.entries[1].expanded);
 
+        /* Fast drag: K_M_CLICK -> K_M_UP without intermediate K_M_DRAG copies */
+        ct.toast[0] = '\0';
+        KeyEv fmc = { .code = K_M_CLICK, .mx = 3, .my = asst_y };
+        KeyEv fmu = { .code = K_M_UP,    .mx = 10, .my = asst_y };
+        tui_handle_key(&ct, &fmc);
+        CHECK(!ct.csel_active);
+        tui_handle_key(&ct, &fmu);
+        CHECK(ct.drag_moved && ct.csel_active);
+        CHECK(strstr(ct.toast, "copied ") != NULL);
+
+        /* 3-char drag (abs(col - c0) == 2) highlights and copies; 1-col jitter stays non-drag */
+        ct.toast[0] = '\0';
+        KeyEv d2c = { .code = K_M_CLICK, .mx = 3, .my = asst_y };
+        KeyEv d2u = { .code = K_M_UP,    .mx = 5, .my = asst_y };
+        tui_handle_key(&ct, &d2c);
+        CHECK(!ct.csel_active);
+        tui_handle_key(&ct, &d2u);
+        CHECK(ct.drag_moved && ct.csel_active);
+        CHECK(strstr(ct.toast, "copied ") != NULL);
+
+        /* Prompt mouse-down resets stale drag_moved and csel_active */
+        ct.prompt_y0 = 20; ct.prompt_y1 = 22; ct.drag_moved = true; ct.csel_active = true;
+        KeyEv pmc = { .code = K_M_CLICK, .mx = 6, .my = 21 };
+        tui_handle_key(&ct, &pmc);
+        CHECK(!ct.drag_moved && !ct.csel_active && ct.drag_kind == 1);
+
         /* Click without drag on tool entry clears csel_active and toggles fold */
         KeyEv tmc = { .code = K_M_CLICK, .mx = 4, .my = tool_y };
         KeyEv tmu = { .code = K_M_UP,    .mx = 4, .my = tool_y };
@@ -7717,6 +7743,63 @@ static void test_harness_lora_suite(void) {
     if (saved_l[0]) setenv("BS_LORA", saved_l, 1); else unsetenv("BS_LORA");
 }
 
+typedef struct { Buf last; int calls; bool ret; } OscTestCtx;
+static bool osc_test_cb(const char *d, size_t l, void *ctx) {
+    OscTestCtx *c = (OscTestCtx *)ctx;
+    c->calls++;
+    buf_clear(&c->last);
+    buf_push(&c->last, d, l);
+    return c->ret;
+}
+static void test_osc52_filter_suite(void) {
+    Osc52Filter f = {0};
+    Buf out; buf_init(&out);
+    OscTestCtx ctx = {0};
+    ctx.ret = true;
+
+    /* 1. BEL-terminated OSC-52 stripped when handled */
+    const char *s1 = "A\x1b]52;c;aGVsbG8=\x07" "B";
+    bs_osc52_filter_feed(&f, (const uint8_t *)s1, strlen(s1), &out, osc_test_cb, &ctx);
+    CHECK(ctx.calls == 1 && ctx.last.data && !strcmp(ctx.last.data, "hello"));
+    CHECK(out.data && !strcmp(out.data, "AB"));
+
+    /* 2. ST-terminated OSC-52 split 1 byte at a time */
+    buf_clear(&out); ctx.calls = 0;
+    const char *s2 = "X\x1b]52;c;d29ybGQ=\x1b\\Y";
+    for (size_t i = 0; s2[i]; i++)
+        bs_osc52_filter_feed(&f, (const uint8_t *)&s2[i], 1, &out, osc_test_cb, &ctx);
+    CHECK(ctx.calls == 1 && ctx.last.data && !strcmp(ctx.last.data, "world"));
+    CHECK(out.data && !strcmp(out.data, "XY"));
+
+    /* 3. Non-52 OSC and CSI pass through untouched */
+    buf_clear(&out); ctx.calls = 0;
+    const char *s3 = "\x1b]0;title\x07\x1b[31mhi\x1b[0m";
+    bs_osc52_filter_feed(&f, (const uint8_t *)s3, strlen(s3), &out, osc_test_cb, &ctx);
+    CHECK(ctx.calls == 0);
+    CHECK(out.len == strlen(s3) && !memcmp(out.data, s3, out.len));
+
+    /* 4. Unhandled OSC-52 (callback returns false) forwarded verbatim */
+    buf_clear(&out); ctx.calls = 0; ctx.ret = false;
+    const char *s4 = "\x1b]52;c;b2s=\x1b\\";
+    bs_osc52_filter_feed(&f, (const uint8_t *)s4, strlen(s4), &out, osc_test_cb, &ctx);
+    CHECK(ctx.calls == 1 && ctx.last.data && !strcmp(ctx.last.data, "ok"));
+    CHECK(out.len == strlen(s4) && !memcmp(out.data, s4, out.len));
+
+    /* 5. Oversized sequence flushes and resets without calling callback */
+    buf_clear(&out); ctx.calls = 0; ctx.ret = true;
+    Buf big; buf_init(&big);
+    buf_puts(&big, "\x1b]52;c;");
+    for (size_t i = 0; i < 197000; i++) buf_push_c(&big, 'A');
+    buf_push_c(&big, 0x07);
+    bs_osc52_filter_feed(&f, (const uint8_t *)big.data, big.len, &out, osc_test_cb, &ctx);
+    CHECK(ctx.calls == 0);
+    CHECK(out.len == big.len && f.st == 0);
+    buf_free(&big);
+    buf_free(&ctx.last);
+    buf_free(&f.raw);
+    buf_free(&out);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     setup_env_root();
@@ -7749,6 +7832,7 @@ int main(void) {
     test_harnesses_suite();
     test_harnesses_phase2_suite();
     test_harness_lora_suite();
+    test_osc52_filter_suite();
     {
         BsConfig c; config_init_defaults(&c);
         CHECK(c.max_total_agents == 20);

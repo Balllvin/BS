@@ -491,5 +491,9 @@ static inline bool tui_sync_client_remote(const BsConfig *cfg, const char *val) 
     buf_free(&ob); buf_free(&eb);
     return rc == 0;
 }
+typedef struct { int st; size_t pfx; Buf raw; } Osc52Filter;
+bool tui_copy_local_clipboard(const char *data, size_t len);
+void bs_osc52_filter_feed(Osc52Filter *f, const uint8_t *in, size_t n, Buf *out, bool (*on_clip)(const char *d, size_t l, void *ctx), void *ctx);
+int bs_remote_ssh_pty(char *const argv[]);
 
 #endif

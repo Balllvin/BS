@@ -326,7 +326,9 @@ static void exec_remote_host(BsConfig *cfg, const char *cwd, bool explicit_cwd, 
         if (!strcmp(a, "--remote") || !strcmp(a, "-H")) { i += (i + 1 < argc); continue; }
         buf_push_c(&rcmd, ' '); sh_quote_append(&rcmd, a);
     }
-    char *ssh_argv[] = { "ssh", "-q", (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO)) ? "-t" : "-T", "--", (char *)target, rcmd.data, NULL };
+    bool use_pty = isatty(STDIN_FILENO) && isatty(STDOUT_FILENO);
+    char *ssh_argv[] = { "ssh", "-q", use_pty ? "-t" : "-T", "--", (char *)target, rcmd.data, NULL };
+    if (use_pty) { int rc = bs_remote_ssh_pty(ssh_argv); buf_free(&rcmd); buf_free(prompt); free_cfg_exit(cfg, rc); }
     execvp("ssh", ssh_argv);
     perror("bscode: ssh"); buf_free(&rcmd); buf_free(prompt); free_cfg_exit(cfg, 127);
 }

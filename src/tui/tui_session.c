@@ -139,15 +139,25 @@ static int run_clip_proc(char *const argv[], const char *out_path, Buf *out_buf,
     }
     return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
 }
+bool tui_copy_local_clipboard(const char *data, size_t len) {
+    if (!data || !len) return false;
+#ifdef __APPLE__
+    char *pb[] = {"pbcopy", NULL}; return run_clip_proc(pb, NULL, NULL, data, len, 350) == 0;
+#else
+    if (getenv("WAYLAND_DISPLAY")) { char *wl[] = {"wl-copy", NULL}; if (run_clip_proc(wl, NULL, NULL, data, len, 350) == 0) return true; }
+    if (getenv("DISPLAY")) { char *xc[] = {"xclip","-selection","clipboard","-i",NULL}, *xs[] = {"xsel","--clipboard","--input",NULL}; return run_clip_proc(xc, NULL, NULL, data, len, 350) == 0 || run_clip_proc(xs, NULL, NULL, data, len, 350) == 0; }
+    return false;
+#endif
+}
 void tui_copy_to_clipboard(const char *data, size_t len) {
     if (!data || !len) return;
-    if (len <= 74994) { Buf b64, osc; buf_init(&b64); buf_init(&osc); b64_encode((const uint8_t *)data, len, &b64); buf_printf(&osc, "\x1b]52;c;%s\x07", b64.data ? b64.data : ""); tui_write_all(STDOUT_FILENO, osc.data, osc.len); buf_free(&osc); buf_free(&b64); }
-#ifdef __APPLE__
-    char *pb[] = {"pbcopy", NULL}; (void)run_clip_proc(pb, NULL, NULL, data, len, 350);
-#else
-    if (getenv("WAYLAND_DISPLAY")) { char *wl[] = {"wl-copy", NULL}; if (run_clip_proc(wl, NULL, NULL, data, len, 350) == 0) return; }
-    if (getenv("DISPLAY")) { char *xc[] = {"xclip","-selection","clipboard","-i",NULL}, *xs[] = {"xsel","--clipboard","--input",NULL}; if (run_clip_proc(xc, NULL, NULL, data, len, 350) != 0) (void)run_clip_proc(xs, NULL, NULL, data, len, 350); }
-#endif
+    (void)tui_copy_local_clipboard(data, len);
+    if (len <= 131072) {
+        Buf b64, osc; buf_init(&b64); buf_init(&osc); b64_encode((const uint8_t *)data, len, &b64);
+        bool tm = getenv("TMUX") && !getenv("BS_REMOTE_ACTIVE");
+        buf_printf(&osc, tm ? "\x1bPtmux;\x1b\x1b]52;c;%s\x1b\\\x1b\\" : "\x1b]52;c;%s\x1b\\", b64.data ? b64.data : "");
+        tui_write_all(STDOUT_FILENO, osc.data, osc.len); buf_free(&osc); buf_free(&b64);
+    }
 }
 static bool try_paste_text_cmd(TuiState *t, char *const argv[]) {
     Buf txt; buf_init(&txt); bool ok = (run_clip_proc(argv, NULL, &txt, NULL, 0, 2000) == 0 && txt.len > 0 && bs_is_valid_utf8(txt.data, txt.len));

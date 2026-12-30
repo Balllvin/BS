@@ -1,5 +1,12 @@
 # Changelog
 
+## v3.0.1
+
+Mouse highlighting and remote clipboard copy fixes:
+
+- **Fixed mouse drag-highlight selection (`src/tui/tui_input.c`, `tui_main.c`, `tui_commands.c`)**: Processed release coordinates on `K_M_UP` so fast drags without intermediate motion events still highlight and copy; reset stale `drag_moved` and `csel_active` flags on mouse-down; enabled/disabled DEC mode `1000` alongside `1002` and `1006` for broader terminal compatibility.
+- **Fixed remote SSH and macOS `Terminal.app` clipboard copy (`src/tui/tui_session.c`, `tui_harness.c`, `cli.c`)**: Wrapped interactive SSH sessions in a POSIX PTY (`bs_remote_ssh_pty`) with a streaming OSC-52 filter (`bs_osc52_filter_feed`) that decodes OSC-52 clipboard writes from the remote host directly into the local clipboard (`pbcopy` / `wl-copy` / `xclip` / `xsel`) and strips handled sequences so `Terminal.app` never drops or beeps on them. Updated `tui_copy_to_clipboard` to use ST-terminated OSC-52 (with tmux DCS passthrough when local inside tmux) and raised the OSC-52 limit to 128 KiB.
+
 ## v3.0.0
 
 Modular harnesses, per-harness LoRA adapters, reasoning placement modes, and a full security/reliability hardening pass:

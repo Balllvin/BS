@@ -409,7 +409,7 @@ void tui_exec_slash_command(TuiState *t, const char *raw_line) {
             } else tui_add_notice(t, ie[0] ? ie : "attachment load failed", 1);
         }
     } else if (!strcmp(cmd, "/fullscreen") || !strcmp(cmd, "/minimal")) { t->screen_minimal = !strcmp(cmd, "/minimal"); tui_add_notice(t, t->screen_minimal ? "dashboard -> minimal" : "dashboard -> fullscreen", 0); }
-    else if (!strcmp(cmd, "/mouse")) { bool nx = !strcmp(arg, "on") ? true : !strcmp(arg, "off") ? false : !t->mouse_on; t->mouse_on = nx; tui_write_all(STDOUT_FILENO, nx ? "\x1b[?1002h\x1b[?1006h" : "\x1b[?1006l\x1b[?1002l", 16); tui_add_notice(t, nx ? "mouse capture on" : "mouse capture off", 0); }
+    else if (!strcmp(cmd, "/mouse")) { bool nx = !strcmp(arg, "on") ? true : !strcmp(arg, "off") ? false : !t->mouse_on; t->mouse_on = nx; tui_write_all(STDOUT_FILENO, nx ? "\x1b[?1000h\x1b[?1002h\x1b[?1006h" : "\x1b[?1006l\x1b[?1002l\x1b[?1000l", 24); tui_add_notice(t, nx ? "mouse capture on" : "mouse capture off", 0); }
     else if (!strcmp(cmd, "/thinking")) tui_toggle_thinking(t);
     else if (!strcmp(cmd, "/queue")) {
         size_t qidx = 0;

@@ -103,14 +103,14 @@ static void term_enter(TuiState *t) {
     Buf b; buf_init(&b);
     if (t->alt_screen) buf_puts(&b, "\x1b[?1049h");
     buf_puts(&b, "\x1b[?25l\x1b[?2004h");
-    if (t->mouse_on) buf_puts(&b, "\x1b[?1002h\x1b[?1006h");
+    if (t->mouse_on) buf_puts(&b, "\x1b[?1000h\x1b[?1002h\x1b[?1006h");
     tui_write_all(STDOUT_FILENO, b.data, b.len); buf_free(&b);
 }
 
 static void term_leave(TuiState *t) {
     g_term_active = 0; g_tio_ok = 0;
     Buf b; buf_init(&b); buf_puts(&b, "\x1b[?2026l");
-    if (t->mouse_on) buf_puts(&b, "\x1b[?1006l\x1b[?1002l");
+    if (t->mouse_on) buf_puts(&b, "\x1b[?1006l\x1b[?1002l\x1b[?1000l");
     buf_puts(&b, "\x1b[?2004l\x1b[?25h\x1b[0m");
     if (t->alt_screen) buf_puts(&b, "\x1b[?1049l");
     tui_write_all(STDOUT_FILENO, b.data, b.len); buf_free(&b);
