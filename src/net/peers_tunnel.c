@@ -34,8 +34,10 @@ int peers_run_proc_io(char *const argv[], const void *in_d, size_t in_l, int to_
         for (int i = 0; i < 2; i++) { if (p_in[i] >= 0) close(p_in[i]); if (p_out[i] >= 0) close(p_out[i]); if (p_err[i] >= 0) close(p_err[i]); }
         return -1;
     }
+    int pf_all[6] = { p_in[0], p_in[1], p_out[0], p_out[1], p_err[0], p_err[1] };
+    for (int i = 0; i < 6; i++) if (pf_all[i] >= 0) (void)fcntl(pf_all[i], F_SETFD, FD_CLOEXEC);
     pid_t pid = fork();
-    if (pid < 0) { close(p_out[0]); close(p_out[1]); close(p_err[0]); close(p_err[1]); if (in_d) { close(p_in[0]); close(p_in[1]); } return -1; }
+    if (pid < 0) { for (int i = 0; i < 6; i++) if (pf_all[i] >= 0) close(pf_all[i]); return -1; }
     if (!pid) {
         (void)setpgid(0, 0); signal(SIGPIPE, SIG_DFL);
         if (in_d) { dup2(p_in[0], 0); close(p_in[0]); close(p_in[1]); }
@@ -44,14 +46,16 @@ int peers_run_proc_io(char *const argv[], const void *in_d, size_t in_l, int to_
         execvp(argv[0], argv); _exit(127);
     }
     (void)setpgid(pid, pid);
-    if (in_d) { signal(SIGPIPE, SIG_IGN); close(p_in[0]); fcntl(p_in[1], F_SETFL, O_NONBLOCK); }
+    void (*old_sp)(int) = in_d ? signal(SIGPIPE, SIG_IGN) : SIG_DFL;
+    if (in_d) { close(p_in[0]); fcntl(p_in[1], F_SETFL, O_NONBLOCK); }
     close(p_out[1]); close(p_err[1]); fcntl(p_out[0], F_SETFL, O_NONBLOCK); fcntl(p_err[0], F_SETFL, O_NONBLOCK);
     size_t ioff = 0; int fds[3] = { in_d ? p_in[1] : -1, p_out[0], p_err[0] };
     for (uint64_t dl = now_mono_ms() + (uint64_t)(to_ms > 0 ? to_ms : 8000); fds[0] >= 0 || fds[1] >= 0 || fds[2] >= 0;) {
         struct pollfd pf[3]; nfds_t nf = 0; int map[3];
         for (int k = 0; k < 3; k++) if (fds[k] >= 0) { pf[nf] = (struct pollfd){ fds[k], k ? POLLIN : POLLOUT, 0 }; map[nf++] = k; }
         uint64_t t = now_mono_ms(); if (t >= dl) { kill(-pid, SIGKILL); break; }
-        int prc = poll(pf, nf, (int)(dl - t)); if (prc <= 0) { if (prc < 0 && errno == EINTR) continue; kill(-pid, SIGKILL); break; }
+        int prc = poll(pf, nf, (dl - t > (uint64_t)INT_MAX) ? INT_MAX : (int)(dl - t));
+        if (prc <= 0) { if (prc < 0 && errno == EINTR) continue; kill(-pid, SIGKILL); break; }
         for (nfds_t i = 0; i < nf; i++) {
             short rev = pf[i].revents; int k = map[i];
             if (!rev) continue;
@@ -69,6 +73,7 @@ int peers_run_proc_io(char *const argv[], const void *in_d, size_t in_l, int to_
         }
     }
     for (int i = 0; i < 3; i++) if (fds[i] >= 0) close(fds[i]);
+    if (in_d && old_sp != SIG_IGN) signal(SIGPIPE, old_sp);
     int st = 0; while (waitpid(pid, &st, 0) < 0) if (errno != EINTR) return -1;
     return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
 }
@@ -238,6 +243,22 @@ void peers_status_summary(const BsConfig *cfg, Buf *out) {
 
 /* ---------- Daemon Install & Pairing ---------- */
 
+static void xml_esc(Buf *b, const char *s) {
+    for (; s && *s; s++) {
+        if (*s == '&') buf_puts(b, "&amp;"); else if (*s == '<') buf_puts(b, "&lt;");
+        else if (*s == '>') buf_puts(b, "&gt;"); else if (*s == '"') buf_puts(b, "&quot;");
+        else buf_push_c(b, *s);
+    }
+}
+static void sd_quote(Buf *b, const char *s) {
+    buf_push_c(b, '"');
+    for (; s && *s; s++) {
+        if (*s == '\\' || *s == '"') { buf_push_c(b, '\\'); buf_push_c(b, *s); }
+        else if (*s == '%') buf_puts(b, "%%");
+        else buf_push_c(b, *s);
+    }
+    buf_push_c(b, '"');
+}
 int peers_install_daemon(uint16_t port, Buf *msg) {
     char exe[PATH_MAX] = BS_COMMAND;
 #if defined(__APPLE__)
@@ -253,15 +274,15 @@ int peers_install_daemon(uint16_t port, Buf *msg) {
     (void)ensure_dir_p(path.data, 0755);
     buf_puts(&path, "/com.balllvin.bscode-peerd.plist");
     (void)ensure_dir_p(bp.logs_dir, 0755);
-    buf_printf(&body,
-               "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-               "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-               "<plist version=\"1.0\"><dict><key>Label</key><string>com.balllvin.bscode-peerd</string>"
-               "<key>ProgramArguments</key><array><string>%s</string><string>peerd</string><string>--bind</string>"
-               "<string>0.0.0.0:%u</string></array><key>RunAtLoad</key><true/><key>KeepAlive</key><true/>"
-               "<key>StandardOutPath</key><string>%s/peerd.log</string>"
-               "<key>StandardErrorPath</key><string>%s/peerd.log</string></dict></plist>\n",
-               exe, (unsigned)port, bp.logs_dir, bp.logs_dir);
+    buf_puts(&body, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                    "<plist version=\"1.0\"><dict><key>Label</key><string>com.balllvin.bscode-peerd</string>"
+                    "<key>ProgramArguments</key><array><string>");
+    xml_esc(&body, exe);
+    buf_printf(&body, "</string><string>peerd</string><string>--bind</string><string>0.0.0.0:%u</string></array>"
+                      "<key>RunAtLoad</key><true/><key>KeepAlive</key><true/><key>StandardOutPath</key><string>", (unsigned)port);
+    xml_esc(&body, bp.logs_dir); buf_puts(&body, "/peerd.log</string><key>StandardErrorPath</key><string>");
+    xml_esc(&body, bp.logs_dir); buf_puts(&body, "/peerd.log</string></dict></plist>\n");
     if (!write_atomic(path.data, body.data, body.len, 0644)) {
         char *a1[] = { "launchctl", "unload", "-w", path.data, NULL };
         char *a2[] = { "launchctl", "load", "-w", path.data, NULL };
@@ -273,10 +294,9 @@ int peers_install_daemon(uint16_t port, Buf *msg) {
     buf_printf(&path, "%s/.config/systemd/user", bp.home);
     (void)ensure_dir_p(path.data, 0755);
     buf_puts(&path, "/bscode-peerd.service");
-    buf_printf(&body,
-               "[Unit]\nDescription=%s peer mesh daemon\nAfter=network-online.target\n\n"
-               "[Service]\nExecStart=%s peerd --bind 0.0.0.0:%u\nRestart=always\nRestartSec=2\n\n"
-               "[Install]\nWantedBy=default.target\n", BS_COMMAND, exe, (unsigned)port);
+    buf_printf(&body, "[Unit]\nDescription=%s peer mesh daemon\nAfter=network-online.target\n\n[Service]\nExecStart=", BS_COMMAND);
+    sd_quote(&body, exe);
+    buf_printf(&body, " peerd --bind 0.0.0.0:%u\nRestart=always\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n", (unsigned)port);
     if (!write_atomic(path.data, body.data, body.len, 0644)) {
         char *a1[] = { "systemctl", "--user", "daemon-reload", NULL };
         char *a2[] = { "systemctl", "--user", "enable", "--now", "bscode-peerd.service", NULL };
@@ -285,6 +305,7 @@ int peers_install_daemon(uint16_t port, Buf *msg) {
         if (!rc) buf_printf(msg, "installed and started systemd user unit %s", path.data);
     }
 #endif
+    (void)sd_quote; (void)xml_esc;
     if (rc) buf_puts(msg, err_b.len ? err_b.data : "daemon install failed");
     buf_free(&body); buf_free(&path); buf_free(&out); buf_free(&err_b);
     return rc;
@@ -297,7 +318,7 @@ int peers_pair_peerd(const char *peer_name, uint16_t port, Buf *msg) {
     const char *targets[2]; size_t nt = peers_ssh_targets(&cfg, peer_name, pc, targets);
     Buf cmd, out, err_b; buf_init(&cmd); buf_init(&out); buf_init(&err_b);
     char matched[128] = {0}, err[64];
-    buf_printf(&cmd, "export PATH=/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH; ~/.local/bin/bscode peerd-cred --port %u",
+    buf_printf(&cmd, "export PATH=/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH; B=$(command -v bscode 2>/dev/null || echo \"$HOME/.local/bin/bscode\"); \"$B\" peerd-cred --port %u",
                (unsigned)port);
     int rc = -1; Arena a; arena_init(&a, 4096);
     if (peers_run_ssh(targets, nt, cmd.data, NULL, 0, 8000, matched, &out, &err_b)) {
@@ -390,6 +411,8 @@ void *tunnel_mgr_open(const BsConfig *cfg, const char *provider, char *out_url, 
             (void)setpgid(0, 0); signal(SIGPIPE, SIG_DFL);
             int dn = open("/dev/null", O_RDWR);
             if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+            long maxfd = sysconf(_SC_OPEN_MAX); int lim = (maxfd > 3 && maxfd <= 1024) ? (int)maxfd : 1024;
+            for (int f = 3; f < lim; f++) close(f);
             char *argv[] = {
                 "ssh", "-o", "BatchMode=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none",
                 "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
@@ -420,7 +443,12 @@ void *tunnel_mgr_open(const BsConfig *cfg, const char *provider, char *out_url, 
 void tunnel_mgr_close(void *mgr_v) {
     TunnelMgr *m = (TunnelMgr *)mgr_v;
     if (!m) return;
-    for (size_t i = 0; i < m->n; i++) { kill(m->items[i].pid, SIGTERM); (void)waitpid(m->items[i].pid, NULL, 0); }
+    for (size_t i = 0; i < m->n; i++) {
+        pid_t p = m->items[i].pid; kill(-p, SIGTERM);
+        int st = 0; uint64_t dl = now_mono_ms() + 1500;
+        while (waitpid(p, &st, WNOHANG) == 0 && now_mono_ms() < dl) { struct pollfd pf = { -1, 0, 0 }; (void)poll(&pf, 0, 20); }
+        kill(-p, SIGKILL); (void)waitpid(p, &st, 0);
+    }
     free(m->items); free(m);
 }
 

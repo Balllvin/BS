@@ -142,9 +142,10 @@ int bg_adopt_running_child(BgJobTable *tbl, pid_t pid, pid_t pgid, int out_fd,
     pthread_mutex_unlock(&tbl->mu);
 
     snprintf(job->id, sizeof(job->id), "bg_%zu", num);
-    snprintf(job->log_path, sizeof(job->log_path), "/tmp/bscode-bg-%ld-%s.log", (long)getpid(), job->id);
-    int log_fd = open(job->log_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    snprintf(job->log_path, sizeof(job->log_path), "/tmp/bscode-bg-%ld-XXXXXX", (long)getpid());
+    int log_fd = mkstemp(job->log_path);
     if (log_fd < 0) { free(job); return -1; }
+    (void)fcntl(log_fd, F_SETFD, FD_CLOEXEC); (void)fchmod(log_fd, 0600);
     if (captured && captured_len > 0 && bs_write_all_fd(log_fd, captured, captured_len) != 0) goto fail;
 
     job->tbl = tbl; job->pid = pid; job->pgid = (pgid > 0) ? pgid : pid;
@@ -221,19 +222,24 @@ int bg_spawn_argv(BgJobTable *tbl, const char *prog, char *const argv[],
     return 0;
 }
 
+extern int bs_sandbox_wrap_argv(char *const inner_argv[], const char *work_cwd, SandboxPreset sandbox,
+                                bool allow_net, const HiddenPaths *hp, char ***out_argv, Buf *out);
+
 int bg_spawn_cmd(BgJobTable *tbl, const char *cmd, const char *cwd,
                  SandboxPreset sandbox, bool allow_net, const HiddenPaths *hp,
                  char *out_id, size_t id_cap, Buf *err_out) {
-    (void)sandbox; (void)allow_net; (void)hp;
+    if (err_out) buf_clear(err_out);
     if (!cmd || !cmd[0]) {
-        if (err_out) { buf_clear(err_out); buf_puts(err_out, "empty command\n"); }
+        if (err_out) buf_puts(err_out, "empty command\n");
         return -1;
     }
-    char sh_prog[] = "/bin/sh", sh_flag[] = "-c", *cmd_mut = bs_strdup(cmd);
+    char sh_prog[] = "/bin/sh", sh_flag[] = "-c", *cmd_mut = bs_strdup(cmd), **wargv = NULL;
     if (!cmd_mut) return -1;
-    char *const argv[] = { sh_prog, sh_flag, cmd_mut, NULL };
-    int rc = bg_spawn_argv(tbl, sh_prog, argv, cwd, cmd, out_id, id_cap, err_out);
-    free(cmd_mut);
+    char *const inner[] = { sh_prog, sh_flag, cmd_mut, NULL };
+    const char *wc = (cwd && cwd[0]) ? cwd : ".";
+    if (bs_sandbox_wrap_argv(inner, wc, sandbox, allow_net, hp, &wargv, err_out) != 0) { free(cmd_mut); return -1; }
+    int rc = bg_spawn_argv(tbl, wargv[0], wargv, wc, cmd, out_id, id_cap, err_out);
+    bs_free_env(wargv); free(cmd_mut);
     return rc;
 }
 

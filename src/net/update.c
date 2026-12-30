@@ -96,23 +96,43 @@ static bool get_exe_path(char *out, size_t cap) {
 #endif
 }
 
-static int run_cmd(char *const argv[], bool no_upd_env, Buf *out) {
+static int run_cmd(char *const argv[], bool no_upd_env, int to_ms, Buf *out) {
     int pfd[2] = { -1, -1 }; if (out && pipe(pfd) != 0) return -1;
+    if (out) { (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC); (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC); }
     pid_t pid = fork(); if (pid < 0) { if (out) { close(pfd[0]); close(pfd[1]); } return -1; }
     if (pid == 0) {
+        (void)setpgid(0, 0);
         if (out) { dup2(pfd[1], STDOUT_FILENO); close(pfd[0]); close(pfd[1]); }
         int dn = open("/dev/null", O_RDWR);
-        if (dn >= 0) { dup2(dn, STDIN_FILENO); if (!out) dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); close(dn); }
+        if (dn >= 0) { dup2(dn, STDIN_FILENO); if (!out) dup2(dn, STDOUT_FILENO); dup2(dn, STDERR_FILENO); if (dn > 2) close(dn); }
         if (no_upd_env) setenv("BSCODE_NO_UPDATE_CHECK", "1", 1);
         execvp(argv[0], argv); _exit(127);
     }
+    (void)setpgid(pid, pid);
+    uint64_t dl = now_mono_ms() + (uint64_t)(to_ms > 0 ? to_ms : 30000);
+    int st = 0; bool reaped = false;
     if (out) {
-        close(pfd[1]); char b[4096];
-        for (ssize_t r; (r = read(pfd[0], b, sizeof(b))) > 0 || (r < 0 && errno == EINTR); )
-            if (r > 0) buf_push(out, b, (size_t)r);
+        close(pfd[1]); (void)fcntl(pfd[0], F_SETFL, fcntl(pfd[0], F_GETFL, 0) | O_NONBLOCK);
+        char b[4096];
+        for (;;) {
+            uint64_t now = now_mono_ms();
+            if (now >= dl) { kill(-pid, SIGKILL); break; }
+            struct pollfd pf = { pfd[0], POLLIN, 0 };
+            int pr = poll(&pf, 1, (dl - now > (uint64_t)INT_MAX) ? INT_MAX : (int)(dl - now));
+            if (pr < 0) { if (errno == EINTR) continue; kill(-pid, SIGKILL); break; }
+            if (pr == 0) { kill(-pid, SIGKILL); break; }
+            ssize_t r = read(pfd[0], b, sizeof(b));
+            if (r > 0) { if (out->len < (4U << 20)) buf_push(out, b, (size_t)r); }
+            else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) break;
+        }
         close(pfd[0]);
+    } else {
+        while (!(reaped = (waitpid(pid, &st, WNOHANG) == pid))) {
+            if (now_mono_ms() >= dl) { kill(-pid, SIGKILL); break; }
+            struct pollfd pf = { -1, 0, 0 }; (void)poll(&pf, 0, 20);
+        }
     }
-    int st = 0; while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (!reaped) while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
@@ -161,7 +181,7 @@ static Json *fetch_releases(Arena *a, int to_ms, char *via, size_t vcap, char *e
         if (pass == 1) {
             snprintf(ep, sizeof(ep), "repos/%s/releases?per_page=30", repo);
             char *ga[] = { "gh", "api", ep, NULL }; Buf go; buf_init(&go);
-            if (run_cmd(ga, false, &go) == 0 && go.len) j = json_parse(a, go.data, go.len, NULL, 0);
+            if (run_cmd(ga, false, to_ms > 0 ? to_ms : 15000, &go) == 0 && go.len) j = json_parse(a, go.data, go.len, NULL, 0);
             buf_free(&go);
         } else {
             if (pass == 0) snprintf(auth, sizeof(auth), "Bearer %s", tok);
@@ -203,10 +223,10 @@ static void save_cache(const char *path, uint64_t chk, bool beta, const char *la
                        const char *via, uint64_t nat, const char *nv) {
     Buf b; buf_init(&b);
     buf_printf(&b, "{\"checked_at\":%llu,\"channel\":\"%s\"", (unsigned long long)chk, beta ? "beta" : "stable");
-    if (lat && *lat) buf_printf(&b, ",\"latest_version\":\"%s\"", lat);
-    if (via && *via) buf_printf(&b, ",\"via\":\"%s\"", via);
+    if (lat && *lat) { buf_puts(&b, ",\"latest_version\":"); bs_jstr(&b, lat); }
+    if (via && *via) { buf_puts(&b, ",\"via\":"); bs_jstr(&b, via); }
     if (nat > 0) buf_printf(&b, ",\"notified_at\":%llu", (unsigned long long)nat);
-    if (nv && *nv) buf_printf(&b, ",\"notified_version\":\"%s\"", nv);
+    if (nv && *nv) { buf_puts(&b, ",\"notified_version\":"); bs_jstr(&b, nv); }
     buf_push_c(&b, '}'); (void)write_atomic(path, b.data, b.len, 0600); buf_free(&b);
 }
 
@@ -247,8 +267,8 @@ static int fetch_asset(const Json *rel, const char *name, const char *dir, const
         const char *ld = env2("BSCODE_ASSETS", "BSCODE_UPDATE_STAGE_DIR");
         Buf src, data; buf_init(&src); buf_init(&data);
         buf_printf(&src, "%s/%s/%s", ld, tag, name);
-        if (read_file_buf(src.data, 0, &data) != 0) { buf_clear(&src); buf_printf(&src, "%s/%s", ld, name); }
-        int rc = (data.len || read_file_buf(src.data, 0, &data) == 0)
+        if (read_file_buf(src.data, 64U << 20, &data) != 0) { buf_clear(&src); buf_printf(&src, "%s/%s", ld, name); }
+        int rc = (data.len || read_file_buf(src.data, 64U << 20, &data) == 0)
                ? write_atomic(out_p, data.data, data.len, 0644) : -1;
         buf_free(&src); buf_free(&data); return rc;
     }
@@ -258,7 +278,7 @@ static int fetch_asset(const Json *rel, const char *name, const char *dir, const
             "gh", "release", "download", (char *)tag, "-R", (char *)update_repo(rb, sizeof(rb)),
             "-p", (char *)name, "-D", (char *)dir, "--clobber", NULL
         };
-        return run_cmd(av, false, NULL) == 0 ? 0 : -1;
+        return run_cmd(av, false, 120000, NULL) == 0 ? 0 : -1;
     }
     Json *assets = json_get(rel, "assets");
     for (size_t i = 0; assets && assets->kind == J_ARR && i < assets->u.arr.len; i++) {
@@ -304,20 +324,22 @@ static bool install_asset(const Json *target, const char *ver, const char *via, 
         if (strlen(asset) > 7 && !strcmp(asset + strlen(asset) - 7, ".tar.gz")) {
             snprintf(unp_d, sizeof(unp_d), "%s/unpack", wdir); ensure_dir_p(unp_d, 0755);
             char *tav[] = { "tar", "-xzf", bin_p, "-C", unp_d, NULL };
-            ok = run_cmd(tav, false, NULL) == 0; snprintf(staged, sizeof(staged), "%s/bscode", unp_d);
+            ok = run_cmd(tav, false, 30000, NULL) == 0; snprintf(staged, sizeof(staged), "%s/bscode", unp_d);
         } else snprintf(staged, sizeof(staged), "%s", bin_p);
     }
+    struct stat sst;
+    if (ok) ok = (lstat(staged, &sst) == 0 && S_ISREG(sst.st_mode));
     if (ok) {
         chmod(staged, 0755); char *smv[] = { staged, "--version", NULL };
         Buf tmp, data; buf_init(&tmp); buf_init(&data); const char *sl = strrchr(exe, '/');
         if (sl) buf_printf(&tmp, "%.*s/.bscode.new.%d", (int)(sl - exe), exe, (int)getpid());
         else buf_printf(&tmp, ".bscode.new.%d", (int)getpid());
-        ok = run_cmd(smv, true, NULL) == 0 && read_file_buf(staged, 0, &data) == 0 &&
+        ok = run_cmd(smv, true, 10000, NULL) == 0 && read_file_buf(staged, 64U << 20, &data) == 0 &&
              write_atomic(tmp.data, data.data, data.len, 0755) == 0 && rename(tmp.data, exe) == 0;
         if (!ok) unlink(tmp.data);
         buf_free(&tmp); buf_free(&data);
     }
-    char *rmv[] = { "rm", "-rf", wdir, NULL }; run_cmd(rmv, false, NULL);
+    char *rmv[] = { "rm", "-rf", wdir, NULL }; run_cmd(rmv, false, 10000, NULL);
     return ok;
 }
 
@@ -334,8 +356,11 @@ int update_cli(int argc, char **argv, const BsConfig *cfg) {
     char exe[PATH_MAX], hex[65];
     if (verify) {
         if (!get_exe_path(exe, sizeof(exe)) || sha256_file_hex(exe, hex) != 0) return 1;
-        printf(as_json ? "{\"ok\":true,\"path\":\"%s\",\"sha256\":\"%s\",\"version\":\"%s\"}\n"
-                       : "verified binary %s · sha256 %s\n", exe, hex, BS_VERSION);
+        if (as_json) {
+            Buf jb; buf_init(&jb); buf_puts(&jb, "{\"ok\":true,\"path\":"); bs_jstr(&jb, exe);
+            buf_puts(&jb, ",\"sha256\":"); bs_jstr(&jb, hex); buf_puts(&jb, ",\"version\":"); bs_jstr(&jb, BS_VERSION);
+            buf_puts(&jb, "}\n"); fputs(jb.data, stdout); buf_free(&jb);
+        } else printf("verified binary %s · sha256 %s\n", exe, hex);
         return 0;
     }
     bool beta = (ch_ovr >= 0) ? (ch_ovr == 1) : is_beta(cfg);
@@ -348,10 +373,15 @@ int update_cli(int argc, char **argv, const BsConfig *cfg) {
     if (check) {
         bool avail = target && semver_cmp(lv, BS_VERSION) > 0;
         if (rels) save_cache(bp.update_cache, now_ms(), beta, lv, via, 0, NULL);
-        if (as_json)
-            printf("{\"current_version\":\"%s\",\"latest_version\":%s%s%s,\"update_available\":%s,\"channel\":\"%s\",\"repo\":\"%s\",\"error\":%s%s%s}\n",
-                   BS_VERSION, lv[0]?"\"":"", lv[0]?lv:"null", lv[0]?"\"":"", avail?"true":"false",
-                   ch_s, rp?rp:"", err[0]?"\"":"", err[0]?err:"null", err[0]?"\"":"");
+        if (as_json) {
+            Buf jb; buf_init(&jb);
+            buf_puts(&jb, "{\"current_version\":"); bs_jstr(&jb, BS_VERSION);
+            buf_puts(&jb, ",\"latest_version\":"); bs_jstr_or_null(&jb, lv);
+            buf_printf(&jb, ",\"update_available\":%s,\"channel\":", avail ? "true" : "false"); bs_jstr(&jb, ch_s);
+            buf_puts(&jb, ",\"repo\":"); bs_jstr(&jb, rp ? rp : "");
+            buf_puts(&jb, ",\"error\":"); bs_jstr_or_null(&jb, err); buf_puts(&jb, "}\n");
+            fputs(jb.data, stdout); buf_free(&jb);
+        }
         else if (err[0] && !rels) printf("%s v%s [%s]\nUpdate check failed: %s\n", BS_NAME, BS_VERSION, ch_s, err);
         else printf(avail ? "A new version of %s is available: %s -> %s [%s]\nRun `%s update` to install it.\n"
                           : "%s v%s (latest: %s) [%s] · up to date\n", BS_NAME, BS_VERSION, lv[0]?lv:"none", ch_s, BS_COMMAND);
@@ -398,8 +428,9 @@ int doctor_cli(const BsConfig *cfg, bool as_json) {
 #endif
     for (size_t i = 0; cfg && i < cfg->n_mcp_servers; i++) {
         const McpServerConfig *m = &cfg->mcp_servers[i]; if (!m->enabled) continue;
-        bool mok = (m->kind && !strcmp(m->kind, "http")) ? (m->url && m->url[0]) : find_in_path(m->command, bw, sizeof(bw));
-        snprintf(det, sizeof(det), "%s: %s", m->name ? m->name : "mcp", mok ? "ok" : "executable not found");
+        bool is_http = (m->kind && !strcmp(m->kind, "http")) || (m->url && m->url[0]);
+        bool mok = is_http ? (m->url && m->url[0]) : find_in_path(m->command, bw, sizeof(bw));
+        snprintf(det, sizeof(det), "%s: %s", m->name ? m->name : "mcp", mok ? "ok" : (is_http ? "url missing" : "executable not found"));
         doc_row(&jb, as_json, mok, "mcp", det);
     }
     BsPaths bp; bs_paths_get(&bp); struct stat st;

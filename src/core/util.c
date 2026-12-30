@@ -95,7 +95,7 @@ int write_atomic(const char *path, const void *data, size_t len, mode_t mode) {
         if (dlen > 0) {
             if (dlen >= sizeof(tmpl)) { errno = ENAMETOOLONG; return -1; }
             memcpy(tmpl, path, dlen); tmpl[dlen] = '\0';
-            if (ensure_dir_p(tmpl, 0755) != 0) return -1;
+            if (ensure_dir_p(tmpl, (mode & 0077) ? 0755 : 0700) != 0) return -1;
         }
         int n = snprintf(tmpl, sizeof(tmpl), "%.*s/.bs.tmp.XXXXXX", (int)(dlen > 0 ? dlen : 1), dlen > 0 ? path : "");
         if (n < 0 || (size_t)n >= sizeof(tmpl)) { errno = ENAMETOOLONG; return -1; }
@@ -179,13 +179,15 @@ bool find_in_path(const char *name, char *out, size_t out_cap) {
     for (;;) {
         const char *colon = strchr(p, ':');
         size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
-        const char *dir = dlen > 0 ? p : "."; size_t dir_len = dlen > 0 ? dlen : 1;
-        while (dir_len > 1 && dir[dir_len - 1] == '/') dir_len--;
-        char cand[PATH_MAX];
-        int n = snprintf(cand, sizeof(cand), "%.*s%s%s", (int)dir_len, dir, (dir_len == 1 && dir[0] == '/') ? "" : "/", name);
-        if (n > 0 && (size_t)n < sizeof(cand) && (size_t)n < out_cap &&
-            stat(cand, &st) == 0 && !S_ISDIR(st.st_mode) && access(cand, X_OK) == 0) {
-            memcpy(out, cand, (size_t)n + 1); return true;
+        if (dlen > 0) {
+            const char *dir = p; size_t dir_len = dlen;
+            while (dir_len > 1 && dir[dir_len - 1] == '/') dir_len--;
+            char cand[PATH_MAX];
+            int n = snprintf(cand, sizeof(cand), "%.*s%s%s", (int)dir_len, dir, (dir_len == 1 && dir[0] == '/') ? "" : "/", name);
+            if (n > 0 && (size_t)n < sizeof(cand) && (size_t)n < out_cap &&
+                stat(cand, &st) == 0 && !S_ISDIR(st.st_mode) && access(cand, X_OK) == 0) {
+                memcpy(out, cand, (size_t)n + 1); return true;
+            }
         }
         if (!colon) break;
         p = colon + 1;
@@ -422,10 +424,16 @@ fail:
 }
 
 static void read_urandom(uint8_t *dst, size_t n) {
-    int fd = open("/dev/urandom", O_RDONLY); size_t got = 0;
+#if defined(__APPLE__)
+    arc4random_buf(dst, n);
+#else
+    size_t got = 0;
+    while (got < n) { size_t step = (n - got > 256) ? 256 : (n - got); if (getentropy(dst + got, step) == 0) got += step; else break; }
+    if (got == n) return;
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) { while (got < n) { ssize_t r = read(fd, dst + got, n - got); if (r > 0) got += (size_t)r; else if (r >= 0 || errno != EINTR) break; } close(fd); }
-    uint64_t seed = now_ms() ^ ((uint64_t)getpid() << 16);
-    while (got < n) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; dst[got++] = (uint8_t)(seed & 0xff); }
+    if (got < n) abort();
+#endif
 }
 void gen_uuid_v4(char out[37]) {
     uint8_t b[16]; read_urandom(b, sizeof(b)); b[6] = (uint8_t)((b[6] & 0x0fU) | 0x40U); b[8] = (uint8_t)((b[8] & 0x3fU) | 0x80U);

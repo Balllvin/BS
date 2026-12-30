@@ -6,7 +6,7 @@ static void set_str(char **dst, const char *val) { char *d = val ? bs_strdup(val
 static void clear_str_list(char ***p, size_t *n) { str_list_free(*p, *n); *p = NULL; *n = 0; }
 static bool env_nonempty(const char *name, char *out, size_t cap) { const char *v = getenv(name); if (!v) return false; char *t = bs_strdup(v); if (!t) return false; trim_ascii(t); bool ok = (*t != '\0'); if (ok && out && cap) snprintf(out, cap, "%s", t); free(t); return ok; }
 static bool parse_bool_strict(const char *s, bool *out) { char b[32]; bs_cfg_lower_trim(s, b, sizeof(b)); if (!strcmp(b, "1") || !strcmp(b, "true") || !strcmp(b, "yes") || !strcmp(b, "on")) { *out = true; return true; } if (!strcmp(b, "0") || !strcmp(b, "false") || !strcmp(b, "no") || !strcmp(b, "off")) { *out = false; return true; } return false; }
-static bool parse_u64_strict(const char *s, uint64_t *out) { if (!s) return false; char b[64]; snprintf(b, sizeof(b), "%s", s); trim_ascii(b); if (!b[0] || b[0] == '-') return false; errno = 0; char *ep = NULL; unsigned long long v = strtoull(b, &ep, 10); if (errno || !ep || *ep) return false; *out = (uint64_t)v; return true; }
+static bool parse_u64_strict(const char *s, uint64_t *out) { if (!s) return false; while (isspace((unsigned char)*s)) s++; size_t n = strlen(s); while (n > 0 && isspace((unsigned char)s[n - 1])) n--; if (!n || n >= 64 || s[0] == '-') return false; char b[64]; memcpy(b, s, n); b[n] = '\0'; errno = 0; char *ep = NULL; unsigned long long v = strtoull(b, &ep, 10); if (errno || !ep || *ep) return false; *out = (uint64_t)v; return true; }
 static void kv_list_free(HttpHeader *kv, size_t n) { for (size_t i = 0; kv && i < n; i++) { free((void *)kv[i].name); free((void *)kv[i].value); } free(kv); }
 static void subopts_free(SubagentOption *o, size_t n) { for (size_t i = 0; o && i < n; i++) { free(o[i].name); free(o[i].model); free(o[i].effort); free(o[i].note); } free(o); }
 
@@ -111,6 +111,7 @@ static const CfgField CFG_FIELDS[] = {
     { "auto_continue", "autoContinue", "autoContinue,max_auto_continue", FK_SIZE, offsetof(BsConfig, auto_continue), NULL, 5, false },
     { "auto_update", "updateCheck", "updateCheck,check_for_updates,update_check", FK_BOOL, offsetof(BsConfig, update_check), NULL, 1, true },
     { "update_channel", "updateChannel", "updateChannel", FK_STR, offsetof(BsConfig, update_channel), "stable", 0, true },
+    { "harness", "harness", "agent_harness,agentHarness", FK_STR, offsetof(BsConfig, harness), "native", 0, false },
     { "harness_mode", "harnessMode", "harnessMode", FK_STR, offsetof(BsConfig, harness_mode), "ptc", 0, true },
     { "team", "team", "agentTeam,agent_team", FK_BOOL, offsetof(BsConfig, team), NULL, 1, false },
     { "web_search", "webTools", "webTools,web_tools", FK_TRIBOOL, offsetof(BsConfig, web_tools), NULL, (uint64_t)-1, true },
@@ -120,6 +121,7 @@ static const CfgField CFG_FIELDS[] = {
     { "tool_network", "toolNetwork", "toolNetwork,network_access", FK_BOOL, offsetof(BsConfig, tool_network), NULL, 0, true },
     { "rules", "rules", "append_system_prompt,instructions", FK_STR, offsetof(BsConfig, rules), "", 0, true },
     { "show_thinking_blocks", "showThinking", "showThinking,show_thinking,thinking", FK_BOOL, offsetof(BsConfig, show_thinking), NULL, 1, false },
+    { "reasoning_display", "reasoningDisplay", "reasoning,thinking_display,reasoningDisplay", FK_STR, offsetof(BsConfig, reasoning_display), "collapsed", 0, false },
     { "remember_tool_approvals", "rememberToolApprovals", "rememberToolApprovals", FK_BOOL, offsetof(BsConfig, remember_tool_approvals), NULL, 1, false },
     { "plan_mode", "planMode", "planMode", FK_BOOL, offsetof(BsConfig, plan_mode), NULL, 1, false },
     { "show_tips", "showTips", "showTips", FK_BOOL, offsetof(BsConfig, show_tips), NULL, 0, false },
@@ -154,7 +156,7 @@ void config_free(BsConfig *cfg) {
     for (size_t i = 0; i < cfg->n_providers; i++) { ProviderConfig *p = &cfg->providers[i]; free(p->name); free(p->base_url); str_list_free(p->models, p->n_models); free(p->preset); free(p->key_env); free(p->api); free(p->tunnel_host); free(p->tunnel_remote_host); kv_list_free(p->headers, p->n_headers); free(p->raw_json); }
     for (size_t i = 0; i < cfg->n_peers; i++) { PeerConfig *r = &cfg->peers[i]; free(r->name); free(r->ssh); free(r->fallback_ssh); free(r->remote_home); free(r->peerd_url); free(r->peerd_fingerprint); }
     for (size_t i = 0; i < cfg->n_mcp_servers; i++) { McpServerConfig *m = &cfg->mcp_servers[i]; free(m->name); free(m->kind); free(m->command); str_list_free(m->args, m->n_args); kv_list_free(m->env, m->n_env); free(m->url); kv_list_free(m->headers, m->n_headers); }
-    free(cfg->providers); free(cfg->peers); free(cfg->mcp_servers); str_list_free(cfg->openrouter_models, cfg->n_openrouter_models);
+    free(cfg->providers); free(cfg->peers); free(cfg->mcp_servers); harness_cfg_free(cfg->harnesses, cfg->n_harnesses); kv_list_free(cfg->harness_loras, cfg->n_harness_loras); free(cfg->lora_override); str_list_free(cfg->openrouter_models, cfg->n_openrouter_models);
     str_list_free(cfg->allow_rules, cfg->n_allow_rules); str_list_free(cfg->deny_rules, cfg->n_deny_rules);
     free(cfg->project_file); free(cfg->raw_user_json); memset(cfg, 0, sizeof(*cfg));
 }
@@ -191,8 +193,8 @@ static void config_apply_json(BsConfig *cfg, const Json *root, bool is_proj) {
             else if (f->kind == FK_BOOL && v->kind == J_BOOL) *(bool *)(base + f->off) = v->u.b;
             else if (f->kind == FK_TRIBOOL) *(int *)(base + f->off) = (v->kind == J_BOOL) ? (v->u.b ? 1 : 0) : -1;
             else if (f->kind == FK_SIZE && v->kind == J_NULL && !strcmp(f->json_key, "autoContinue")) *(size_t *)(base + f->off) = 0;
-            else if (f->kind == FK_SIZE && v->kind == J_NUM && v->u.num >= 0) *(size_t *)(base + f->off) = (size_t)v->u.num;
-            else if (f->kind == FK_U64 && v->kind == J_NUM && v->u.num >= 0) *(uint64_t *)(base + f->off) = (uint64_t)v->u.num;
+            else if (f->kind == FK_SIZE && v->kind == J_NUM && isfinite(v->u.num) && v->u.num >= 0 && v->u.num < (double)SIZE_MAX) *(size_t *)(base + f->off) = (size_t)v->u.num;
+            else if (f->kind == FK_U64 && v->kind == J_NUM && isfinite(v->u.num) && v->u.num >= 0 && v->u.num < 18446744073709551616.0) *(uint64_t *)(base + f->off) = (uint64_t)v->u.num;
         }
     }
     const Json *fb = json_get(root, "fallbackModels");
@@ -201,6 +203,15 @@ static void config_apply_json(BsConfig *cfg, const Json *root, bool is_proj) {
     json_parse_str_list(json_get(root, "openrouterModels"), &cfg->openrouter_models, &cfg->n_openrouter_models);
     parse_subagent_obj(json_get(root, "subagentModel"), false, &cfg->subagent_model_mode, &cfg->subagent_model, &cfg->subagent_model_opts, &cfg->n_subagent_model_opts);
     parse_subagent_obj(json_get(root, "subagentEffort"), true, &cfg->subagent_effort_mode, &cfg->subagent_effort, &cfg->subagent_effort_opts, &cfg->n_subagent_effort_opts);
+    if (json_get(root, "reasoningDisplay")) {
+        bool ok = false; uint8_t rm = harness_parse_reasoning(cfg->reasoning_display, false, &ok);
+        set_str(&cfg->reasoning_display, ok ? harness_reasoning_name(rm) : "collapsed");
+        cfg->show_thinking = strcmp(cfg->reasoning_display, "hidden") != 0;
+    } else if (json_get(root, "showThinking")) {
+        if (!cfg->show_thinking) set_str(&cfg->reasoning_display, "hidden");
+        else if (cfg->reasoning_display && !strcmp(cfg->reasoning_display, "hidden")) set_str(&cfg->reasoning_display, "collapsed");
+    }
+    bs_harness_loras_parse(cfg, json_get(root, "harnessLoras"));
     if (is_proj) return;
     const Json *provs = json_get(root, "providers"), *peers = json_get(root, "peers"), *mcps = json_get(root, "mcpServers"), *perms = json_get(root, "permissions");
     if (provs && provs->kind == J_OBJ && provs->u.obj.len) {
@@ -211,13 +222,14 @@ static void config_apply_json(BsConfig *cfg, const Json *root, bool is_proj) {
             pc->base_url = bs_strdup(json_str(pv, "baseURL", json_str(pv, "baseUrl", ""))); json_parse_str_list(json_get(pv, "models"), &pc->models, &pc->n_models);
             apply_stroffs(pv, pc, PROV_STRS, 3); pc->no_key = json_bool(pv, "noKey", false); json_parse_kv(json_get(pv, "headers"), &pc->headers, &pc->n_headers);
             const Json *st = json_get(pv, "sshTunnel");
-            if (st && st->kind == J_OBJ) { pc->has_tunnel = true; pc->tunnel_host = bs_strdup(json_str(st, "host", "")); if (json_str(st, "remoteHost", NULL)) pc->tunnel_remote_host = bs_strdup(json_str(st, "remoteHost", "")); pc->tunnel_remote_port = (uint16_t)json_i64(st, "remotePort", 0); pc->tunnel_local_port = (uint16_t)json_i64(st, "localPort", 0); }
+            if (st && st->kind == J_OBJ) { int64_t rp = json_i64(st, "remotePort", 0), lp = json_i64(st, "localPort", 0); pc->has_tunnel = true; pc->tunnel_host = bs_strdup(json_str(st, "host", "")); if (json_str(st, "remoteHost", NULL)) pc->tunnel_remote_host = bs_strdup(json_str(st, "remoteHost", "")); pc->tunnel_remote_port = (rp > 0 && rp <= 65535) ? (uint16_t)rp : 0; pc->tunnel_local_port = (lp > 0 && lp <= 65535) ? (uint16_t)lp : 0; }
             Buf rb; buf_init(&rb); json_write(&rb, pv); pc->raw_json = buf_take(&rb, NULL);
         }
     }
     if (peers && peers->kind == J_OBJ && peers->u.obj.len) { cfg->peers = (PeerConfig *)calloc(peers->u.obj.len, sizeof(PeerConfig)); for (size_t i = 0; i < peers->u.obj.len; i++) { const Json *pv = peers->u.obj.items[i].val; if (pv->kind == J_OBJ) { PeerConfig *pr = &cfg->peers[cfg->n_peers++]; pr->name = bs_strdup(peers->u.obj.items[i].key); apply_stroffs(pv, pr, PEER_STRS, 5); pr->auto_sync = json_bool(pv, "autoSync", false); pr->last_sync_at = (uint64_t)json_i64(pv, "lastSyncAt", 0); } } }
     if (mcps && mcps->kind == J_OBJ && mcps->u.obj.len) { cfg->mcp_servers = (McpServerConfig *)calloc(mcps->u.obj.len, sizeof(McpServerConfig)); for (size_t i = 0; i < mcps->u.obj.len; i++) { const Json *mv = mcps->u.obj.items[i].val; if (mv->kind == J_OBJ) { McpServerConfig *mc = &cfg->mcp_servers[cfg->n_mcp_servers++]; mc->name = bs_strdup(mcps->u.obj.items[i].key); apply_stroffs(mv, mc, MCP_STRS, 3); json_parse_str_list(json_get(mv, "args"), &mc->args, &mc->n_args); json_parse_kv(json_get(mv, "env"), &mc->env, &mc->n_env); json_parse_kv(json_get(mv, "headers"), &mc->headers, &mc->n_headers); mc->enabled = json_bool(mv, "enabled", true); } } }
     if (perms && perms->kind == J_OBJ) { json_parse_str_list(json_get(perms, "allow"), &cfg->allow_rules, &cfg->n_allow_rules); json_parse_str_list(json_get(perms, "deny"), &cfg->deny_rules, &cfg->n_deny_rules); }
+    harness_cfg_parse(json_get(root, "harnesses"), &cfg->harnesses, &cfg->n_harnesses);
 }
 static Json *config_to_json(Arena *a, const BsConfig *cfg, bool mask) {
     Json *root = json_new_obj(a), *provs = json_new_obj(a), *mcps = json_new_obj(a), *perms = json_new_obj(a); const char *base = (const char *)cfg;
@@ -245,14 +257,19 @@ static Json *config_to_json(Arena *a, const BsConfig *cfg, bool mask) {
     json_obj_set(a, root, "providers", provs);
     if (cfg->n_peers) { Json *peers = json_new_obj(a); for (size_t i = 0; i < cfg->n_peers; i++) { const PeerConfig *pr = &cfg->peers[i]; Json *po = json_new_obj(a); ser_stroffs(a, po, pr, PEER_STRS, 5); if (pr->auto_sync) json_obj_set(a, po, "autoSync", json_new_bool(a, true)); if (pr->last_sync_at) json_obj_set(a, po, "lastSyncAt", json_new_num(a, (double)pr->last_sync_at)); json_obj_set(a, peers, pr->name, po); } json_obj_set(a, root, "peers", peers); }
     json_obj_set(a, root, "openrouterModels", str_list_to_json(a, cfg->openrouter_models, cfg->n_openrouter_models));
-    for (size_t i = 0; i < cfg->n_mcp_servers; i++) { const McpServerConfig *mc = &cfg->mcp_servers[i]; Json *mo = json_new_obj(a); ser_stroffs(a, mo, mc, MCP_STRS, 3); if (mc->n_args) json_obj_set(a, mo, "args", str_list_to_json(a, mc->args, mc->n_args)); if (mc->n_env) json_obj_set(a, mo, "env", kv_to_json(a, mc->env, mc->n_env, false)); if (mc->n_headers) json_obj_set(a, mo, "headers", kv_to_json(a, mc->headers, mc->n_headers, false)); json_obj_set(a, mo, "enabled", json_new_bool(a, mc->enabled)); json_obj_set(a, mcps, mc->name, mo); }
+    for (size_t i = 0; i < cfg->n_mcp_servers; i++) { const McpServerConfig *mc = &cfg->mcp_servers[i]; Json *mo = json_new_obj(a); ser_stroffs(a, mo, mc, MCP_STRS, 3); if (mc->n_args) json_obj_set(a, mo, "args", str_list_to_json(a, mc->args, mc->n_args)); if (mc->n_env) json_obj_set(a, mo, "env", kv_to_json(a, mc->env, mc->n_env, mask)); if (mc->n_headers) json_obj_set(a, mo, "headers", kv_to_json(a, mc->headers, mc->n_headers, mask)); json_obj_set(a, mo, "enabled", json_new_bool(a, mc->enabled)); json_obj_set(a, mcps, mc->name, mo); }
     json_obj_set(a, root, "mcpServers", mcps); json_obj_set(a, perms, "allow", str_list_to_json(a, cfg->allow_rules, cfg->n_allow_rules)); json_obj_set(a, perms, "deny", str_list_to_json(a, cfg->deny_rules, cfg->n_deny_rules)); json_obj_set(a, root, "permissions", perms);
+    if (cfg->n_harness_loras) json_obj_set(a, root, "harnessLoras", kv_to_json(a, cfg->harness_loras, cfg->n_harness_loras, false));
+    if (cfg->n_harnesses) {
+        Json *hj = harness_cfg_to_json(a, cfg->harnesses, cfg->n_harnesses);
+        if (hj && hj->u.obj.len) json_obj_set(a, root, "harnesses", hj);
+    }
     return root;
 }
 
 static Json *parse_json_file(Arena *a, const char *path) { Json *j = json_parse_file_obj(a, path, BS_CFG_MAX_BYTES); return j ? j : json_new_obj(a); }
 static bool is_proj_blocked_json(const char *k) {
-    if (bs_cfg_in3(k, "providers", "peers", "mcpServers") || !strcmp(k, "permissions")) return true;
+    if (bs_cfg_in3(k, "providers", "peers", "mcpServers") || bs_cfg_in3(k, "permissions", "harnesses", NULL)) return true;
     for (size_t i = 0; i < N_CFG_FIELDS; i++) if (CFG_FIELDS[i].proj_blk && CFG_FIELDS[i].json_key && !strcmp(k, CFG_FIELDS[i].json_key)) return true;
     return false;
 }
@@ -279,12 +296,15 @@ void config_apply_env(BsConfig *cfg) {
     char buf[512]; bool b;
     for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) if (env_nonempty(map[i].env, buf, sizeof(buf))) setting_apply(cfg, map[i].key, buf, false, NULL);
     if (env_nonempty("BS_MODEL", buf, sizeof(buf))) setting_apply(cfg, "default_model", buf, false, NULL);
+    if (env_nonempty("BS_HARNESS", buf, sizeof(buf)) && setting_apply(cfg, "harness", buf, false, NULL) == 0) cfg->harness_explicit = true;
+    if (env_nonempty("BS_LORA", buf, sizeof(buf)) && bs_lora_valid(buf)) set_str(&cfg->lora_override, !strcasecmp(buf, "inherit") ? NULL : buf);
+    if (env_nonempty("BS_REASONING_DISPLAY", buf, sizeof(buf))) setting_apply(cfg, "reasoning_display", buf, false, NULL);
     if (env_nonempty("BSCODE_NO_UPDATE_CHECK", buf, sizeof(buf)) && parse_bool_strict(buf, &b) && b) cfg->update_check = false;
 }
 static void load_user_file(BsConfig *cfg, const char *path) { Buf raw; buf_init(&raw); if (read_file_buf(path, BS_CFG_MAX_BYTES, &raw) == 0 && raw.len) { Arena a; arena_init(&a, 8192); Json *j = json_parse(&a, raw.data, raw.len, NULL, 0); if (j && j->kind == J_OBJ) { cfg->raw_user_json = bs_strdup(raw.data); config_apply_json(cfg, j, false); } arena_free(&a); } buf_free(&raw); }
 int config_load(BsConfig *cfg, const char *cwd, bool include_project) {
     if (!cfg) return -1; else config_init_defaults(cfg);
-    BsPaths p; bs_paths_get(&p); load_user_file(cfg, p.config_file); char ppath[PATH_MAX];
+    BsPaths p; bs_paths_get(&p); load_user_file(cfg, p.config_file); harness_discover_plugins(cfg); char ppath[PATH_MAX];
     if (include_project && find_project_config(cwd, p.home, ppath, sizeof(ppath))) { Arena a; arena_init(&a, 4096); config_apply_json(cfg, parse_json_file(&a, ppath), true); arena_free(&a); cfg->project_file = bs_strdup(ppath); }
     config_apply_env(cfg); return 0;
 }
@@ -296,7 +316,7 @@ int config_save_user(const BsConfig *cfg) {
     if (!ex || ex->kind != J_OBJ) ex = json_new_obj(&a);
     Json *out = json_new_obj(&a);
     for (size_t i = 0; i < full->u.obj.len; i++) { const char *k = full->u.obj.items[i].key; Json *v = full->u.obj.items[i].val; const Json *dv = json_get(def_j, k); if (!dv || !json_equal(v, dv) || json_get(ex, k)) json_obj_set(&a, out, k, v); }
-    for (size_t i = 0; i < ex->u.obj.len; i++) { const char *k = ex->u.obj.items[i].key; if (!json_get(out, k) && !json_get(def_j, k) && strcmp(k, "fallbackModels") && strcmp(k, "visionModel") && strcmp(k, "webTools") && strcmp(k, "peers")) json_obj_set(&a, out, k, ex->u.obj.items[i].val); }
+    for (size_t i = 0; i < ex->u.obj.len; i++) { const char *k = ex->u.obj.items[i].key; if (!json_get(out, k) && !json_get(def_j, k) && strcmp(k, "fallbackModels") && strcmp(k, "visionModel") && strcmp(k, "webTools") && strcmp(k, "peers") && strcmp(k, "harnesses") && strcmp(k, "harnessLoras")) json_obj_set(&a, out, k, ex->u.obj.items[i].val); }
     int rc = bs_cfg_write_json_file(p.config_file, out, 0600); arena_free(&a); return rc;
 }
 int config_save_project(const BsConfig *cfg, const char *cwd) {
@@ -306,7 +326,8 @@ int config_save_project(const BsConfig *cfg, const char *cwd) {
     else { if (!cwd || !cwd[0]) { if (!getcwd(cbuf, sizeof(cbuf))) return -1; cwd = cbuf; } bs_cfg_path_join(target, sizeof(target), strcmp(cwd, "/") ? cwd : "", ".bs/config.json"); if (!target[0]) return -1; }
     BsPaths p; bs_paths_get(&p); BsConfig ucfg; config_init_defaults(&ucfg); load_user_file(&ucfg, p.config_file);
     Arena a; arena_init(&a, 8192); Json *cj = config_to_json(&a, cfg, false), *uj = config_to_json(&a, &ucfg, false), *proj = parse_json_file(&a, target); config_free(&ucfg);
-    for (size_t i = 0; i < cj->u.obj.len; i++) { const char *k = cj->u.obj.items[i].key; if (!is_proj_blocked_json(k)) { const Json *uv = json_get(uj, k); if (!uv || !json_equal(cj->u.obj.items[i].val, uv) || json_get(proj, k)) json_obj_set(&a, proj, k, cj->u.obj.items[i].val); } }
+    for (size_t i = 0; i < cj->u.obj.len; i++) { const char *k = cj->u.obj.items[i].key; if (!is_proj_blocked_json(k) && strcmp(k, "harnessLoras") != 0) { const Json *uv = json_get(uj, k); if (!uv || !json_equal(cj->u.obj.items[i].val, uv) || json_get(proj, k)) json_obj_set(&a, proj, k, cj->u.obj.items[i].val); } }
+    bs_harness_loras_merge_project(&a, proj, json_get(cj, "harnessLoras"), json_get(uj, "harnessLoras"));
     if (!cfg->vision_model && !json_get(uj, "visionModel")) json_obj_del(proj, "visionModel");
     if (!cfg->has_explicit_fallback && !json_get(uj, "fallbackModels")) json_obj_del(proj, "fallbackModels");
     if (cfg->web_tools < 0 && !json_get(uj, "webTools")) json_obj_del(proj, "webTools");
@@ -369,6 +390,19 @@ int setting_apply(BsConfig *cfg, const char *key, const char *val, bool is_proje
     } else if (!strcmp(k, "sandbox_mode")) {
         if (!strcmp(low, "enforce")) set_str(&cfg->sandbox, ""); else if (!strcmp(low, "off")) set_str(&cfg->sandbox, "off"); else rc = fail_msg(err, "%s", "sandbox_mode must be enforce or off");
     } else if ((!strcmp(k, "update_channel") && !bs_cfg_in3(v, "stable", "beta", NULL)) || (!strcmp(k, "harness_mode") && !bs_cfg_in3(v, "ptc", "ptc-only", "standard"))) { rc = fail_msg(err, "invalid %s", k); }
+    else if (!strcmp(k, "harness")) { const char *cn = harness_canonical_name(cfg, v); if (!cn) rc = fail_msg(err, "unknown harness %s", v); else set_str(&cfg->harness, cn); }
+    else if (!strcmp(k, "reasoning_display")) {
+        uint8_t rm = harness_parse_reasoning(v, false, &ok);
+        if (!ok) rc = fail_msg(err, "unknown reasoning_display %s (collapsed|expanded|status|drawer|hidden)", v);
+        else { set_str(&cfg->reasoning_display, harness_reasoning_name(rm)); cfg->show_thinking = strcmp(cfg->reasoning_display, "hidden") != 0; }
+    } else if (!strcmp(k, "show_thinking_blocks")) {
+        if (!parse_bool_strict(v, &ok)) rc = fail_msg(err, "%s", "expected bool");
+        else {
+            cfg->show_thinking = ok;
+            if (!ok && (!cfg->reasoning_display || strcmp(cfg->reasoning_display, "hidden") != 0)) set_str(&cfg->reasoning_display, "hidden");
+            else if (ok && cfg->reasoning_display && !strcmp(cfg->reasoning_display, "hidden")) set_str(&cfg->reasoning_display, "collapsed");
+        }
+    }
     else if (!strcmp(k, "default_selected_permission")) { if (!bs_cfg_in3(low, "allow", "deny", NULL)) rc = fail_msg(err, "%s", "must be allow or deny"); else set_str(&cfg->default_selected_permission, low); }
     else if (!strcmp(k, "vision_model")) set_str(&cfg->vision_model, (!low[0] || bs_cfg_in3(low, "none", "off", NULL)) ? NULL : v);
     else if (!strcmp(k, "remote_host")) { if (!low[0] || bs_cfg_in3(low, "none", "off", NULL)) set_str(&cfg->remote_host, NULL); else if (!peers_valid_ssh_host(v)) rc = fail_msg(err, "invalid remote_host %s", v); else set_str(&cfg->remote_host, v); }
@@ -410,6 +444,7 @@ int setting_unset(BsConfig *cfg, const char *key, Buf *err) {
     else if (!strcmp(k, "subagent_effort")) { set_str(&cfg->subagent_effort_mode, "inherit"); set_str(&cfg->subagent_effort, NULL); }
     else if (!strcmp(k, "subagent_model_options")) { subopts_free(cfg->subagent_model_opts, cfg->n_subagent_model_opts); cfg->subagent_model_opts = NULL; cfg->n_subagent_model_opts = 0; }
     else if (!strcmp(k, "subagent_effort_options")) { subopts_free(cfg->subagent_effort_opts, cfg->n_subagent_effort_opts); cfg->subagent_effort_opts = NULL; cfg->n_subagent_effort_opts = 0; }
+    else if (!strcmp(k, "reasoning_display") || !strcmp(k, "show_thinking_blocks")) { set_str(&cfg->reasoning_display, "collapsed"); cfg->show_thinking = true; }
     else field_reset(cfg, f);
     return 0;
 }

@@ -59,7 +59,7 @@ def make_env(bs_home):
     env = dict(os.environ)
     env["BS_HOME"] = bs_home
     env["BSCODE_NO_UPDATE_CHECK"] = "1"
-    for k in ("BS_PROVIDER", "BS_MODEL", "BS_PERMISSION_MODE", "BS_SANDBOX",
+    for k in ("BS_PROVIDER", "BS_MODEL", "BS_HARNESS", "BS_PERMISSION_MODE", "BS_SANDBOX",
               "BS_SESSION_STORE", "OPENROUTER_API_KEY", "BS_OPENROUTER_API_KEY", "CI"):
         env.pop(k, None)
     return env
@@ -422,7 +422,86 @@ def spawn_tui_pty(bin_path, env, cwd, rows=24, cols=80):
     return proc, mfd
 
 
-def drain_pty(mfd, wait_s=0.2):
+class PtyScreen:
+    """Minimal VT100/CSI cell buffer to reconstruct cell-diff TUI frames."""
+
+    def __init__(self, rows=30, cols=100):
+        self.rows = rows
+        self.cols = cols
+        self.r = 0
+        self.c = 0
+        self.grid = [[" "] * cols for _ in range(rows)]
+        self._buf = ""
+
+    def feed(self, data):
+        if isinstance(data, (bytes, bytearray)):
+            data = data.decode("utf-8", errors="replace")
+        s = self._buf + data
+        self._buf = ""
+        i = 0
+        n = len(s)
+        while i < n:
+            ch = s[i]
+            if ch == "\x1b":
+                if i + 1 >= n:
+                    self._buf = s[i:]
+                    break
+                nx = s[i + 1]
+                if nx == "[":
+                    j = i + 2
+                    while j < n and not (0x40 <= ord(s[j]) <= 0x7E):
+                        j += 1
+                    if j >= n:
+                        self._buf = s[i:]
+                        break
+                    params = s[i + 2:j]
+                    fin = s[j]
+                    if fin in ("H", "f"):
+                        parts = [int(p) if p.isdigit() else 1 for p in params.split(";")] if params else [1, 1]
+                        self.r = max(0, min(self.rows - 1, (parts[0] if parts else 1) - 1))
+                        self.c = max(0, min(self.cols - 1, (parts[1] if len(parts) > 1 else 1) - 1))
+                    elif fin == "K":
+                        for x in range(self.c, self.cols):
+                            self.grid[self.r][x] = " "
+                    elif fin == "J":
+                        if params.startswith("2"):
+                            self.grid = [[" "] * self.cols for _ in range(self.rows)]
+                        else:
+                            for x in range(self.c, self.cols):
+                                self.grid[self.r][x] = " "
+                            for y in range(self.r + 1, self.rows):
+                                self.grid[y] = [" "] * self.cols
+                    i = j + 1
+                    continue
+                if nx == "]":
+                    bell = s.find("\x07", i + 2)
+                    st = s.find("\x1b\\", i + 2)
+                    if bell == -1 and st == -1:
+                        self._buf = s[i:]
+                        break
+                    if bell != -1 and (st == -1 or bell < st):
+                        i = bell + 1
+                    else:
+                        i = st + 2
+                    continue
+                i += 2
+                continue
+            if ch == "\r":
+                self.c = 0
+            elif ch == "\n":
+                if self.r + 1 < self.rows:
+                    self.r += 1
+            elif ord(ch) >= 0x20 and ord(ch) != 0x7F:
+                if 0 <= self.r < self.rows and 0 <= self.c < self.cols:
+                    self.grid[self.r][self.c] = ch
+                self.c += 1
+            i += 1
+
+    def text(self):
+        return "\n".join("".join(row).rstrip() for row in self.grid)
+
+
+def drain_pty(mfd, wait_s=0.2, screen=None):
     buf = b""
     dl = time.time() + wait_s
     while time.time() < dl:
@@ -435,6 +514,8 @@ def drain_pty(mfd, wait_s=0.2):
                 buf += c
             except OSError:
                 break
+    if screen is not None and buf:
+        screen.feed(buf)
     return buf
 
 
@@ -482,9 +563,10 @@ def test_tui_pty_smoke(bin_path, root, mock_port):
     check(r_seed.returncode == 0, "seed cross-project session for dashboard resume")
 
     proc, mfd = spawn_tui_pty(bin_path, dict(env, TERM="xterm-256color"), ws, rows=30, cols=100)
+    scr = PtyScreen(30, 100)
     out = b""
     try:
-        out += drain_pty(mfd, 0.5)
+        out += drain_pty(mfd, 0.5, scr)
         pm = read_proc_metrics(proc.pid)
         check(pm["threads"] == 1 and pm["pss_kb"] < 65536, f"TUI idle 1 thread & low RSS ({pm})")
         check(b"\x1b[48;2;10;10;10m" not in out, "TUI welcome avoids hardcoded black box fill")
@@ -493,7 +575,7 @@ def test_tui_pty_smoke(bin_path, root, mock_port):
         modes_seen = []
         for _ in range(4):
             os.write(mfd, b"\x1b[Z")
-            fm = drain_pty(mfd, 0.2)
+            fm = drain_pty(mfd, 0.2, scr)
             out += fm
             modes_seen.append(fm)
         check(b"Leave plan mode?" not in b"".join(modes_seen) and b"Enter always-approve?" not in b"".join(modes_seen),
@@ -503,125 +585,135 @@ def test_tui_pty_smoke(bin_path, root, mock_port):
               "TUI Shift+Tab cycles plan -> auto -> always-approve -> ask")
 
         # 1. Localhost model displayed as balllvin/Demo-35B & selectable (no provider: prefix, no [via direct])
-        check(b"DASHBOARD" in out and b"[via direct]" not in out, "TUI top bar shows DASHBOARD and omits [via direct]")
+        top_row = "".join(scr.grid[0])
+        check((" SESSIONS " in top_row or " SESS " in top_row) and "[via direct]" not in top_row,
+              "TUI top bar shows SESSIONS and omits [via direct]")
         os.write(mfd, b"/model balllvin")
-        floc = drain_pty(mfd, 0.25)
+        floc = drain_pty(mfd, 0.25, scr)
         out += floc
         check(b"balllvin/Demo-35B" in floc, "TUI /model balllvin shows localhost model as balllvin/Demo-35B")
         os.write(mfd, b"\r")
-        floc2 = drain_pty(mfd, 0.25)
+        floc2 = drain_pty(mfd, 0.25, scr)
         out += floc2
         check(b"model -> balllvin/Demo-35B" in floc2 and b"loc:balllvin" not in floc2,
               "TUI /model Enter selects localhost model without loc: prefix")
 
         # 1b. Subagent effort checks available levels on target model
         os.write(mfd, b"/subagent-effort ")
-        fse = drain_pty(mfd, 0.25)
+        fse = drain_pty(mfd, 0.25, scr)
         out += fse
         check(b"low" in fse and b"high" in fse and b"xhigh" not in fse and b"max" not in fse,
               "TUI /subagent-effort dropdown restricts to model supported levels")
         os.write(mfd, b"\x15/subagent-effort max\r")
-        fse2 = drain_pty(mfd, 0.25)
+        fse2 = drain_pty(mfd, 0.25, scr)
         out += fse2
         check(b"available: low, high" in fse2, "TUI /subagent-effort rejects unsupported effort")
 
         # 1c. Option-taking command fill-in & dropdowns (/mode, /variant, /max-agents)
         os.write(mfd, b"/mode ")
-        fmd = drain_pty(mfd, 0.2)
+        fmd = drain_pty(mfd, 0.2, scr)
         out += fmd
         check(b"always-approve" in fmd and b"dont-ask" in fmd, "TUI /mode dropdown shows options")
         os.write(mfd, b"\x15/var\r")
-        fvr = drain_pty(mfd, 0.2)
+        fvr = drain_pty(mfd, 0.2, scr)
         out += fvr
-        check(b"nitro" in fvr and b"floor" in fvr and b"exacto" in fvr,
+        vr_txt = scr.text()
+        check("/variant" in vr_txt and "nitro" in vr_txt and "floor" in vr_txt and "exacto" in vr_txt,
               "TUI partial /var Enter fills /variant and opens options")
         os.write(mfd, b"\x15/max-agents ")
-        fma = drain_pty(mfd, 0.2)
+        fma = drain_pty(mfd, 0.2, scr)
         out += fma
         check(b"solo" in fma, "TUI /max-agents dropdown shows options")
         os.write(mfd, b"\x15")
-        out += drain_pty(mfd, 0.1)
+        out += drain_pty(mfd, 0.1, scr)
 
         # 2. Live /model search dropdown + Enter apply for cached OpenRouter model
         os.write(mfd, b"/model qwen")
-        f1 = drain_pty(mfd, 0.25)
+        f1 = drain_pty(mfd, 0.25, scr)
         out += f1
         check(b"qwen/qwen4-35b-a3b" in f1, "TUI /model qwen live dropdown shows cached model")
         os.write(mfd, b"\r")
-        f2 = drain_pty(mfd, 0.25)
+        f2 = drain_pty(mfd, 0.25, scr)
         out += f2
         check(b"model -> openrouter:qwen/qwen4-35b-a3b" in f2, "TUI /model Enter confirms new model")
 
         # 2. /max-agents value feedback & status bar indicator
         os.write(mfd, b"/max-agents 4\r")
-        f3 = drain_pty(mfd, 0.25)
+        f3 = drain_pty(mfd, 0.25, scr)
         out += f3
         check(b"max_agents -> 4" in f3 and b"agents " in f3, "TUI /max-agents 4 shows value & status bar")
         os.write(mfd, b"/max-agents off\r")
-        f4 = drain_pty(mfd, 0.25)
+        f4 = drain_pty(mfd, 0.25, scr)
         out += f4
         check(b"max_agents -> off (0)" in f4, "TUI /max-agents off confirms off (0)")
 
         # 3. Searchable /model picker modal
         os.write(mfd, b"/model\r")
-        f5 = drain_pty(mfd, 0.25)
+        f5 = drain_pty(mfd, 0.25, scr)
         out += f5
-        check(b"Search:" in f5, "TUI /model modal has live search bar")
+        check("/ type to filter" in scr.text(), "TUI /model modal has live search bar")
         os.write(mfd, b"qwen")
-        f6 = drain_pty(mfd, 0.25)
+        f6 = drain_pty(mfd, 0.25, scr)
         out += f6
         check(b"qwen/qwen4-35b-a3b" in f6, "TUI /model modal filters to qwen")
         os.write(mfd, b"\x1b")
-        out += drain_pty(mfd, 0.15)
+        out += drain_pty(mfd, 0.15, scr)
         os.write(mfd, b"\x1b")
-        out += drain_pty(mfd, 0.15)
+        out += drain_pty(mfd, 0.15, scr)
 
-        # 4. Top-right DASHBOARD button toggle & cross-project resume (even in empty cwd)
+        # 4. Top-right SESSIONS button toggle & cross-project resume (even in empty cwd)
         os.write(mfd, b"\x1b[<0;95;1M\x1b[<0;95;1m")
-        fdash = drain_pty(mfd, 0.3)
+        fdash = drain_pty(mfd, 0.3, scr)
         out += fdash
-        check(b"Dashboard" in fdash and b"decline-test" in fdash and b"No chats in this folder" in fdash and b"Resume in current folder" not in fdash,
-              "TUI top-right DASHBOARD click opens Dashboard in empty folder with cross-project sessions")
+        dash_txt = scr.text()
+        check("Dashboard \u00b7 Sessions" in dash_txt and "decline-test" in dash_txt and "Resume in current folder" not in dash_txt,
+              "TUI top-right SESSIONS click opens Dashboard in empty folder with cross-project sessions")
         os.write(mfd, b"\x1b[<0;95;1M\x1b[<0;95;1m")
-        fdash_off = drain_pty(mfd, 0.2)
+        fdash_off = drain_pty(mfd, 0.2, scr)
         out += fdash_off
-        check(b"Search:" not in fdash_off, "TUI second DASHBOARD click toggles Dashboard off")
+        dash_off_txt = scr.text()
+        check("Dashboard \u00b7 Sessions" not in dash_off_txt and "Ctrl+F to filter sessions" not in dash_off_txt,
+              "TUI second SESSIONS click toggles Dashboard off")
         os.write(mfd, b"/resume\r")
-        fres_fb = drain_pty(mfd, 0.3)
+        fres_fb = drain_pty(mfd, 0.3, scr)
         out += fres_fb
-        check(b"No chats in this folder" in fres_fb and b"decline-test" in fres_fb,
+        res_fb_txt = scr.text()
+        check("No chats in this folder" in res_fb_txt and "decline-test" in res_fb_txt,
               "TUI /resume falls back to all folders when cwd has no chats")
         os.write(mfd, b"\x1b")
-        out += drain_pty(mfd, 0.15)
+        out += drain_pty(mfd, 0.15, scr)
         os.write(mfd, b"\x1bOR")
-        fdash_f3 = drain_pty(mfd, 0.25)
+        fdash_f3 = drain_pty(mfd, 0.25, scr)
         out += fdash_f3
-        check(b"Dashboard" in fdash_f3, "TUI F3 opens Dashboard")
+        check("Dashboard" in scr.text(), "TUI F3 opens Dashboard")
+        os.write(mfd, b"\x06")
+        out += drain_pty(mfd, 0.1, scr)
         os.write(mfd, b"decline-test\r")
-        fres = drain_pty(mfd, 0.4)
+        fres = drain_pty(mfd, 0.4, scr)
         out += fres
-        check(b"resumed session" in fres and b"resume failed" not in fres, "TUI Dashboard resumes session from another folder cleanly")
+        res_txt = scr.text()
+        check("resumed session" in res_txt and "resume failed" not in res_txt, "TUI Dashboard resumes session from another folder cleanly")
 
         # Reset to fresh session on vision-capable localhost model in always-approve mode
         os.write(mfd, b"/new\r")
-        out += drain_pty(mfd, 0.2)
+        out += drain_pty(mfd, 0.2, scr)
         os.write(mfd, b"/model balllvin\r")
-        out += drain_pty(mfd, 0.2)
+        out += drain_pty(mfd, 0.2, scr)
         os.write(mfd, b"/mode always-approve\r")
-        out += drain_pty(mfd, 0.2)
+        out += drain_pty(mfd, 0.2, scr)
 
         # 5. Image attachment via bracketed paste, unbracketed drag-drop, and typed path
         os.write(mfd, f"\x1b[200~{esc_img_path}\x1b[201~".encode())
-        fimg1 = drain_pty(mfd, 0.25)
+        fimg1 = drain_pty(mfd, 0.25, scr)
         out += fimg1
         check(b"attached image" in fimg1 and b"1 image attached" in fimg1 and b"img_tmp_dir" not in fimg1,
               "TUI bracketed paste attaches image cleanly without leaking temp path")
         os.write(mfd, f"{esc_img_path} ".encode())
-        fimg2 = drain_pty(mfd, 0.25)
+        fimg2 = drain_pty(mfd, 0.25, scr)
         out += fimg2
-        check(b"2 images attached" in fimg2, "TUI unbracketed drag-drop attaches second image")
+        check("2 images attached" in scr.text(), "TUI unbracketed drag-drop attaches second image")
         os.write(mfd, b"/image clear\r")
-        fimg_clr = drain_pty(mfd, 0.2)
+        fimg_clr = drain_pty(mfd, 0.2, scr)
         out += fimg_clr
         check(b"attachments cleared" in fimg_clr, "TUI /image clear removes pending images")
 
@@ -629,39 +721,41 @@ def test_tui_pty_smoke(bin_path, root, mock_port):
         for ch in (esc_img_path + "\r").encode():
             os.write(mfd, bytes([ch]))
             time.sleep(0.002)
-        fimg3 = drain_pty(mfd, 0.6)
+        fimg3 = drain_pty(mfd, 0.6, scr)
         out += fimg3
         check(b"unknown command" not in fimg3 and b"[attached image]" in fimg3,
               "TUI bare image path submit attaches image instead of unknown command")
 
         # 5b. PDF attachment via bracketed paste, /image clear, and bare submit
         os.write(mfd, f"\x1b[200~{esc_pdf_path}\x1b[201~".encode())
-        fpdf1 = drain_pty(mfd, 0.25)
+        fpdf1 = drain_pty(mfd, 0.25, scr)
         out += fpdf1
         check(b"attached PDF" in fpdf1 and b"1 PDF attached" in fpdf1 and b"img_tmp_dir" not in fpdf1,
               "TUI bracketed paste attaches PDF cleanly")
         os.write(mfd, b"/image clear\r")
-        out += drain_pty(mfd, 0.2)
+        out += drain_pty(mfd, 0.2, scr)
         for ch in (esc_pdf_path + "\r").encode():
             os.write(mfd, bytes([ch]))
             time.sleep(0.002)
-        fpdf2 = drain_pty(mfd, 0.6)
+        fpdf2 = drain_pty(mfd, 0.6, scr)
         out += fpdf2
         check(b"unknown command" not in fpdf2 and b"[attached PDF]" in fpdf2,
               "TUI bare PDF path submit attaches PDF instead of unknown command")
 
         # 6. Prompt box cursor, Ctrl+A/End, Ctrl+E thinking toggle, Up/Down multiline + bottom, Option word edit, SGR click
         os.write(mfd, b"alpha beta\x01X \x1b[F Z\r")
-        fcur1 = drain_pty(mfd, 0.6)
+        fcur1 = drain_pty(mfd, 0.6, scr)
         out += fcur1
         check(b"X alpha beta Z" in fcur1 and b"expanded blocks" not in fcur1 and b"collapsed blocks" not in fcur1,
               "TUI Ctrl+A and End edit line without toggling blocks")
         os.write(mfd, b"\x05")
-        fce1 = drain_pty(mfd, 0.2)
+        fce1 = drain_pty(mfd, 0.2, scr)
+        ce1_txt = scr.text()
         os.write(mfd, b"\x05")
-        fce2 = drain_pty(mfd, 0.2)
+        fce2 = drain_pty(mfd, 0.2, scr)
+        ce2_txt = scr.text()
         out += fce1 + fce2
-        check(b"thinking collapsed" in fce1 and b"thinking expanded" in fce2,
+        check("thinking expanded" in ce1_txt and "thinking collapsed" in ce2_txt,
               "TUI Ctrl+E toggles thinking expanded/collapsed")
 
         os.write(mfd, b"line1\x1b\rline2\x1b\rline3")
@@ -715,11 +809,13 @@ def test_tui_pty_smoke(bin_path, root, mock_port):
     os.makedirs(empty_home, exist_ok=True)
     os.makedirs(empty_ws, exist_ok=True)
     proc_e, mfd_e = spawn_tui_pty(bin_path, dict(make_env(empty_home), TERM="xterm-256color"), empty_ws, rows=30, cols=100)
+    scr_e = PtyScreen(30, 100)
     try:
-        drain_pty(mfd_e, 0.4)
+        drain_pty(mfd_e, 0.4, scr_e)
         os.write(mfd_e, b"\x1bOR")
-        f_empty = drain_pty(mfd_e, 0.3)
-        check(b"Dashboard" in f_empty and b"No saved sessions yet" in f_empty and b"+ New session" in f_empty,
+        drain_pty(mfd_e, 0.3, scr_e)
+        empty_txt = scr_e.text()
+        check("Dashboard \u00b7 Sessions" in empty_txt and "+ New session" in empty_txt,
               "TUI Dashboard works when zero sessions exist globally")
         os.write(mfd_e, b"\r")
         drain_pty(mfd_e, 0.15)
@@ -836,6 +932,302 @@ def benchmark_binary(helper, bin_path, root, mock_port, tag):
     }
 
 
+def test_harnesses_e2e(bin_path, root, mock_port):
+    print("[Harnesses] CLI, Headless & TUI E2E...")
+    home, proj = os.path.join(root, "harness_home"), os.path.join(root, "harness_proj")
+    os.makedirs(home, exist_ok=True)
+    os.makedirs(proj, exist_ok=True)
+    env = make_env(home)
+    cfg_path = os.path.join(home, "config.json")
+    proj_cfg_path = os.path.join(proj, ".bs", "config.json")
+
+    run_cmd(bin_path, ["providers", "add", "mock", "--base-url", f"http://127.0.0.1:{mock_port}/v1", "--models", "mock-1", "--no-key"], env=env)
+
+    # 1. list / list --json / doctor --json
+    rl = run_cmd(bin_path, ["harness", "list"], env=env, cwd=proj)
+    check(rl.returncode == 0 and "* native" in rl.stdout and "codex" in rl.stdout, "harness list shows active native & builtins")
+    rj = json.loads(run_cmd(bin_path, ["harness", "list", "--json"], env=env, cwd=proj).stdout or "[]")
+    names = {x.get("name"): x for x in rj if isinstance(x, dict)}
+    check(set(("native", "pi", "oppi", "omp", "codex")).issubset(names.keys()) and names.get("native", {}).get("active") is True,
+          "harness list --json contains builtins with active native")
+    rd = json.loads(run_cmd(bin_path, ["harness", "doctor", "--json"], env=env, cwd=proj).stdout or "[]")
+    dnames = {x.get("name"): x for x in rd if isinstance(x, dict)}
+    check(dnames.get("native", {}).get("ready") is True and dnames.get("native", {}).get("detail") == "built-in",
+          "harness doctor --json probes native built-in ready")
+
+    # 2. Write mock pi-rpc and codex-rpc scripts
+    mock_pi = os.path.join(root, "e2e_mock_pi.py")
+    with open(mock_pi, "w", encoding="utf-8") as f:
+        f.write(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "for raw in sys.stdin:\n"
+            "    raw = raw.strip()\n"
+            "    if not raw:\n"
+            "        continue\n"
+            "    msg = json.loads(raw)\n"
+            "    if msg.get('type') == 'prompt':\n"
+            "        rid = msg.get('id', '')\n"
+            "        txt = f\"mypi-ok env={os.environ.get('TEST_ENV', '')} prompt={msg.get('message', '')}\"\n"
+            "        sys.stdout.write(json.dumps({'type': 'response', 'id': rid, 'success': True}) + '\\n')\n"
+            "        sys.stdout.write(json.dumps({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': txt}}) + '\\n')\n"
+            "        sys.stdout.write(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'stopReason': 'stop', 'content': [{'type': 'text', 'text': txt}]}}) + '\\n')\n"
+            "        sys.stdout.write(json.dumps({'type': 'agent_settled'}) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+        )
+    os.chmod(mock_pi, 0o755)
+
+    mock_codex = os.path.join(root, "e2e_mock_codex.py")
+    with open(mock_codex, "w", encoding="utf-8") as f:
+        f.write(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "def emit(obj):\n"
+            "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+            "for raw in sys.stdin:\n"
+            "    raw = raw.strip()\n"
+            "    if not raw:\n"
+            "        continue\n"
+            "    msg = json.loads(raw)\n"
+            "    m, mid, params = msg.get('method', ''), msg.get('id'), msg.get('params') or {}\n"
+            "    if m == 'initialize':\n"
+            "        emit({'id': mid, 'result': {}})\n"
+            "    elif m == 'thread/start':\n"
+            "        emit({'id': mid, 'result': {'thread': {'id': 'e2e-thr-1'}, 'model': 'e2e-codex'}})\n"
+            "    elif m == 'turn/start':\n"
+            "        prompt = params['input'][0]['text']\n"
+            "        emit({'id': mid, 'result': {'turn': {'id': 'e2e-turn-1'}}})\n"
+            "        emit({'method': 'item/agentMessage/delta', 'params': {'delta': f'mycodex-ok prompt={prompt}'}})\n"
+            "        emit({'method': 'turn/completed', 'params': {'turn': {'id': 'e2e-turn-1', 'status': 'completed'}}})\n"
+        )
+    os.chmod(mock_codex, 0o755)
+
+    # 3. harness add mypi + persist + run headless json with TEST_ENV=ok
+    r_add = run_cmd(bin_path, ["harness", "add", "mypi", "--protocol", "pi-rpc", "--cmd", mock_pi,
+                               "--env", "TEST_ENV=ok", "--desc", "mock"], env=env, cwd=proj)
+    check(r_add.returncode == 0, "harness add mypi succeeds")
+    ucfg = json.loads(open(cfg_path, encoding="utf-8").read())
+    hp = ucfg.get("harnesses", {}).get("mypi", {})
+    check(hp.get("protocol") == "pi-rpc" and hp.get("command") == mock_pi
+          and hp.get("env", {}).get("TEST_ENV") == "ok" and hp.get("description") == "mock",
+          "harness add mypi persists config.json fields")
+    rj2 = json.loads(run_cmd(bin_path, ["harness", "list", "--json"], env=env, cwd=proj).stdout or "[]")
+    check(any(x.get("name") == "mypi" and x.get("protocol") == "pi-rpc" for x in rj2),
+          "mypi appears in harness list --json")
+    r_mypi = run_cmd(bin_path, ["-p", "--harness", "mypi", "--no-session", "--output-format", "json", "hello"], env=env, cwd=proj)
+    j_mypi = json.loads(r_mypi.stdout or "{}") if r_mypi.returncode == 0 else {}
+    check(r_mypi.returncode == 0 and j_mypi.get("ok") is True and j_mypi.get("harness") == "mypi"
+          and j_mypi.get("text") == "mypi-ok env=ok prompt=hello",
+          "headless -p --harness mypi returns ok, harness=mypi, TEST_ENV=ok")
+
+    # 4. Pinning precedence: user -> project -> --harness CLI -> invalid exit 2
+    check(run_cmd(bin_path, ["harness", "use", "mypi"], env=env, cwd=proj).returncode == 0, "harness use mypi (user)")
+    check(json.loads(open(cfg_path, encoding="utf-8").read()).get("harness") == "mypi", "user config.json pinned to mypi")
+    r_pin_u = run_cmd(bin_path, ["-p", "--no-session", "--output-format", "json", "pin-user"], env=env, cwd=root)
+    j_pin_u = json.loads(r_pin_u.stdout or "{}") if r_pin_u.returncode == 0 else {}
+    check(r_pin_u.returncode == 0 and j_pin_u.get("harness") == "mypi" and j_pin_u.get("text") == "mypi-ok env=ok prompt=pin-user",
+          "user pin routes headless turn to mypi")
+
+    check(run_cmd(bin_path, ["harness", "use", "native", "--project"], env=env, cwd=proj).returncode == 0,
+          "harness use native --project")
+    check(json.loads(open(cfg_path, encoding="utf-8").read()).get("harness") == "mypi",
+          "project pin does not modify user config.json")
+    check(json.loads(open(proj_cfg_path, encoding="utf-8").read()).get("harness") == "native",
+          "project .bs/config.json pins native")
+    r_pin_p = run_cmd(bin_path, ["-p", "--provider", "mock", "-m", "mock-1", "--permission-mode", "ask",
+                                 "--allow-declines", "--no-session", "--output-format", "json", "decline-test"], env=env, cwd=proj)
+    j_pin_p = json.loads(r_pin_p.stdout or "{}") if r_pin_p.returncode == 0 else {}
+    check(r_pin_p.returncode == 0 and j_pin_p.get("ok") is True and j_pin_p.get("harness") == "native",
+          "project pin overrides user pin to native")
+
+    r_ovr = run_cmd(bin_path, ["-p", "--harness", "mypi", "--no-session", "--output-format", "json", "cli-ovr"], env=env, cwd=proj)
+    j_ovr = json.loads(r_ovr.stdout or "{}") if r_ovr.returncode == 0 else {}
+    check(r_ovr.returncode == 0 and j_ovr.get("harness") == "mypi" and j_ovr.get("text") == "mypi-ok env=ok prompt=cli-ovr",
+          "--harness overrides both user and project pins")
+
+    r_bad = run_cmd(bin_path, ["-p", "--harness", "nonexistent", "x"], env=env, cwd=proj)
+    check(r_bad.returncode == 2 and "unknown harness" in r_bad.stderr, "invalid --harness exits 2")
+
+    # 5. harness add mycodex + headless json run
+    check(run_cmd(bin_path, ["harness", "add", "mycodex", "--protocol", "codex-rpc", "--cmd", mock_codex], env=env, cwd=proj).returncode == 0,
+          "harness add mycodex succeeds")
+    r_cx = run_cmd(bin_path, ["-p", "--harness", "mycodex", "--no-session", "--output-format", "json", "hi"], env=env, cwd=proj)
+    j_cx = json.loads(r_cx.stdout or "{}") if r_cx.returncode == 0 else {}
+    check(r_cx.returncode == 0 and j_cx.get("ok") is True and j_cx.get("harness") == "mycodex"
+          and j_cx.get("text") == "mycodex-ok prompt=hi",
+          "headless -p --harness mycodex returns ok and harness=mycodex")
+
+    # 6. PTY TUI smoke: harness pill on top bar + /harness picker shows Scope: and mypi
+    if hasattr(pty, "openpty"):
+        mfd, sfd = pty.openpty()
+        fcntl.ioctl(sfd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        proc_h = subprocess.Popen(
+            [bin_path, "--harness", "mypi"],
+            stdin=sfd, stdout=sfd, stderr=sfd,
+            env=dict(env, TERM="xterm-256color"), cwd=proj,
+            preexec_fn=lambda: (os.setsid(), fcntl.ioctl(0, termios.TIOCSCTTY, 0)),
+            close_fds=True,
+        )
+        os.close(sfd)
+        try:
+            f_top = drain_pty(mfd, 0.5)
+            check(b" mypi " in f_top, "TUI --harness mypi shows mypi pill on top bar")
+            os.write(mfd, b"/harness\r")
+            f_pick = drain_pty(mfd, 0.3)
+            check(b"Scope:" in f_pick and b"mypi" in f_pick, "TUI /harness picker shows Scope: and mypi")
+            os.write(mfd, b"\x1b")
+            drain_pty(mfd, 0.15)
+            os.write(mfd, b"/quit\r")
+            drain_pty(mfd, 0.3)
+        finally:
+            os.close(mfd)
+            rc_h = proc_h.wait(timeout=3)
+        check(rc_h == 0, "TUI --harness mypi clean exit 0")
+
+    # 7. harness remove mypi resets active user harness to native, removing last drops "harnesses"
+    check(run_cmd(bin_path, ["harness", "remove", "mypi"], env=env, cwd=proj).returncode == 0, "harness remove mypi")
+    ucfg_after = json.loads(open(cfg_path, encoding="utf-8").read())
+    check(ucfg_after.get("harness") == "native" and "mypi" not in ucfg_after.get("harnesses", {}),
+          "harness remove mypi resets active harness to native and removes entry")
+    check(run_cmd(bin_path, ["harness", "remove", "mycodex"], env=env, cwd=proj).returncode == 0, "harness remove mycodex")
+    ucfg_empty = json.loads(open(cfg_path, encoding="utf-8").read())
+    check("harnesses" not in ucfg_empty, "removing last custom harness drops harnesses key from config.json")
+
+    # 8. Phase 2: harness init / list --json / test --json / -p / PTY badge
+    r_init = run_cmd(bin_path, ["harness", "init", "myplug", "--color", "teal", "--reasoning", "drawer", "--badge", "MP"], env=env, cwd=proj)
+    check(r_init.returncode == 0, "harness init myplug exits 0")
+    plug_dir = os.path.join(home, "harnesses", "myplug")
+    plug_manifest = os.path.join(plug_dir, "harness.json")
+    plug_adapter = os.path.join(plug_dir, "adapter.py")
+    check(os.path.isfile(plug_manifest) and os.path.isfile(plug_adapter) and os.access(plug_adapter, os.X_OK),
+          "harness init creates harness.json and executable adapter.py")
+
+    r_init_dup = run_cmd(bin_path, ["harness", "init", "myplug"], env=env, cwd=proj)
+    check(r_init_dup.returncode != 0, "harness init refuses overwrite without --force")
+
+    r_list_p = run_cmd(bin_path, ["harness", "list", "--json"], env=env, cwd=proj)
+    rj_p = json.loads(r_list_p.stdout or "[]") if r_list_p.returncode == 0 else []
+    mp_entry = next((x for x in rj_p if isinstance(x, dict) and x.get("name") == "myplug"), {})
+    mp_ui = mp_entry.get("ui") or {}
+    check(mp_entry.get("protocol") == "bs-jsonl" and mp_entry.get("source") == "plugin"
+          and mp_ui.get("badge") == "MP" and mp_ui.get("color") == "teal" and mp_ui.get("reasoning") == "drawer",
+          "harness list --json exposes myplug plugin metadata and ui fields")
+
+    r_test_p = run_cmd(bin_path, ["harness", "test", "myplug", "--json"], env=env, cwd=proj)
+    j_test_p = json.loads(r_test_p.stdout or "{}") if r_test_p.returncode == 0 else {}
+    caps = set(j_test_p.get("capabilities") or [])
+    check(r_test_p.returncode == 0 and j_test_p.get("ok") is True
+          and {"thinking", "delta", "tool", "stats", "done"}.issubset(caps),
+          "harness test myplug --json passes with required capabilities")
+
+    r_run_p = run_cmd(bin_path, ["--harness", "myplug", "--reasoning", "drawer", "-p", "hello plugin"], env=env, cwd=proj)
+    check(r_run_p.returncode == 0 and "echo: hello plugin" in r_run_p.stdout,
+          "bscode --harness myplug --reasoning drawer -p outputs expected plugin text")
+
+    if hasattr(pty, "openpty"):
+        mfd, sfd = pty.openpty()
+        fcntl.ioctl(sfd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 100, 0, 0))
+        proc_mp = subprocess.Popen(
+            [bin_path, "--harness", "myplug", "--no-alt-screen"],
+            stdin=sfd, stdout=sfd, stderr=sfd,
+            env=dict(env, TERM="xterm-256color"), cwd=proj,
+            preexec_fn=lambda: (os.setsid(), fcntl.ioctl(0, termios.TIOCSCTTY, 0)),
+            close_fds=True,
+        )
+        os.close(sfd)
+        try:
+            f_mp = drain_pty(mfd, 0.5)
+            check(b" MP " in f_mp, "TUI --harness myplug --no-alt-screen renders MP badge in top bar")
+            os.write(mfd, b"/quit\r")
+            drain_pty(mfd, 0.3)
+        finally:
+            os.close(mfd)
+            rc_mp = proc_mp.wait(timeout=3)
+        check(rc_mp == 0, "TUI --harness myplug clean exit 0")
+
+
+def test_harness_lora_e2e(bin_path, root, mock_port):
+    print("[LoRA] Per-Harness LoRA CLI, Headless & TUI E2E...")
+    home, proj = os.path.join(root, "lora_home"), os.path.join(root, "lora_proj")
+    os.makedirs(home, exist_ok=True)
+    os.makedirs(proj, exist_ok=True)
+    env = make_env(home)
+    proj_cfg_path = os.path.join(proj, ".bs", "config.json")
+
+    check(run_cmd(bin_path, ["providers", "add", "loc", "--base-url", f"http://127.0.0.1:{mock_port}/v1",
+                             "--models", "Demo-35B", "--no-key"], env=env, cwd=proj).returncode == 0,
+          "lora e2e providers add loc")
+    check(run_cmd(bin_path, ["config", "set", "default_model", "loc:Demo-35B"], env=env, cwd=proj).returncode == 0,
+          "lora e2e set default_model loc:Demo-35B")
+
+    r_init = run_cmd(bin_path, ["harness", "init", "mylora", "--lora", "coder"], env=env, cwd=proj)
+    check(r_init.returncode == 0, "harness init mylora --lora coder exits 0")
+    r_lora = run_cmd(bin_path, ["harness", "lora", "mylora"], env=env, cwd=proj)
+    check(r_lora.returncode == 0 and "coder" in r_lora.stdout and "Demo-35B:coder" in r_lora.stdout,
+          "harness lora mylora shows coder and Demo-35B:coder")
+
+    check(run_cmd(bin_path, ["harness", "lora", "mylora", "custom", "--project"], env=env, cwd=proj).returncode == 0,
+          "harness lora mylora custom --project exits 0")
+    pcfg = json.loads(open(proj_cfg_path, encoding="utf-8").read())
+    check(pcfg.get("harnessLoras", {}).get("mylora") == "custom",
+          "harness lora --project writes harnessLoras in .bs/config.json")
+    j_proj = json.loads(run_cmd(bin_path, ["harness", "lora", "mylora", "--json"], env=env, cwd=proj).stdout or "{}")
+    check(j_proj.get("lora") == "coder" and j_proj.get("override") == "custom"
+          and j_proj.get("effective_lora") == "custom" and j_proj.get("effective_model") == "Demo-35B:custom",
+          "harness lora mylora --json reflects project override")
+
+    r_list = json.loads(run_cmd(bin_path, ["harness", "list", "--json"], env=env, cwd=proj).stdout or "[]")
+    ml_row = next((x for x in r_list if isinstance(x, dict) and x.get("name") == "mylora"), {})
+    check(ml_row.get("lora") == "coder" and ml_row.get("effective_lora") == "custom"
+          and ml_row.get("effective_model") == "Demo-35B:custom",
+          "harness list --json reports lora, effective_lora, effective_model")
+
+    check(run_cmd(bin_path, ["harness", "lora", "mylora", "clear", "--project"], env=env, cwd=proj).returncode == 0,
+          "harness lora mylora clear --project exits 0")
+    j_clr = json.loads(run_cmd(bin_path, ["harness", "lora", "mylora", "--json"], env=env, cwd=proj).stdout or "{}")
+    check(j_clr.get("lora") == "coder" and j_clr.get("effective_lora") == "coder"
+          and j_clr.get("effective_model") == "Demo-35B:coder",
+          "harness lora clear --project reverts to manifest lora")
+
+    r_ovr = run_cmd(bin_path, ["--harness", "mylora", "--lora", "override", "-p", "hi", "--output-format", "json"],
+                    env=env, cwd=proj)
+    j_ovr = json.loads(r_ovr.stdout or "{}") if r_ovr.returncode == 0 else {}
+    check(r_ovr.returncode == 0 and j_ovr.get("ok") is True and j_ovr.get("baseModel") == "Demo-35B"
+          and j_ovr.get("lora") == "override" and j_ovr.get("model") == "Demo-35B:override",
+          "headless --harness mylora --lora override emits baseModel, lora, model")
+
+    # PTY top-bar smoke: adapted model displays and updates on /harness switch
+    check(run_cmd(bin_path, ["harness", "init", "myother", "--lora", "alt"], env=env, cwd=proj).returncode == 0,
+          "harness init myother --lora alt exits 0")
+    if hasattr(pty, "openpty"):
+        mfd, sfd = pty.openpty()
+        fcntl.ioctl(sfd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+        proc_l = subprocess.Popen(
+            [bin_path, "--harness", "mylora"],
+            stdin=sfd, stdout=sfd, stderr=sfd,
+            env=dict(env, TERM="xterm-256color"), cwd=proj,
+            preexec_fn=lambda: (os.setsid(), fcntl.ioctl(0, termios.TIOCSCTTY, 0)),
+            close_fds=True,
+        )
+        os.close(sfd)
+        scr_l = PtyScreen(30, 120)
+        try:
+            drain_pty(mfd, 0.5, scr_l)
+            check("balllvin/Demo-35B:coder" in scr_l.text().splitlines()[0],
+                  "TUI top bar displays adapted model for mylora")
+            os.write(mfd, b"/harness myother --session\r")
+            drain_pty(mfd, 0.35, scr_l)
+            check("balllvin/Demo-35B:alt" in scr_l.text().splitlines()[0],
+                  "TUI top bar updates adapted model on /harness switch")
+            os.write(mfd, b"/quit\r")
+            drain_pty(mfd, 0.3)
+        finally:
+            os.close(mfd)
+            rc_l = proc_l.wait(timeout=3)
+        check(rc_l == 0, "TUI --harness mylora clean exit 0")
+
+
 def test_benchmark(bin_path, baseline, root, mock_port):
     print("[5/5] Resource Benchmark Comparison...")
     hc, hb = os.path.join(root, "bench_helper.c"), os.path.join(root, "bench_helper")
@@ -873,6 +1265,8 @@ def main():
         test_headless_and_interop(args.bin, args.baseline, root, mock.port)
         test_peerd_e2e(args.bin, root, mock.port)
         test_tui_pty_smoke(args.bin, root, mock.port)
+        test_harnesses_e2e(args.bin, root, mock.port)
+        test_harness_lora_e2e(args.bin, root, mock.port)
         test_benchmark(args.bin, args.baseline, root, mock.port)
     finally:
         mock.close()

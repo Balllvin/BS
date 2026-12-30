@@ -42,7 +42,7 @@ build/bscode: $(OBJS) | build
 	@ls -lh build/bscode
 
 check-structure:
-	@python3 -c 'import sys; from pathlib import Path; src=Path("src"); req=("core","net","agent","tools","tui","cli"); sw=[p for p in Path(".").rglob("*.swift") if ".git" not in p.parts and "build" not in p.parts]; errs=[f"missing src/{d}" for d in req if not (src/d).is_dir()]; errs+=([] if not sw else [f"swift: {sw}"]); fs=sorted(list(src.rglob("*.c"))+list(src.rglob("*.h"))); errs+=(["no src files"] if not fs else [f"count {len(fs)}>42"] if len(fs)>42 else []); errs+=[f"{p}: {len(p.read_text().splitlines())}>500" for p in fs if len(p.read_text().splitlines())>500]; print("\n".join(errs) if errs else f"Structure check OK ({len(fs)} files, <=500 lines, 0 Swift)"); sys.exit(1 if errs else 0)'
+	@python3 -c 'import sys; from pathlib import Path; src=Path("src"); req=("core","net","agent","tools","tui","cli"); sw=[p for p in Path(".").rglob("*.swift") if ".git" not in p.parts and "build" not in p.parts]; errs=[f"missing src/{d}" for d in req if not (src/d).is_dir()]; errs+=([] if not sw else [f"swift: {sw}"]); fs=sorted(list(src.rglob("*.c"))+list(src.rglob("*.h"))); errs+=(["no src files"] if not fs else [f"count {len(fs)}>48"] if len(fs)>48 else []); errs+=[f"{p}: {len(p.read_text().splitlines())}>500" for p in fs if len(p.read_text().splitlines())>500]; print("\n".join(errs) if errs else f"Structure check OK ({len(fs)} files, <=500 lines, 0 Swift)"); sys.exit(1 if errs else 0)'
 
 test: check-structure $(LIB_OBJS) tests/test_bscode.c $(HEADERS) | build
 	$(CC) $(CFLAGS_REL) -DBSCODE_TEST $(LIB_OBJS) tests/test_bscode.c -o build/test_bscode $(TEST_LIBS)

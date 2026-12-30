@@ -133,6 +133,24 @@ Select how tools are exposed with `--harness-mode` or `bscode config set harness
 - `ptc-only`: DeepSeek-harness single-tool mode that exposes only `run_code` and appends async Python `tools.<name>(...)` declarations to the system prompt for allowed core, web, subagent, and MCP tools.
 - `standard`: exposes core and enabled tools without `run_code`.
 
+### Switching Harnesses
+
+Run `bscode` with the built-in loop or delegate turns to an external RPC harness
+via `--harness <name>`, `BS_HARNESS`, `bscode harness`, the clickable pill in
+the TUI top bar, or `/harness [--session|--project]`:
+
+- Built-ins: `native`, `pi` (`pi-rpc`), `oppi` (`pi-rpc`), `omp` (`pi-rpc`), and `codex` (`codex-rpc`).
+- Drop-in plugins: add `~/.bs/harnesses/<name>/harness.json` (auto-discovered, speaking universal `bs-jsonl`, `pi-rpc`, or `codex-rpc`), scaffold with `bscode harness init <name> [--lora <adapter>]`, and verify the handshake with `bscode harness test <name>`.
+- Per-harness LoRA adapters: keep one base model and bind adapters per harness via `"lora"` in `harness.json`, `"harnessLoras"` in user or project `config.json`, `bscode harness lora`, `--lora` / `BS_LORA`, or `/lora [--session|--project|--user]`.
+- Reasoning placement: choose `collapsed`, `expanded`, `status`, `drawer`, or `hidden` via `/reasoning`, `--reasoning`, `BS_REASONING_DISPLAY`, or harness `ui.reasoning` (`Ctrl+E` toggles inline visibility in every mode).
+- Manage from CLI: `bscode harness list|doctor|use <name> [--project]|lora [name] [adapter|none|clear|inherit] [--project] [--json]|init <name>|test <name> [--json]|add <name> --protocol bs-jsonl|pi-rpc|codex-rpc --cmd <bin> [--lora <a>] [--badge b] [--color c] [--reasoning m]|remove <name>`.
+- Custom entries live under `"harnesses"` in `~/.bs/config.json` (fields: `protocol`, `command`, optional `lora`, `args`, `env`, `description`, `ui`); project `.bs/config.json` blocks `harnesses` for security, while `"harnessLoras"` is allowed in both user and project config.
+- When `bscode`'s active provider is `openrouter`, `codex` uses its own configured default model.
+
+See [HARNESSES.md](HARNESSES.md) (or `/docs harnesses` inside `bscode`) for the
+`harness.json` schema, `bs-jsonl` wire protocol, TUI widget mapping, and Python
+adapter skeleton.
+
 ## Modes & Sandboxing
 
 | Mode (`--permission-mode`) | Sandbox | Approvals |
@@ -189,7 +207,7 @@ curl -fsSL https://github.com/Balllvin/BS/releases/latest/download/install.sh | 
 Requirements: C11 compiler (`gcc` or `clang`), `make`, `python3` (for E2E), `node` (for brand/release scripts).
 
 ```sh
-make check-structure   # verify <= 500 lines per C/H file, <= 46 src files, 0 Swift
+make check-structure   # verify <= 500 lines per C/H file, <= 48 src files, 0 Swift
 make                   # build stripped LTO -O3 release binary -> build/bscode
 make test              # run consolidated C unit test suite (test_bscode)
 make asan              # run C unit tests under ASan/UBSan/LSan
@@ -198,7 +216,7 @@ node scripts/brand-check.mjs
 ```
 
 Repository layout & invariants:
-- `src/` — modular C11 source (`core/`, `net/`, `agent/`, `tools/`, `tui/`, `cli/`), strictly `-std=c11 -Wall -Wextra -Wshadow`, `<= 500` lines per file, `<= 46` source/header files, zero Swift/Node/Rust runtime deps, one owner per shared job (`Buf`, `Arena`, `Json`, HTTP/process helpers).
+- `src/` — modular C11 source (`core/`, `net/`, `agent/`, `tools/`, `tui/`, `cli/`), strictly `-std=c11 -Wall -Wextra -Wshadow`, `<= 500` lines per file, `<= 48` source/header files, zero Swift/Node/Rust runtime deps, one owner per shared job (`Buf`, `Arena`, `Json`, HTTP/process helpers).
 - `skills/bs-local/` — bundled local-model bring-up skill.
 - `tests/` — consolidated C unit suite (`test_bscode.c`) and Python E2E suite (`e2e.py`).
 - `scripts/` — brand check and release packager (`make check-structure` validates the repo structure).
@@ -207,5 +225,3 @@ Repository layout & invariants:
 
 Licensed under the [MIT License](LICENSE). See [CREDITS.md](CREDITS.md),
 [NOTICE](NOTICE), and `licenses/third-party/` for third-party attributions.
-
-Additional license: [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE-MITNC) ([source](https://github.com/the-shop/mitnc)).

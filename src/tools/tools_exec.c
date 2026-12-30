@@ -1,4 +1,5 @@
 #include "bs_agent.h"
+#include <arpa/inet.h>
 
 #define WEB_FETCH_MAX (64U * 1024U)
 
@@ -31,8 +32,7 @@ static void emit_schema(Buf *out, bool *first, const char *name, const char *des
     if (!*first) buf_push_c(out, ',');
     *first = false;
     buf_puts(out, "{\"type\":\"function\",\"function\":{\"name\":"); bs_jstr(out, name);
-    buf_puts(out, ",\"description\":"); bs_jstr(out, desc);
-    buf_printf(out, ",\"parameters\":%s}}", params);
+    buf_puts(out, ",\"description\":"); bs_jstr(out, desc); buf_printf(out, ",\"parameters\":%s}}", params);
 }
 
 void builtin_tool_schemas(const ToolContext *ctx, bool include_ptc, bool include_subagent, Buf *out_json_array) {
@@ -104,10 +104,7 @@ int tools_resolve_and_check(const ToolContext *ctx, const char *raw, char *abs_o
         snprintf(j, sizeof(j), "%s/%s", base, raw);
         normalize_lexical_path(j, abs_out, cap);
     }
-    if (hidden_paths_match(&ctx->hidden, abs_out)) {
-        if (out) buf_printf(out, "access denied: %s is protected", abs_out);
-        return -1;
-    }
+    if (hidden_paths_match(&ctx->hidden, abs_out)) { if (out) buf_printf(out, "access denied: %s is protected", abs_out); return -1; }
     return 0;
 }
 
@@ -117,9 +114,19 @@ const char *tools_rel_or_abs(const ToolContext *ctx, const char *abs_p) {
 }
 
 int tools_check_deny(const ToolContext *ctx, const char *tool, const char *arg, Buf *out) {
-    if (ctx->cfg && match_rule_list(ctx->cfg->deny_rules, ctx->cfg->n_deny_rules, tool, arg, ctx->cwd)) {
-        buf_printf(out, "blocked by deny rule for %s", tool);
-        return -1;
+    if (!ctx->cfg || !ctx->cfg->n_deny_rules) return 0;
+    char norm[PATH_MAX], rp[PATH_MAX], j[PATH_MAX * 2];
+    bool is_fs = strcmp(tool, "bash") && strcmp(tool, "run_code") && strncmp(tool, "web_", 4) && strcmp(tool, "chat_search");
+    const char *chk = arg;
+    if (is_fs && arg && arg[0]) {
+        if (arg[0] == '/') normalize_lexical_path(arg, norm, sizeof(norm));
+        else { snprintf(j, sizeof(j), "%s/%s", ctx->cwd[0] ? ctx->cwd : ".", arg); normalize_lexical_path(j, norm, sizeof(norm)); }
+        chk = norm;
+    }
+    if (match_rule_list(ctx->cfg->deny_rules, ctx->cfg->n_deny_rules, tool, arg, ctx->cwd) ||
+        (chk != arg && match_rule_list(ctx->cfg->deny_rules, ctx->cfg->n_deny_rules, tool, chk, ctx->cwd)) ||
+        (is_fs && chk && realpath(chk, rp) && strcmp(rp, chk) && match_rule_list(ctx->cfg->deny_rules, ctx->cfg->n_deny_rules, tool, rp, ctx->cwd))) {
+        buf_printf(out, "blocked by deny rule for %s", tool); return -1;
     }
     return 0;
 }
@@ -128,41 +135,27 @@ int tools_authorize(ToolContext *ctx, const char *tool, const char *arg, const c
                     const char *detail, bool is_net, bool is_edit, bool is_esc,
                     bool force_approval, Buf *out, bool *out_declined) {
     if (tools_check_deny(ctx, tool, arg, out) != 0) return -1;
-    if (is_edit && (ctx->mode == MODE_PLAN || ctx->sandbox == SANDBOX_READ_ONLY)) {
-        buf_puts(out, "rejected: read-only/plan mode forbids edits");
-        return -1;
-    }
-    if (!strcmp(tool, "bash") && ctx->mode == MODE_PLAN) {
-        buf_puts(out, "rejected: plan mode forbids bash");
-        return -1;
-    }
-    if (!force_approval &&
-        ((ctx->cfg && match_allow_rule_list(ctx->cfg->allow_rules, ctx->cfg->n_allow_rules, tool, arg, ctx->cwd)) ||
-         match_allow_rule_list(ctx->session_allows, ctx->n_session_allows, tool, arg, ctx->cwd))) {
-        return 0;
-    }
-    if (ctx->mode == MODE_PLAN || ctx->mode == MODE_DONT_ASK) {
-        buf_printf(out, "declined by %s mode", mode_id_name(ctx->mode));
-        if (out_declined) *out_declined = true;
-        return -1;
-    }
+    if (is_edit && (ctx->mode == MODE_PLAN || ctx->sandbox == SANDBOX_READ_ONLY)) { buf_puts(out, "rejected: read-only/plan mode forbids edits"); return -1; }
+    if (!strcmp(tool, "bash") && ctx->mode == MODE_PLAN) { buf_puts(out, "rejected: plan mode forbids bash"); return -1; }
+    if (!force_approval && ((ctx->cfg && match_allow_rule_list(ctx->cfg->allow_rules, ctx->cfg->n_allow_rules, tool, arg, ctx->cwd)) ||
+         match_allow_rule_list(ctx->session_allows, ctx->n_session_allows, tool, arg, ctx->cwd))) return 0;
+    if (ctx->mode == MODE_PLAN || ctx->mode == MODE_DONT_ASK) { buf_printf(out, "declined by %s mode", mode_id_name(ctx->mode)); if (out_declined) *out_declined = true; return -1; }
     if (!((ctx->mode == MODE_ASK) || (ctx->mode == MODE_AUTO && (is_net || is_esc)))) return 0;
-    if (!ctx->approve_cb) {
-        buf_puts(out, "approval required in non-interactive mode");
-        if (out_declined) *out_declined = true;
-        return -1;
-    }
+    if (!ctx->approve_cb) { buf_puts(out, "approval required in non-interactive mode"); if (out_declined) *out_declined = true; return -1; }
     ApprovalRequest req = { tool, summary ? summary : tool, detail ? detail : "", is_net, is_esc };
     ApprovalDecision d = ctx->approve_cb(&req, ctx->approve_ctx);
     if (d == APPROVE_ONCE) return 0;
     if (d == APPROVE_ALWAYS) {
-        char rbuf[256];
-        const char *rule = tool;
+        char rbuf[256]; const char *rule = tool;
         if (!strcmp(tool, "bash") && arg) {
             while (isspace((unsigned char)*arg)) arg++;
-            size_t n = 0;
-            while (arg[n] && !isspace((unsigned char)arg[n]) && n < 120) n++;
-            snprintf(rbuf, sizeof(rbuf), n ? "Bash(%.*s:*)" : "Bash", (int)n, arg);
+            size_t n = 0; while (arg[n] && !isspace((unsigned char)arg[n]) && n < 120) n++;
+            const char *sl = memchr(arg, '/', n), *bn = arg; size_t bl = n;
+            while (sl) { bn = sl + 1; bl = (size_t)((arg + n) - bn); sl = memchr(bn, '/', bl); }
+            char btmp[128]; snprintf(btmp, sizeof(btmp), "%.*s", (int)(bl < 127 ? bl : 127), bn);
+            bool bad = !n || strpbrk(arg, "*?[]") != NULL || guard_in_words(btmp, "env sh bash zsh dash ksh fish sudo doas pkexec xargs find eval exec python python3 node perl ruby lua php pwsh");
+            if (bad) { if (strpbrk(arg, "*?[]")) return 0; snprintf(rbuf, sizeof(rbuf), "Bash(%.*s)", (int)bs_utf8_trunc_len(arg, 240), arg); }
+            else snprintf(rbuf, sizeof(rbuf), "Bash(%.*s:*)", (int)n, arg);
             rule = rbuf;
         }
         ctx->session_allows = (char **)realloc(ctx->session_allows, (ctx->n_session_allows + 1) * sizeof(char *));
@@ -318,13 +311,9 @@ static int tool_skill(ToolContext *ctx, const Json *args, Buf *out) {
 }
 
 static void web_report_http_err(const char *tool, const char *target, int rc, const HttpResponse *resp, Buf *out) {
-    if (rc != 0) {
-        buf_printf(out, "%s transport error%s%s (connection/TLS failed or timed out)", tool, target ? " for " : "", target ? target : "");
-    } else {
-        size_t sn = (resp->body.data && resp->body.len) ? bs_utf8_trunc_len(resp->body.data, 300) : 0;
-        if (sn) buf_printf(out, "%s HTTP %d: %.*s", tool, resp->status, (int)sn, resp->body.data);
-        else buf_printf(out, "%s HTTP %d", tool, resp->status);
-    }
+    if (rc != 0) buf_printf(out, "%s transport error%s%s (connection/TLS failed or timed out)", tool, target ? " for " : "", target ? target : "");
+    else { size_t sn = (resp->body.data && resp->body.len) ? bs_utf8_trunc_len(resp->body.data, 300) : 0;
+        if (sn) buf_printf(out, "%s HTTP %d: %.*s", tool, resp->status, (int)sn, resp->body.data); else buf_printf(out, "%s HTTP %d", tool, resp->status); }
 }
 
 static int tool_web_search(ToolContext *ctx, const Json *args, Buf *out, bool *out_declined) {
@@ -340,7 +329,7 @@ static int tool_web_search(ToolContext *ctx, const Json *args, Buf *out, bool *o
     Buf body; buf_init(&body);
     buf_puts(&body, "{\"model\":"); bs_jstr(&body, model);
     buf_puts(&body, ",\"messages\":[{\"role\":\"user\",\"content\":"); bs_jstr(&body, q); buf_puts(&body, "}]}");
-    char auth[512]; snprintf(auth, sizeof(auth), "Bearer %s", key); free(key);
+    char auth[1024]; snprintf(auth, sizeof(auth), "Bearer %s", key); free(key);
     HttpHeader hdrs[2] = { { "Authorization", auth }, { "Content-Type", "application/json" } };
     HttpResponse resp;
     int rc = http_request("POST", BS_OPENROUTER_BASE "/chat/completions", hdrs, 2, body.data, body.len, NULL, 30000, &resp);
@@ -358,18 +347,38 @@ static int tool_web_search(ToolContext *ctx, const Json *args, Buf *out, bool *o
     return 0;
 }
 
+static bool is_blocked_fetch_url(const char *u) {
+    const char *p = !strncasecmp(u, "https://", 8) ? u + 8 : !strncasecmp(u, "http://", 7) ? u + 7 : NULL;
+    if (!p) return true;
+    const char *ae = p + strcspn(p, "/?#"), *at = memchr(p, '@', (size_t)(ae - p)), *hs = at ? at + 1 : p;
+    char h[256]; size_t hl = 0;
+    if (*hs == '[') { const char *rb = memchr(hs + 1, ']', (size_t)(ae - hs - 1)); if (!rb) return true; hl = (size_t)(rb - hs - 1); hs++; }
+    else { const char *co = memchr(hs, ':', (size_t)(ae - hs)); hl = co ? (size_t)(co - hs) : (size_t)(ae - hs); }
+    if (!hl || hl >= sizeof(h)) return true;
+    memcpy(h, hs, hl); h[hl] = '\0';
+    if (!strcasecmp(h, "localhost") || (hl > 10 && !strcasecmp(h + hl - 10, ".localhost"))) return true;
+    struct in_addr v4; struct in6_addr v6;
+    if (inet_pton(AF_INET, h, &v4) == 1) { uint32_t x = ntohl(v4.s_addr); return (x >> 24) == 0 || (x >> 24) == 10 || (x >> 24) == 127 || (x >> 16) == 0xA9FEU || (x >> 20) == 0xAC1U || (x >> 16) == 0xC0A8U; }
+    if (inet_pton(AF_INET6, h, &v6) == 1) {
+        static const uint8_t lo[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1}, z[16] = {0};
+        return !memcmp(v6.s6_addr, lo, 16) || !memcmp(v6.s6_addr, z, 16) || (v6.s6_addr[0] & 0xFE) == 0xFC || (v6.s6_addr[0] == 0xFE && (v6.s6_addr[1] & 0xC0) == 0x80) || (!memcmp(v6.s6_addr, z, 10) && v6.s6_addr[10] == 0xFF && v6.s6_addr[11] == 0xFF);
+    }
+    return false;
+}
 static int tool_web_fetch(ToolContext *ctx, const Json *args, Buf *out, bool *out_declined) {
     if (!ctx->web_enabled) { buf_puts(out, "web_fetch is disabled"); return -1; }
     const char *u = json_str(args, "url", NULL);
     if (!u || !u[0]) { buf_puts(out, "web_fetch requires url"); return -1; }
+    bool exp_ok = (ctx->cfg && match_allow_rule_list(ctx->cfg->allow_rules, ctx->cfg->n_allow_rules, "web_fetch", u, ctx->cwd)) ||
+                  match_allow_rule_list(ctx->session_allows, ctx->n_session_allows, "web_fetch", u, ctx->cwd);
+    if (is_blocked_fetch_url(u) && !exp_ok) { buf_puts(out, "web_fetch blocked private/loopback/metadata URL"); return -1; }
     if (tools_authorize(ctx, "web_fetch", u, u, "web_fetch", true, false, false, false, out, out_declined) != 0) return -1;
     HttpResponse resp;
     int rc = http_request("GET", u, NULL, 0, NULL, 0, NULL, 15000, &resp);
     if (rc != 0 || resp.status < 200 || resp.status >= 300) {
         web_report_http_err("web_fetch", u, rc, &resp, out); http_response_free(&resp); return -1;
     }
-    const char *raw = resp.body.data ? resp.body.data : "";
-    bool trunc = false;
+    const char *raw = resp.body.data ? resp.body.data : ""; bool trunc = false;
     if (resp.content_type && strcasestr(resp.content_type, "html")) {
         bool in_tag = false, skip = false, ws = true;
         for (size_t i = 0; i < resp.body.len; i++) {
@@ -380,76 +389,54 @@ static int tool_web_fetch(ToolContext *ctx, const Json *args, Buf *out, bool *ou
                 else if (i + 8 <= resp.body.len && (!strncasecmp(raw + i, "</script", 8) || !strncasecmp(raw + i, "</style", 7))) skip = false;
             } else if (in_tag) { if (c == '>') in_tag = false; }
             else if (!skip) {
-                if (isspace((unsigned char)c)) {
-                    if (!ws) { if (out->len >= WEB_FETCH_MAX) { trunc = true; break; } buf_push_c(out, c == '\n' ? '\n' : ' '); ws = true; }
-                } else {
-                    if (out->len >= WEB_FETCH_MAX) { trunc = true; break; }
-                    buf_push_c(out, c); ws = false;
-                }
+                if (isspace((unsigned char)c)) { if (!ws) { if (out->len >= WEB_FETCH_MAX) { trunc = true; break; } buf_push_c(out, c == '\n' ? '\n' : ' '); ws = true; } }
+                else { if (out->len >= WEB_FETCH_MAX) { trunc = true; break; } buf_push_c(out, c); ws = false; }
             }
         }
+        if (trunc && out->data) { out->len = bs_utf8_trunc_len(out->data, out->len); out->data[out->len] = '\0'; }
     } else if (resp.body.len) {
         trunc = resp.body.len > WEB_FETCH_MAX;
-        buf_push(out, raw, trunc ? WEB_FETCH_MAX : resp.body.len);
+        buf_push(out, raw, trunc ? bs_utf8_trunc_len(raw, WEB_FETCH_MAX) : resp.body.len);
     }
     if (trunc) buf_puts(out, "\n... [truncated at 64 KB]");
-    http_response_free(&resp);
-    return 0;
+    http_response_free(&resp); return 0;
 }
 
 static int tool_screen(ToolContext *ctx, const Json *args, const char *args_json, Buf *out, bool *out_declined) {
     const char *action = json_str(args, "action", "");
     if (!action[0]) { buf_puts(out, "screen requires action"); return -1; }
+#ifdef __APPLE__
+    bool is_ro = (!strcmp(action, "list") || !strcmp(action, "windows"));
+#else
     bool is_ro = (!strcmp(action, "list") || !strcmp(action, "windows") || !strcmp(action, "screenshot"));
+#endif
     if (ctx->mode == MODE_PLAN && !is_ro) { buf_puts(out, "rejected: plan mode forbids mutating screen"); return -1; }
-    if (is_ro) {
-        if (tools_check_deny(ctx, "screen", action, out) != 0) return -1;
-    } else if (tools_authorize(ctx, "screen", action, action, "virtual screen action",
-                               false, false, false, false, out, out_declined) != 0) {
-        return -1;
-    }
-    if (!ctx->screen_mgr) ctx->screen_mgr = screen_mgr_new();
-    if (!ctx->screen_mgr) { buf_puts(out, "failed to initialize screen manager"); return -1; }
-    return screen_tool_exec(ctx->screen_mgr, args_json, ctx->cwd, out,
-                            ctx->last_screenshot, sizeof(ctx->last_screenshot));
+    if (is_ro ? tools_check_deny(ctx, "screen", action, out) : tools_authorize(ctx, "screen", action, action, "virtual screen action", false, false, false, false, out, out_declined)) return -1;
+    if (!ctx->screen_mgr && !(ctx->screen_mgr = screen_mgr_new())) { buf_puts(out, "failed to initialize screen manager"); return -1; }
+    return screen_tool_exec(ctx->screen_mgr, args_json, ctx->cwd, out, ctx->last_screenshot, sizeof(ctx->last_screenshot));
 }
-
 static int tool_user_tiles(ToolContext *ctx, const Json *args, const char *args_json, Buf *out, bool *out_declined) {
     const char *action = json_str(args, "action", "");
-    if (tools_authorize(ctx, "user_tiles", action, action[0] ? action : "user_tiles",
-                        "controls desktop tiling workspaces and windows",
-                        false, false, true, true, out, out_declined) != 0) {
-        return -1;
-    }
+    if (tools_authorize(ctx, "user_tiles", action, action[0] ? action : "user_tiles", "controls desktop tiling workspaces and windows", false, false, true, true, out, out_declined) != 0) return -1;
     return user_tiles_tool_exec(args_json, out);
 }
-
 static int tool_bg_job(ToolContext *ctx, const Json *args, const char *args_json, Buf *out) {
     if (tools_check_deny(ctx, "bg_job", json_str(args, "action", ""), out) != 0) return -1;
-    if (!ctx->bg_jobs) ctx->bg_jobs = bg_jobs_new();
-    if (!ctx->bg_jobs) { buf_puts(out, "failed to initialize background job table"); return -1; }
+    if (!ctx->bg_jobs && !(ctx->bg_jobs = bg_jobs_new())) { buf_puts(out, "failed to initialize background job table"); return -1; }
     return bg_job_tool_exec_ex(ctx->bg_jobs, args_json, ctx->cancel_flag, ctx->bg_flag, ctx->sub_wake_cb, ctx->sub_wake_ctx, out);
 }
-
 static int tool_timer(ToolContext *ctx, const char *args_json, Buf *out) {
     if (tools_check_deny(ctx, "timer", "", out) != 0) return -1;
     if (!ctx->bg_jobs) ctx->bg_jobs = bg_jobs_new();
     return timer_tool_exec_ex(ctx->bg_jobs, args_json, ctx->cancel_flag, ctx->bg_flag, ctx->sub_wake_cb, ctx->sub_wake_ctx, out);
 }
-
 static int tools_chat_search(ToolContext *ctx, const Json *args, Buf *out) {
     const char *query = json_str(args, "query", NULL);
     if (tools_check_deny(ctx, "chat_search", query ? query : "", out) != 0) return -1;
-    int64_t around = json_i64(args, "around_index", -1);
-    int64_t context_n = json_i64(args, "context", 0);
-    int64_t limit_n = json_i64(args, "limit", 0);
-    return session_search_messages(ctx->cwd, ctx->session_file, ctx->session_id,
-                                   ctx->history, ctx->n_history, query,
-                                   json_str(args, "scope", NULL), json_str(args, "session_id", NULL),
-                                   json_str(args, "role", NULL), around,
-                                   context_n > 0 ? (size_t)context_n : 0,
-                                   limit_n > 0 ? (size_t)limit_n : 0,
-                                   json_bool(args, "all_projects", false), out);
+    int64_t around = json_i64(args, "around_index", -1), context_n = json_i64(args, "context", 0), limit_n = json_i64(args, "limit", 0);
+    return session_search_messages(ctx->cwd, ctx->session_file, ctx->session_id, ctx->history, ctx->n_history, query,
+                                   json_str(args, "scope", NULL), json_str(args, "session_id", NULL), json_str(args, "role", NULL),
+                                   around, context_n > 0 ? (size_t)context_n : 0, limit_n > 0 ? (size_t)limit_n : 0, json_bool(args, "all_projects", false), out);
 }
 
 int run_builtin_tool(ToolContext *ctx, const char *name, const char *args_json, Buf *out, bool *out_declined) {

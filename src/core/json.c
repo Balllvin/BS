@@ -230,6 +230,7 @@ static Json *jp_parse_object(JsonParser *jp) {
 
 static Json *jnew(Arena *a, JsonKind kind) {
     Json *v = (Json *)arena_alloc(a, sizeof(Json));
+    if (!v) abort();
     memset(v, 0, sizeof(*v)); v->kind = kind;
     return v;
 }

@@ -148,6 +148,17 @@ static size_t lex_dollar(LexCtx *cx, const char *src, size_t i, size_t n) {
     if (i + 2 < n && src[i + 1] == '(' && src[i + 2] == '(') {
         size_t e = 0;
         if (!match_delim(src, i + 2, n, false, &e)) { guard_sv_push(&cx->out->unknowns, "unbalanced $(( ))"); return n; }
+        size_t end_in = (e < n && src[e] == ')') ? (e - 1) : (e >= 2 ? e - 2 : e);
+        if (end_in > i + 3) {
+            char *tmp = (char *)malloc(end_in - (i + 3) + 1);
+            if (tmp) {
+                memcpy(tmp, src + i + 3, end_in - (i + 3)); tmp[end_in - (i + 3)] = '\0';
+                LexResult sub; guard_lex_script(tmp, &sub);
+                for (size_t k = 0; k < sub.inner.len; k++) guard_sv_push(&cx->out->inner, sub.inner.items[k]);
+                for (size_t k = 0; k < sub.unknowns.len; k++) guard_sv_push(&cx->out->unknowns, sub.unknowns.items[k]);
+                guard_lex_result_free(&sub); free(tmp);
+            }
+        }
         cx->has_word = true; buf_push_c(&cx->word, '0');
         return (e < n && src[e] == ')') ? e + 1 : e;
     }
@@ -155,7 +166,8 @@ static size_t lex_dollar(LexCtx *cx, const char *src, size_t i, size_t n) {
     if (i + 1 < n && src[i + 1] == '\'') {
         size_t j = i + 2;
         for (cx->has_word = true; j < n && src[j] != '\'';) { if (src[j] == '\\' && j + 1 < n) { buf_push_c(&cx->word, src[j + 1]); j += 2; } else buf_push_c(&cx->word, src[j++]); }
-        if (j < n) return j + 1; guard_sv_push(&cx->out->unknowns, "unbalanced $'"); return n;
+        if (j < n) return j + 1;
+        guard_sv_push(&cx->out->unknowns, "unbalanced $'"); return n;
     }
     if (i + 1 < n && (isalnum((unsigned char)src[i + 1]) || strchr("_{@*#?$!-", src[i + 1]))) { cx->has_word = true; return scan_var_tok(src, i + 1, n, &cx->word, &cx->out->unknowns); }
     cx->has_word = true; buf_push_c(&cx->word, '$'); return i + 1;
@@ -180,7 +192,8 @@ static size_t lex_redir(LexCtx *cx, const char *src, size_t i, size_t n) {
     }
     size_t j = i + 1; if (j < n && strchr(">&|", src[j])) j++;
     if (src[j - 1] == '&' && j < n && (isdigit((unsigned char)src[j]) || src[j] == '-')) {
-        while (j < n && (isdigit((unsigned char)src[j]) || src[j] == '-')) j++; return j;
+        while (j < n && (isdigit((unsigned char)src[j]) || src[j] == '-')) j++;
+        return j;
     }
     cx->next_redir = true; return j;
 }
@@ -253,19 +266,24 @@ bool guard_in_words(const char *s, const char *words) {
     for (const char *p = words; *p;) {
         const char *sp = strchr(p, ' '); size_t wlen = sp ? (size_t)(sp - p) : strlen(p);
         if (wlen == len && !memcmp(p, s, len)) return true;
-        if (!sp) break; p = sp + 1;
+        if (!sp) break;
+        p = sp + 1;
     }
     return false;
 }
 
 const char *guard_first_arg_words(char *const *args, size_t n, const char *words) {
-    for (size_t i = 0; i < n; i++) if (guard_in_words(args[i], words)) return args[i]; return NULL;
+    for (size_t i = 0; i < n; i++) if (guard_in_words(args[i], words)) return args[i];
+    return NULL;
 }
 bool guard_any_arg_prefix(char *const *args, size_t n, const char *pfx) {
-    size_t plen = strlen(pfx); for (size_t i = 0; i < n; i++) if (!strncmp(args[i], pfx, plen)) return true; return false;
+    size_t plen = strlen(pfx);
+    for (size_t i = 0; i < n; i++) if (!strncmp(args[i], pfx, plen)) return true;
+    return false;
 }
 bool guard_has_short_flag(char *const *args, size_t n, char ch) {
-    for (size_t i = 0; i < n; i++) if (args[i][0] == '-' && isalpha((unsigned char)args[i][1]) && strchr(args[i] + 1, ch)) return true; return false;
+    for (size_t i = 0; i < n; i++) if (args[i][0] == '-' && isalpha((unsigned char)args[i][1]) && strchr(args[i] + 1, ch)) return true;
+    return false;
 }
 
 bool guard_is_assign(const char *s, bool shell_ok) {
@@ -382,7 +400,8 @@ static bool matches_tool_rule_impl(const char *rule, const char *tool, const cha
     if (p == end || (end - p == 1 && *p == '*')) return true;
 
     size_t slen = (size_t)(end - p); char *spec = (char *)malloc(slen + 1);
-    if (!spec) abort(); memcpy(spec, p, slen); spec[slen] = '\0';
+    if (!spec) abort();
+    memcpy(spec, p, slen); spec[slen] = '\0';
     bool ok = false;
     if (!strcmp(rule_name, "bash")) {
         char *cmd = bs_strdup(arg ? arg : ""); trim_ascii(cmd);
@@ -429,7 +448,8 @@ static bool has_tok(const char *hay, const char *tok, bool ci, bool swb, bool ew
 }
 
 static bool has_any_tok(const char *hay, const char *const *toks, bool ci, bool swb, bool ewb) {
-    for (size_t i = 0; toks[i]; i++) if (has_tok(hay, toks[i], ci, swb, ewb)) return true; return false;
+    for (size_t i = 0; toks[i]; i++) if (has_tok(hay, toks[i], ci, swb, ewb)) return true;
+    return false;
 }
 
 bool guard_code_has_delete(const char *s) {

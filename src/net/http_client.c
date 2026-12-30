@@ -4,8 +4,9 @@
 
 typedef struct { bool is_https; char host[256], host_header[272], path[2048]; uint16_t port; } ParsedUrl;
 
+static bool has_ctl_or_ws(const char *s, bool allow_sp) { for (; s && *s; s++) { unsigned char c = (unsigned char)*s; if (c < 0x20 || c == 0x7f || (!allow_sp && c == ' ')) return true; } return false; }
 static int parse_url(const char *url, ParsedUrl *out) {
-    if (!url || !out) return -1;
+    if (!url || !out || has_ctl_or_ws(url, false)) return -1;
     *out = (ParsedUrl){0};
     const char *p = NULL;
     if (strncasecmp(url, "https://", 8) == 0) { out->is_https = true; out->port = 443; p = url + 8; }
@@ -52,7 +53,7 @@ static int parse_url(const char *url, ParsedUrl *out) {
 }
 
 static int resolve_redirect_url(const ParsedUrl *cur, const char *loc, Buf *out) {
-    if (!cur || !loc || !loc[0] || !out) return -1;
+    if (!cur || !loc || !loc[0] || !out || has_ctl_or_ws(loc, false)) return -1;
     buf_clear(out);
     if (strncasecmp(loc, "http://", 7) == 0 || strncasecmp(loc, "https://", 8) == 0) { buf_puts(out, loc); return 0; }
     const char *scheme = cur->is_https ? "https" : "http";
@@ -112,7 +113,8 @@ static int parse_http_head_block(const char *block, size_t len, ParsedHead *out)
         if (HDR_IS(p, nl, "Content-Length")) {
             uint64_t cl = 0; bool ok = (vl > 0);
             for (size_t i = 0; i < vl && ok; i++) { if (!isdigit((unsigned char)val[i]) || cl > (UINT64_MAX - 9) / 10) ok = false; else cl = cl * 10 + (uint64_t)(val[i] - '0'); }
-            if (ok) { out->has_content_length = true; out->content_length = cl; }
+            if (!ok || (out->has_content_length && out->content_length != cl)) return -1;
+            out->has_content_length = true; out->content_length = cl;
         } else if (HDR_IS(p, nl, "Transfer-Encoding")) { if (strcasestr(vbuf, "chunked")) out->is_chunked = true;
         } else if (HDR_IS(p, nl, "Connection")) { if (strcasestr(vbuf, "close")) out->conn_close = true; else if (strcasestr(vbuf, "keep-alive")) out->conn_close = false;
         } else if (HDR_IS(p, nl, "Content-Type") || HDR_IS(p, nl, "Location") || (HDR_IS(p, nl, "Mcp-Session-Id") && vl > 0)) {
@@ -124,7 +126,7 @@ static int parse_http_head_block(const char *block, size_t len, ParsedHead *out)
             int64_t sec = 0; if (parse_nonneg_i64(val, vl, &sec)) out->retry_after_ms = (sec >= 60) ? 60000 : (int)(sec * 1000);
         }
     }
-    if (out->is_chunked) { out->has_content_length = false; out->content_length = 0; }
+    if (out->is_chunked) { if (out->has_content_length) out->conn_close = true; out->has_content_length = false; out->content_length = 0; }
     return 0;
 }
 
@@ -233,12 +235,14 @@ static int http_read_chunked_or_len(NetHttpConn *c, const ParsedHead *head, cons
 
 /* ---------- Shared Redirect & Roundtrip Driver ---------- */
 
-typedef struct { Buf *buf; size_t max_bytes; } BufSinkCtx;
+typedef struct { Buf *buf; size_t max_bytes, seen; } BufSinkCtx;
 typedef struct { NetHttpConn conn; Buf rx; ParsedHead head; char method[32]; } HttpXfer;
 
 static int buf_sink_cb(const char *data, size_t len, void *ctx) {
     BufSinkCtx *s = (BufSinkCtx *)ctx;
-    if (s->buf) { if (s->buf->len + len > s->max_bytes) return -1; buf_push(s->buf, data, len); }
+    if (len > s->max_bytes - s->seen) return -1;
+    s->seen += len;
+    if (s->buf) buf_push(s->buf, data, len);
     return 0;
 }
 
@@ -252,12 +256,12 @@ static void build_http_request(const ParsedUrl *u, const char *method, const Htt
     buf_printf(out, "%s %s HTTP/1.1\r\nHost: %s\r\n", method, u->path, u->host_header);
     for (size_t i = 0; i < n_headers; i++) {
         const char *hn = headers[i].name, *hv = headers[i].value;
-        if (!hn || !hv) continue;
+        if (!hn || !hv || has_ctl_or_ws(hn, false) || has_ctl_or_ws(hv, true)) continue;
         if (strcasecmp(hn, "User-Agent") == 0) has_ua = true;
         else if (strcasecmp(hn, "Accept") == 0) has_acc = true;
         else if (strcasecmp(hn, "Connection") == 0) has_conn = true;
-        if (strcasecmp(hn, "Host") == 0 || strcasecmp(hn, "Content-Length") == 0 ||
-            (strip_auth && (strcasecmp(hn, "Authorization") == 0 ||
+        if (strcasecmp(hn, "Host") == 0 || strcasecmp(hn, "Content-Length") == 0 || strcasecmp(hn, "Transfer-Encoding") == 0 ||
+            (strip_auth && (strcasecmp(hn, "Authorization") == 0 || strcasecmp(hn, "Proxy-Authorization") == 0 || strcasecmp(hn, "Cookie") == 0 ||
                             strcasecmp(hn, "x-api-key") == 0 || strcasecmp(hn, "x-goog-api-key") == 0)) ||
             (strip_ct && strcasecmp(hn, "Content-Type") == 0)) continue;
         buf_printf(out, "%s: %s\r\n", hn, hv);
@@ -279,27 +283,32 @@ static int http_open_and_send(const char *method, const char *url, const HttpHea
     *x = (HttpXfer){ .conn.fd = -1 }; buf_init(&x->rx);
     Buf cur_url, req; buf_init(&cur_url); buf_init(&req); buf_puts(&cur_url, url);
     snprintf(x->method, sizeof(x->method), "%s", method);
-    char init_host[256] = "";
+    char init_host[256] = ""; uint16_t init_port = 0; bool init_https = false;
     const void *cur_body = body; size_t cur_blen = body_len; bool strip_ct = false; int res = -1;
+    uint64_t req_dl = (timeout_ms > 0) ? (now_mono_ms() + (uint64_t)timeout_ms) : 0;
 
     for (int redir = 0; redir <= NET_HTTP_MAX_REDIRECTS; redir++) {
         ParsedUrl u;
-        if (parse_url(cur_url.data, &u) != 0 || (!u.is_https && pin_norm[0] != '\0')) break;
-        if (redir == 0) memcpy(init_host, u.host, sizeof(init_host));
-        build_http_request(&u, x->method, headers, n_headers, cur_body, cur_blen,
-                           strcasecmp(u.host, init_host) != 0, strip_ct, &req);
+        if (parse_url(cur_url.data, &u) != 0 || (!u.is_https && (pin_norm[0] != '\0' || init_https))) break;
+        if (redir == 0) { memcpy(init_host, u.host, sizeof(init_host)); init_port = u.port; init_https = u.is_https; }
+        bool diff_origin = (strcasecmp(u.host, init_host) != 0 || u.port != init_port || u.is_https != init_https);
+        build_http_request(&u, x->method, headers, n_headers, cur_body, cur_blen, diff_origin, strip_ct, &req);
         int rrc = -1, pooled_tries = 0, fresh_tries = 0;
         for (;;) {
             if (cancel && *cancel) { rrc = -2; break; }
-            int orc = net_conn_open_c(u.host, u.port, u.is_https, pin_norm, timeout_ms, cancel, &x->conn);
+            int rem_to = req_dl ? net_remaining_ms(req_dl, true) : timeout_ms;
+            if (req_dl && rem_to <= 0) break;
+            int orc = net_conn_open_c(u.host, u.port, u.is_https, pin_norm, rem_to, cancel, &x->conn);
             if (orc != 0) { rrc = (orc == -2) ? -2 : -1; break; }
             bool pooled = x->conn.from_pool;
             uint64_t t0 = now_mono_ms();
-            int wrc = net_io_write_all_c(x->conn.fd, x->conn.ssl, req.data, req.len, timeout_ms, cancel);
+            int wrc = net_io_write_all_c(x->conn.fd, x->conn.ssl, req.data, req.len, rem_to, cancel);
             int hrc = -1;
             if (wrc == 0) {
+                int hto = req_dl ? net_remaining_ms(req_dl, true) : timeout_ms;
+                if (req_dl && hto <= 0) { net_conn_close(&x->conn); break; }
                 buf_clear(&x->rx);
-                hrc = http_read_headers(&x->conn, &x->rx, timeout_ms, cancel, &x->head);
+                hrc = http_read_headers(&x->conn, &x->rx, hto, cancel, &x->head);
                 if (hrc == 0) { if (x->head.conn_close) x->conn.keep_alive = false; rrc = 0; break; }
                 if (hrc == -2) { net_conn_close(&x->conn); rrc = -2; break; }
             } else if (wrc == -2) { net_conn_close(&x->conn); rrc = -2; break; }
@@ -307,8 +316,8 @@ static int http_open_and_send(const char *method, const char *url, const HttpHea
             bool fast_empty = (wrc != 0) || (x->rx.len == 0 && (now_mono_ms() - t0) < 5000ULL);
             net_conn_close(&x->conn);
             if (cancel && *cancel) { rrc = -2; break; }
-            if (pooled) { if (fast_empty && ++pooled_tries <= 4) continue; }
-            else if ((wrc != 0 || (idemp && fast_empty)) && ++fresh_tries < 2) continue;
+            if (pooled) { if (idemp && fast_empty && ++pooled_tries <= 4) continue; }
+            else if (idemp && fast_empty && ++fresh_tries < 2) continue;
             break;
         }
         if (rrc != 0) break;
@@ -316,8 +325,10 @@ static int http_open_and_send(const char *method, const char *url, const HttpHea
         int st = x->head.status;
         if ((st == 301 || st == 302 || st == 303 || st == 307 || st == 308) &&
             x->head.location && redir < NET_HTTP_MAX_REDIRECTS) {
-            BufSinkCtx drain = { NULL, NET_HTTP_MAX_BODY_BYTES };
-            int drc = http_read_chunked_or_len(&x->conn, &x->head, x->method, &x->rx, timeout_ms, cancel, buf_sink_cb, &drain);
+            int dto = req_dl ? net_remaining_ms(req_dl, true) : timeout_ms;
+            bool can_drain = (!req_dl || dto > 0) && (!x->head.has_content_length || x->head.content_length <= 65536);
+            BufSinkCtx drain = { NULL, 65536, 0 };
+            int drc = can_drain ? http_read_chunked_or_len(&x->conn, &x->head, x->method, &x->rx, dto, cancel, buf_sink_cb, &drain) : -1;
             if (drc == 0) net_pool_release(&x->conn); else net_conn_close(&x->conn);
             Buf next_url; buf_init(&next_url);
             int urc = resolve_redirect_url(&u, x->head.location, &next_url);
@@ -355,7 +366,7 @@ int http_request(const char *method, const char *url, const HttpHeader *headers,
     int eff_to = (timeout_ms > 0) ? timeout_ms : NET_HTTP_DEFAULT_TO_MS, rc = -1;
     HttpXfer x; bool ok = false;
     if (http_open_and_send(method, url, headers, n_headers, body, body_len, pin_norm, eff_to, NULL, &x) == 0) {
-        BufSinkCtx sink = { &out->body, NET_HTTP_MAX_BODY_BYTES };
+        BufSinkCtx sink = { &out->body, NET_HTTP_MAX_BODY_BYTES, 0 };
         ok = !(x.head.has_content_length && x.head.content_length > NET_HTTP_MAX_BODY_BYTES) &&
              http_read_chunked_or_len(&x.conn, &x.head, x.method, &x.rx, eff_to, NULL, buf_sink_cb, &sink) == 0;
         if (ok) {
@@ -421,7 +432,7 @@ int http_stream_sse(const char *method, const char *url, const HttpHeader *heade
         if (out_status) *out_status = x.head.status;
         if (out_retry_after_ms) *out_retry_after_ms = x.head.retry_after_ms;
         if (x.head.status < 200 || x.head.status >= 300) {
-            BufSinkCtx esink = { out_err_body, NET_HTTP_MAX_BODY_BYTES };
+            BufSinkCtx esink = { out_err_body, NET_HTTP_MAX_BODY_BYTES, 0 };
             rel = (http_read_chunked_or_len(&x.conn, &x.head, x.method, &x.rx, timeout_ms, cancel, buf_sink_cb, &esink) == 0);
             final_rc = 0;
         } else {
@@ -441,9 +452,10 @@ int http_stream_sse(const char *method, const char *url, const HttpHeader *heade
     http_xfer_end(&x, rel); return final_rc;
 }
 
-typedef struct { int fd; uint64_t total; } FileSinkCtx;
+typedef struct { int fd; uint64_t total, max_bytes; } FileSinkCtx;
 static int file_sink_cb(const char *data, size_t len, void *ctx) {
-    FileSinkCtx *s = (FileSinkCtx *)ctx; if (bs_write_all_fd(s->fd, data, len) != 0) return -1;
+    FileSinkCtx *s = (FileSinkCtx *)ctx; if (s->max_bytes && len > s->max_bytes - s->total) return -1;
+    if (bs_write_all_fd(s->fd, data, len) != 0) return -1;
     s->total += (uint64_t)len; return 0;
 }
 
@@ -466,9 +478,9 @@ int http_download_file(const char *url, const HttpHeader *headers, size_t n_head
     int eff_to = (timeout_ms > 0) ? timeout_ms : NET_HTTP_DEFAULT_TO_MS, final_rc = -1;
     HttpXfer x; bool rel = false;
     if (http_open_and_send("GET", url, headers, n_headers, NULL, 0, "", eff_to, NULL, &x) == 0) {
-        int fd = (x.head.status >= 200 && x.head.status < 300) ? open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644) : -1;
+        int fd = (x.head.status >= 200 && x.head.status < 300) ? open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644) : -1;
         if (fd >= 0) {
-            FileSinkCtx fsink = { fd, 0 };
+            FileSinkCtx fsink = { fd, 0, 128ULL * 1024ULL * 1024ULL };
             int brc = http_read_chunked_or_len(&x.conn, &x.head, x.method, &x.rx, eff_to, NULL, file_sink_cb, &fsink);
             if (close(fd) == 0 && brc == 0 && rename(tmp_path, dest_path) == 0) {
                 if (out_bytes) *out_bytes = fsink.total;

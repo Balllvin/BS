@@ -181,10 +181,11 @@ void bs_agent_sanitize_history(AgentSession *s, bool aggressive_trunc) {
 void bs_agent_push_recovery_msg(AgentSession *s, const char *err_summary) {
     if (!s) return;
     Buf body; buf_init(&body);
-    buf_printf(&body, "[Harness auto-recovery] The previous request/step hit an error: %.260s. "
+    const char *es = (err_summary && err_summary[0]) ? err_summary : "transient error";
+    buf_printf(&body, "[Harness auto-recovery] The previous request/step hit an error: %.*s. "
                "History was automatically repaired/compacted so this thread continues without stopping. "
                "Diagnose or fix the underlying issue (including your own harness/tool call if needed) and continue fulfilling the user's request.",
-               (err_summary && err_summary[0]) ? err_summary : "transient error");
+               (int)bs_utf8_trunc_len(es, 260), es);
     bs_agent_push_user_msg(s, body.data, body.len); buf_free(&body);
 }
 
@@ -244,14 +245,14 @@ bool bs_agent_recover_llm_error(AgentSession *s, LlmErrorCode *final_code, char 
     if (bs_agent_is_cancelled(s)) { *final_code = LLM_INTERRUPTED; snprintf(final_err, err_cap, "interrupted"); return false; }
     if (consec_errs > 8 || *final_code == LLM_AUTH_FAILED || *final_code == LLM_PAYMENT_REQUIRED ||
         *final_code == LLM_DAILY_FREE_LIMIT || *final_code == LLM_MODEL_NOT_FOUND || *final_code == LLM_INTERRUPTED || *final_code == LLM_COMPACTION_LIVELOCK) return false;
-    char sm[192]; snprintf(sm, sizeof(sm), "auto-recovering (%d/8): %.120s", consec_errs, final_err);
+    char sm[192]; snprintf(sm, sizeof(sm), "auto-recovering (%d/8): %.*s", consec_errs, (int)bs_utf8_trunc_len(final_err, 120), final_err);
     bs_agent_emit_ev(s, "status", sm, NULL, NULL, true);
     if (*final_code == LLM_CONTEXT_EXCEEDED) {
         size_t before_b = s->history_bytes;
         if (!*compacted_retry) {
             *compacted_retry = true;
             if (s->n_history > COMPACT_KEEP_MIN) {
-                int crc = agent_compact(s);
+                int crc = bs_native_compact(s);
                 if (crc == BS_COMPACT_LIVELOCK) { *final_code = LLM_COMPACTION_LIVELOCK; snprintf(final_err, err_cap, "%s", s->last_err); return false; }
                 if (crc < 0 && bs_agent_is_cancelled(s)) { *final_code = LLM_INTERRUPTED; snprintf(final_err, err_cap, "interrupted"); return false; }
                 bs_agent_sanitize_history(s, true); return true;
@@ -287,7 +288,8 @@ bool bs_agent_recover_llm_error(AgentSession *s, LlmErrorCode *final_code, char 
         return true;
     }
     bs_agent_sanitize_history(s, false);
-    int backoff = 200 * (1 << (consec_errs > 5 ? 5 : consec_errs - 1));
+    int sh = consec_errs < 1 ? 0 : (consec_errs > 5 ? 5 : consec_errs - 1);
+    int backoff = 200 * (1 << sh);
     if (backoff > 4000) backoff = 4000;
     if (retry_after_ms > 0) { int ra = retry_after_ms > 60000 ? 60000 : retry_after_ms; if (ra > backoff) backoff = ra; }
     if (!bs_agent_sleep_interruptible(backoff, s->tctx.cancel_flag)) { *final_code = LLM_INTERRUPTED; snprintf(final_err, err_cap, "interrupted"); return false; }
@@ -436,7 +438,7 @@ static void build_forensic_digest(const AgentSession *s, size_t cut, Buf *out) {
     buf_free(&d.goal); buf_free(&d.prior); buf_free(&d.directives); buf_free(&d.todos);
 }
 
-int agent_compact(AgentSession *s) {
+int bs_native_compact(AgentSession *s) {
     if (!s || s->n_history <= COMPACT_KEEP_MIN) return 0;
     if (bs_agent_is_cancelled(s)) return -1;
     size_t cut = s->n_history - COMPACT_KEEP_MIN;
@@ -454,7 +456,9 @@ int agent_compact(AgentSession *s) {
     const char *comp_key = (s->active_pin[0] && s->active_token[0]) ? s->active_token : bs_agent_resolve_key(s, s->provider);
     char *msgs[1] = { user_j.data };
     ChatResponse resp;
-    int rc = llm_stream_chat_ex(&s->cfg, s->provider, s->model, s->active_base_url, comp_key, api,
+    bs_harness_cache_ui(s);
+    const char *cm = s->effective_model[0] ? s->effective_model : s->model;
+    int rc = llm_stream_chat_ex(&s->cfg, s->provider, cm, s->active_base_url, comp_key, api,
                                 s->active_pin[0] ? s->active_pin : NULL,
                                 "Summarize this structured engineering digest into 4 concise sections: "
                                 "Goal, Completed, Open Issues, Next Step. Preserve exact file paths and commands. "

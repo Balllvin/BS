@@ -5,8 +5,9 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const root = new URL('..', import.meta.url).pathname;
+const root = fileURLToPath(new URL('..', import.meta.url));
 const words = [['g', 'r', 'o', 'k'], ['x', 'a', 'i']].map((w) => w.join(''));
 const re = new RegExp(words.join('|'), 'i');
 const allowed = (p) => p === 'CREDITS.md' || p === 'NOTICE' || p === 'LICENSE' || p.startsWith('licenses/');
@@ -38,7 +39,11 @@ const noise = [];
 for (const p of files()) {
   if (re.test(p)) hits.push(`${p}: (path)`);
   let text;
-  try { text = readFileSync(join(root, p), 'utf8'); } catch { continue; }
+  try {
+    const buf = readFileSync(join(root, p));
+    if (buf.includes(0)) continue;
+    text = buf.toString('utf8');
+  } catch { continue; }
   text.split('\n').forEach((line, i) => {
     if (!re.test(line)) return;
     const row = `${p}:${i + 1}: ${line.trim().slice(0, 120)}`;

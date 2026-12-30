@@ -11,8 +11,8 @@ static const char *const HIDDEN_HOME[42] = {
     "Library/Application Support/Microsoft Edge", "Library/Application Support/Chromium", "Library/Safari", "Library/Cookies", "Library/Keychains",
 };
 
-static const char *const BS_HOME_HIDDEN[15] = {
-    "keys.json", "config.json", "logs", "sessions", "harness", "session-titles.json", "session-index.json", "cache/session-index.json",
+static const char *const BS_HOME_HIDDEN[16] = {
+    "keys.json", "config.json", "logs", "sessions", "harness", "harnesses", "session-titles.json", "session-index.json", "cache/session-index.json",
     "peer-sync-state.json", "peer-tokens.json", "peerd-key.pem", "sync-backups", "cache/v8", "kv-cache", "kv-cache-splash",
 };
 
@@ -189,7 +189,10 @@ bool hidden_paths_match(const HiddenPaths *hp, const char *path) {
 }
 
 static bool is_sensitive_key_n(const char *k, size_t n) {
-    return bs_fast_memmem_ci(k, n, "KEY", 3) || bs_fast_memmem_ci(k, n, "TOKEN", 5) || bs_fast_memmem_ci(k, n, "SECRET", 6);
+    if (n == 10 && !strncasecmp(k, "XAUTHORITY", 10)) return false;
+    static const char *const SENS[] = { "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "COOKIE", "DATABASE_URL", "REDIS_URL", NULL };
+    for (size_t i = 0; SENS[i]; i++) if (bs_fast_memmem_ci(k, n, SENS[i], strlen(SENS[i]))) return true;
+    return false;
 }
 
 bool is_sensitive_env_name(const char *name) { return name && is_sensitive_key_n(name, strlen(name)); }
@@ -361,7 +364,7 @@ static bool is_valid_git_meta(const char *dir, const char *cwd_real, const Hidde
 }
 static void resolve_linked_git_dirs(const char *cwd_real, const HiddenPaths *hp, char gitdir[PATH_MAX], char commondir[PATH_MAX]) {
     gitdir[0] = '\0'; commondir[0] = '\0';
-    char dotgit[PATH_MAX], line[PATH_MAX + 16], joined[PATH_MAX], cdfile[PATH_MAX];
+    char dotgit[PATH_MAX], line[PATH_MAX + 16], joined[PATH_MAX + 16], cdfile[PATH_MAX];
     if (!bs_path_join2(dotgit, sizeof(dotgit), cwd_real, ".git") || !read_git_ptr_file(dotgit, line, sizeof(line)) || strncmp(line, "gitdir:", 7) != 0) return;
     char *p = line + 7; trim_ascii(p); if (!p[0]) return;
     if (p[0] == '/') snprintf(joined, sizeof(joined), "%s", p); else join_norm_pair(cwd_real, p, joined, sizeof(joined));
@@ -374,18 +377,19 @@ static void resolve_linked_git_dirs(const char *cwd_real, const HiddenPaths *hp,
 #endif
 
 #if defined(__linux__)
-static void build_bwrap_argv(const char *bwrap_bin, const char *cmd, const char *cwd,
+static void build_bwrap_argv(const char *bwrap_bin, char *const inner_argv[], const char *cwd,
                              SandboxPreset sandbox, bool allow_net, const HiddenPaths *hp, SbStrArr *av) {
-    sa_push(av, bwrap_bin); sa_push(av, "--ro-bind"); sa_push(av, "/"); sa_push(av, "/");
-    sa_push(av, "--dev"); sa_push(av, "/dev"); sa_push(av, "--proc"); sa_push(av, "/proc");
-    sa_push(av, "--tmpfs"); sa_push(av, "/tmp");
+    sa_push(av, bwrap_bin); sa_push(av, "--ro-bind"); sa_push(av, "/"); sa_push(av, "/"); sa_push(av, "--dev"); sa_push(av, "/dev"); sa_push(av, "--proc"); sa_push(av, "/proc"); sa_push(av, "--tmpfs"); sa_push(av, "/tmp");
     if (!allow_net) sa_push(av, "--unshare-net");
     char cwd_real[PATH_MAX]; resolve_real_or_norm(cwd, cwd_real, sizeof(cwd_real));
+    struct stat cst;
     if (sandbox == SANDBOX_WORKSPACE_WRITE) {
         sa_push(av, "--bind"); sa_push(av, cwd_real); sa_push(av, cwd_real);
         char gitdir[PATH_MAX], commondir[PATH_MAX]; resolve_linked_git_dirs(cwd_real, hp, gitdir, commondir);
         if (gitdir[0]) { sa_push(av, "--bind"); sa_push(av, gitdir); sa_push(av, gitdir); }
         if (commondir[0]) { sa_push(av, "--bind"); sa_push(av, commondir); sa_push(av, commondir); }
+    } else if (path_inside(cwd_real, "/tmp") && strcmp(cwd_real, "/tmp") && !stat(cwd_real, &cst) && S_ISDIR(cst.st_mode) && (!hp || !hidden_paths_match(hp, cwd_real))) {
+        sa_push(av, "--ro-bind"); sa_push(av, cwd_real); sa_push(av, cwd_real);
     }
     for (size_t i = 0; hp && i < hp->n_paths; i++) {
         struct stat st; if (stat(hp->paths[i], &st) != 0) continue;
@@ -394,7 +398,7 @@ static void build_bwrap_argv(const char *bwrap_bin, const char *cmd, const char 
         else { sa_push(av, "--ro-bind"); sa_push(av, "/dev/null"); sa_push(av, cp); }
     }
     sa_push(av, "--chdir"); sa_push(av, cwd_real);
-    sa_push(av, "--"); sa_push(av, "/bin/sh"); sa_push(av, "-c"); sa_push(av, cmd);
+    sa_push(av, "--"); for (size_t i = 0; inner_argv[i]; i++) sa_push(av, inner_argv[i]);
 }
 #endif
 
@@ -436,29 +440,41 @@ static void build_seatbelt_profile(const char *cwd, SandboxPreset sandbox, bool 
 }
 #endif
 
-static int prepare_sandbox_argv(const char *cmd, const char *work_cwd, SandboxPreset sandbox,
-                                bool allow_net, const HiddenPaths *hp, SbStrArr *av, Buf *out) {
-    if (sandbox == SANDBOX_DANGER_FULL_ACCESS) { sa_push(av, "/bin/sh"); sa_push(av, "-c"); sa_push(av, cmd); return 0; }
+int bs_sandbox_wrap_argv(char *const inner_argv[], const char *work_cwd, SandboxPreset sandbox,
+                         bool allow_net, const HiddenPaths *hp, char ***out_argv, Buf *out) {
+    if (!inner_argv || !inner_argv[0] || !out_argv) return -1;
+    *out_argv = NULL; SbStrArr av = { 0 }; const char *wc = (work_cwd && work_cwd[0]) ? work_cwd : ".";
+    if (sandbox == SANDBOX_DANGER_FULL_ACCESS) {
+        for (size_t i = 0; inner_argv[i]; i++) sa_push(&av, inner_argv[i]);
+        *out_argv = av.items; return 0;
+    }
 #if defined(__linux__)
     char bwrap_bin[PATH_MAX];
-    if (!find_in_path("bwrap", bwrap_bin, sizeof(bwrap_bin))) { buf_puts(out, "bubblewrap (bwrap) not found in PATH; install bubblewrap or use always-approve\n"); return -1; }
-    build_bwrap_argv(bwrap_bin, cmd, work_cwd, sandbox, allow_net, hp, av); return 0;
+    if (!find_in_path("bwrap", bwrap_bin, sizeof(bwrap_bin))) { if (out) buf_puts(out, "bubblewrap (bwrap) not found in PATH; install bubblewrap or use always-approve\n"); return -1; }
+    build_bwrap_argv(bwrap_bin, inner_argv, wc, sandbox, allow_net, hp, &av); *out_argv = av.items; return 0;
 #elif defined(__APPLE__)
-    Buf profile; build_seatbelt_profile(work_cwd, sandbox, allow_net, hp, &profile);
-    sa_push(av, "/usr/bin/sandbox-exec"); sa_push(av, "-p"); sa_push(av, profile.data ? profile.data : "(version 1) (allow default)");
-    sa_push(av, "/bin/sh"); sa_push(av, "-c"); sa_push(av, cmd); buf_free(&profile); return 0;
+    Buf profile; build_seatbelt_profile(wc, sandbox, allow_net, hp, &profile);
+    sa_push(&av, "/usr/bin/sandbox-exec"); sa_push(&av, "-p"); sa_push(&av, profile.data ? profile.data : "(version 1) (allow default)");
+    for (size_t i = 0; inner_argv[i]; i++) sa_push(&av, inner_argv[i]);
+    buf_free(&profile); *out_argv = av.items; return 0;
 #else
-    (void)work_cwd; (void)allow_net; (void)hp; buf_puts(out, "sandboxing is only supported on Linux (bwrap) and macOS (sandbox-exec)\n"); return -1;
+    (void)wc; (void)allow_net; (void)hp; if (out) buf_puts(out, "sandboxing is only supported on Linux (bwrap) and macOS (sandbox-exec)\n"); return -1;
 #endif
+}
+
+static int prepare_sandbox_argv(const char *cmd, const char *work_cwd, SandboxPreset sandbox,
+                                bool allow_net, const HiddenPaths *hp, SbStrArr *av, Buf *out) {
+    char *const inner[] = { "/bin/sh", "-c", (char *)cmd, NULL }; char **w = NULL;
+    if (bs_sandbox_wrap_argv(inner, work_cwd, sandbox, allow_net, hp, &w, out) != 0) return -1;
+    for (size_t i = 0; w && w[i]; i++) sa_push(av, w[i]);
+    bs_free_env(w); return 0;
 }
 
 int run_sandboxed_cmd_bg(const char *cmd, const char *cwd, SandboxPreset sandbox, bool allow_net,
                          const HiddenPaths *hp, int timeout_ms, volatile sig_atomic_t *cancel_flag,
                          volatile sig_atomic_t *bg_flag, BgJobTable *bg_jobs, bool *out_backgrounded,
                          char *out_bg_id, size_t bg_id_cap, Buf *out, int *out_exit) {
-    if (out_exit) *out_exit = -1;
-    if (out_backgrounded) *out_backgrounded = false;
-    if (out_bg_id && bg_id_cap > 0) out_bg_id[0] = '\0';
+    if (out_exit) { *out_exit = -1; } if (out_backgrounded) { *out_backgrounded = false; } if (out_bg_id && bg_id_cap > 0) { out_bg_id[0] = '\0'; }
     if (!cmd || !out) return -1;
     buf_clear(out); const char *work_cwd = (cwd && cwd[0]) ? cwd : "."; SbStrArr av = { 0 };
     if (prepare_sandbox_argv(cmd, work_cwd, sandbox, allow_net, hp, &av, out) != 0) { sa_free(&av); return -1; }

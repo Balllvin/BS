@@ -23,6 +23,7 @@ typedef struct {
 } ZstdApi;
 
 #define ZSTD_IO_CHUNK_SIZE 65536U
+#define ZSTD_MAX_DECOMP_BYTES (64U * 1024U * 1024U)
 
 static ZstdApi g_zstd;
 static pthread_once_t g_zstd_once = PTHREAD_ONCE_INIT;
@@ -136,7 +137,10 @@ static int decode_mem(const void *src, size_t len, bool frame0_only, Buf *out, s
         }
         ZSTD_outBuffer outb = { tmp, ZSTD_IO_CHUNK_SIZE, 0 };
         ret = g_zstd.decompressStream(dctx, &outb, &inb);
-        if (outb.pos > 0) buf_push(out, tmp, outb.pos);
+        if (outb.pos > 0) {
+            if (out->len + outb.pos > ZSTD_MAX_DECOMP_BYTES) { err = true; break; }
+            buf_push(out, tmp, outb.pos);
+        }
         if (g_zstd.isError(ret)) { err = true; break; }
         if (ret == 0) {
             frames++;
@@ -147,8 +151,8 @@ static int decode_mem(const void *src, size_t len, bool frame0_only, Buf *out, s
         }
     }
     free(tmp);
-    if (!frame0_only && (err || in_frame) && frames > 0) {
-        out->len = frame_start;
+    if (!frame0_only && (err || in_frame)) {
+        out->len = (frames > 0) ? frame_start : 0;
         if (out->data) out->data[out->len] = '\0';
     }
     if (out_pos) *out_pos = inb.pos;
@@ -259,12 +263,19 @@ int zstd_stream_lines(const char *path, zstd_line_cb cb, void *ctx) {
     Buf lb;
     buf_init(&lb);
     int rc = 0;
+    size_t total_out = 0;
     if (!is_zstd_magic(chunk, (size_t)n)) {
         do {
+            if (total_out + (size_t)n > ZSTD_MAX_DECOMP_BYTES) { rc = -1; break; }
+            total_out += (size_t)n;
             buf_push(&lb, chunk, (size_t)n);
             if ((rc = flush_lines(&lb, cb, ctx)) != 0) break;
             n = read_retry(fd, chunk, ZSTD_IO_CHUNK_SIZE);
         } while (n > 0);
+        if (rc == 0 && n == 0 && lb.len > 0) {
+            size_t len = lb.len; if (lb.data[len - 1] == '\r') len--;
+            lb.data[len] = '\0'; rc = cb(lb.data, len, ctx);
+        }
         if (n < 0 && rc == 0) rc = -1;
         free(chunk);
         buf_free(&lb);
@@ -289,6 +300,8 @@ int zstd_stream_lines(const char *path, zstd_line_cb cb, void *ctx) {
             ZSTD_outBuffer outb = { out_chunk, ZSTD_IO_CHUNK_SIZE, 0 };
             ret = g_zstd.decompressStream(dctx, &outb, &inb);
             if (outb.pos > 0) {
+                if (total_out + outb.pos > ZSTD_MAX_DECOMP_BYTES) { err = true; break; }
+                total_out += outb.pos;
                 buf_push(&lb, out_chunk, outb.pos);
                 if ((rc = flush_lines(&lb, cb, ctx)) != 0) break;
             }
@@ -300,6 +313,10 @@ int zstd_stream_lines(const char *path, zstd_line_cb cb, void *ctx) {
         n = read_retry(fd, chunk, ZSTD_IO_CHUNK_SIZE);
     } while (n > 0);
 
+    if (rc == 0 && !err && !in_frame && n == 0 && lb.len > 0) {
+        size_t len = lb.len; if (lb.data[len - 1] == '\r') len--;
+        lb.data[len] = '\0'; rc = cb(lb.data, len, ctx);
+    }
     if (n < 0 && rc == 0) rc = -1;
     free(out_chunk);
     free(chunk);
@@ -307,7 +324,7 @@ int zstd_stream_lines(const char *path, zstd_line_cb cb, void *ctx) {
     buf_free(&lb);
     close(fd);
     if (rc != 0) return rc;
-    return (err && frames == 0) ? -1 : 0;
+    return (err && (frames == 0 || total_out > ZSTD_MAX_DECOMP_BYTES)) ? -1 : 0;
 }
 
 int zstd_rewrite_frame0(const char *path, const char *new_line, size_t new_len, Buf *out_bytes) {
@@ -368,7 +385,8 @@ static int usage_event_cb(const char *line, size_t len, void *vctx) {
     }
     if (!u) goto done;
     size_t tnum = (size_t)json_i64(d, "turn", 0);
-    uint64_t inp = (uint64_t)json_i64(u, "inputTokens", 0), outp = (uint64_t)json_i64(u, "outputTokens", 0), cch = (uint64_t)json_i64(u, "cachedTokens", 0);
+    int64_t ri = json_i64(u, "inputTokens", 0), ro = json_i64(u, "outputTokens", 0), rc_raw = json_i64(u, "cachedTokens", 0);
+    uint64_t inp = ri > 0 ? (uint64_t)ri : 0, outp = ro > 0 ? (uint64_t)ro : 0, cch = rc_raw > 0 ? (uint64_t)rc_raw : 0;
     int64_t tot_raw = json_i64(u, "totalTokens", -1); uint64_t tot = tot_raw >= 0 ? (uint64_t)tot_raw : (inp + outp);
     TurnUsage *row = NULL;
     for (size_t i = 0; i < ua->n_rows && !row; i++) if (ua->rows[i].turn == tnum) row = &ua->rows[i];

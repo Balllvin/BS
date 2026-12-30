@@ -93,7 +93,12 @@ static void analyze_destructive(const char *name, char *const *w, size_t nw, Ana
 
     if (strcmp(sub, "reset") == 0 && guard_first_arg_words(rest, nr, "--hard")) flag_destructive(st, "git reset --hard");
     else if (strcmp(sub, "clean") == 0 && gf) flag_destructive(st, "git clean -f");
-    else if (strcmp(sub, "push") == 0 && (gf || guard_has_short_flag(rest, nr, 'd') || guard_first_arg_words(rest, nr, "--mirror --delete") || guard_any_arg_prefix(rest, nr, "--force-with-lease") || guard_any_arg_prefix(rest, nr, "+"))) flag_destructive(st, "git push --force/--delete");
+    else if (strcmp(sub, "push") == 0) {
+        bool push_del = false;
+        for (size_t i = 0; i < nr; i++) if (rest[i][0] == ':' && rest[i][1]) push_del = true;
+        if (push_del || gf || guard_has_short_flag(rest, nr, 'd') || guard_first_arg_words(rest, nr, "--mirror --delete") || guard_any_arg_prefix(rest, nr, "--force-with-lease") || guard_any_arg_prefix(rest, nr, "+"))
+            flag_destructive(st, "git push --force/--delete");
+    }
     else if (strcmp(sub, "checkout") == 0 && guard_first_arg_words(rest, nr, "-- . -f --force")) flag_destructive(st, "git checkout discards changes");
     else if (strcmp(sub, "restore") == 0) flag_destructive(st, "git restore discards changes");
     else if (strcmp(sub, "switch") == 0 && (gf || guard_first_arg_words(rest, nr, "--discard-changes"))) flag_destructive(st, "git switch --discard-changes");
@@ -217,7 +222,8 @@ static void analyze_interpreter(const char *name, const char *fam, char *const *
                 inline_code = strchr(a, '=') + 1;
                 break;
             }
-            if (tbl[si].att && strncmp(a, tbl[si].att, 2) == 0 && a[2]) {
+            if ((tbl[si].att && strncmp(a, tbl[si].att, 2) == 0 && a[2]) ||
+                (strcmp(fam, "perl") == 0 && strncmp(a, "-E", 2) == 0 && a[2])) {
                 inline_code = a + 2;
                 break;
             }
@@ -311,8 +317,12 @@ static void analyze_simple(char *const *words, size_t n_words, const LexCmd *cmd
         for (int pos = wrap->positional; j < nw;) {
             const char *a = w[j];
             if (strcmp(a, "--") == 0) { j++; break; }
-            if (wrap->su && guard_in_words(a, "-c --command")) {
-                analyze_script((j + 1 < nw) ? w[j + 1] : "", st, depth + 1);
+            if (wrap->su && (guard_in_words(a, "-c --command") || strncmp(a, "--command=", 10) == 0 ||
+                             (strncmp(a, "-c", 2) == 0 && a[2]) || guard_is_alpha_c_opt(a, true))) {
+                const char *sc = (strncmp(a, "--command=", 10) == 0) ? a + 10
+                               : (strncmp(a, "-c", 2) == 0 && a[2]) ? a + 2
+                               : (j + 1 < nw) ? w[j + 1] : "";
+                analyze_script(sc, st, depth + 1);
                 return;
             }
             if (wrap->valued && guard_in_words(a, wrap->valued)) { j += 2; continue; }

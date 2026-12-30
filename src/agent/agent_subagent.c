@@ -254,6 +254,7 @@ void bs_agent_cancel_all_subs(AgentSession *s) {
 void bs_agent_subpool_free(AgentSession *s) {
     SubPool *p = load_subpool(s); if (!p) return;
     __atomic_store_n(&p->shutting_down, 1, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&p->active_subs, __ATOMIC_ACQUIRE) > 0 && s->tctx.cancel_flag) __atomic_store_n(s->tctx.cancel_flag, 1, __ATOMIC_RELEASE);
     bs_agent_cancel_all_subs(s); subpool_join(p, true);
     __atomic_store_n(&s->sub_pool, NULL, __ATOMIC_RELEASE);
     for (size_t i = 0; i < p->n_items; i++) {
@@ -339,7 +340,7 @@ static void init_sub_child(AgentSession *s, BgSub *it, const char *rm, const cha
     AgentSession *ch = (AgentSession *)calloc(1, sizeof(*ch)); if (!ch) abort();
     if (bs_agent_start_inner(ch, &s->cfg, s->tctx.cwd, NULL, false, s->no_session, s->tctx.subagent_depth + 1, s->session_id,
                              &s->tctx.hidden, s->tctx.mcp_clients, s->tctx.n_mcp_clients, s->tctx.mcp_tools, s->tctx.n_mcp_tools) != 0) { free(ch); return; }
-    snprintf(ch->provider, sizeof(ch->provider), "%s", s->provider); snprintf(ch->model, sizeof(ch->model), "%s", s->model); snprintf(ch->effort, sizeof(ch->effort), "%s", s->effort);
+    snprintf(ch->provider, sizeof(ch->provider), "%s", s->provider); snprintf(ch->model, sizeof(ch->model), "%.159s", s->effective_model[0] ? s->effective_model : s->model); snprintf(ch->effort, sizeof(ch->effort), "%s", s->effort); snprintf(ch->lora_override, sizeof(ch->lora_override), "%s", s->lora_override);
     ch->tctx.mode = s->tctx.mode; ch->tctx.sandbox = s->tctx.sandbox; ch->tctx.allow_net = s->tctx.allow_net;
     if (s->tctx.approve_cb) { ch->tctx.approve_cb = subagent_approve_cb; ch->tctx.approve_ctx = it; }
     ch->tctx.cancel_flag = &it->cancel_flag; ch->disable_web_search = s->disable_web_search;
@@ -350,9 +351,10 @@ static void init_sub_child(AgentSession *s, BgSub *it, const char *rm, const cha
         else { Buf rb; buf_init(&rb); buf_printf(&rb, "%s\n%s", s->extra_rules, k_sub_dov_rules); ch->extra_rules = buf_take(&rb, NULL); }
     } else ch->extra_rules = bs_strdup(k_sub_dov_rules);
     ch->ev_cb = subagent_relay_cb; ch->ev_ctx = it;
+    bool ovr_m = (rm && *rm) || (s->cfg.subagent_model && *s->cfg.subagent_model && s->cfg.subagent_model_mode && !strcmp(s->cfg.subagent_model_mode, "fixed"));
     if (rm && *rm) split_model_target(rm, s->provider, ch->provider, sizeof(ch->provider), ch->model, sizeof(ch->model));
-    else if (s->cfg.subagent_model && *s->cfg.subagent_model && s->cfg.subagent_model_mode && !strcmp(s->cfg.subagent_model_mode, "fixed"))
-        split_model_target(s->cfg.subagent_model, s->provider, ch->provider, sizeof(ch->provider), ch->model, sizeof(ch->model));
+    else if (ovr_m) split_model_target(s->cfg.subagent_model, s->provider, ch->provider, sizeof(ch->provider), ch->model, sizeof(ch->model));
+    if (ovr_m) { ch->lora_override[0] = '\0'; snprintf(ch->effective_model, sizeof(ch->effective_model), "%s", ch->model); ch->active_lora[0] = '\0'; } else bs_harness_cache_ui(ch);
     agent_refresh_route(ch);
     if (re && *re) snprintf(ch->effort, sizeof(ch->effort), "%s", re);
     else if (s->cfg.subagent_effort && *s->cfg.subagent_effort && s->cfg.subagent_effort_mode && !strcmp(s->cfg.subagent_effort_mode, "fixed"))
@@ -476,11 +478,11 @@ int session_export(const char *id, const char *cwd, bool as_json, Buf *out) {
                 const char *tname = json_str(it, "name", ""); if (!*tname) tname = json_str(it, "toolName", "tool");
                 const Json *args = json_get(it, "arguments"); if (!args) args = json_get(it, "input");
                 buf_clear(&tmp); if (args) json_write(&tmp, args); else buf_puts(&tmp, "{}");
-                buf_printf(out, "### Tool call: %s\n\n```json\n%.*s\n```\n\n", tname, (int)(tmp.len > 4000 ? 4000 : tmp.len), tmp.data ? tmp.data : "");
+                buf_printf(out, "### Tool call: %s\n\n```json\n%.*s\n```\n\n", tname, (int)((tmp.data && tmp.len > 4000) ? bs_utf8_trunc_len(tmp.data, 4000) : tmp.len), tmp.data ? tmp.data : "");
             }
         } else if (!strcmp(tp, "tool/result") && json_get(d, "message")) {
             const Json *msg = json_get(d, "message"); buf_clear(&tmp); bs_sess_text_of_json(json_get(msg, "content"), &tmp);
-            buf_printf(out, "### Tool result%s\n\n```\n%.*s\n```\n\n", json_bool(msg, "isError", false) ? " (error)" : "", (int)(tmp.len > 4000 ? 4000 : tmp.len), tmp.data ? tmp.data : "");
+            buf_printf(out, "### Tool result%s\n\n```\n%.*s\n```\n\n", json_bool(msg, "isError", false) ? " (error)" : "", (int)((tmp.data && tmp.len > 4000) ? bs_utf8_trunc_len(tmp.data, 4000) : tmp.len), tmp.data ? tmp.data : "");
         } else if (!strcmp(tp, "turn/end")) {
             const Json *rsn = json_get(d, "reason");
             if (strcmp(json_str(rsn, "kind", "completed"), "completed"))

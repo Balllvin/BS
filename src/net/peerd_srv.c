@@ -29,7 +29,8 @@ static void add_u16_uniq(uint16_t *arr, size_t *n, uint16_t v) { for (size_t i =
 static bool parse_loopback_port(const char *url, uint16_t *out_port) {
     if (!url || !is_loopback_url(url)) return false;
     const char *p = strstr(url, "://"); p = p ? p + 3 : url;
-    const char *col = strchr(p, ':'), *sl = strchr(p, '/');
+    const char *sl = strchr(p, '/'), *rb = (*p == '[') ? strchr(p, ']') : NULL;
+    const char *col = rb ? ((rb[1] == ':') ? rb + 1 : NULL) : strchr(p, ':');
     if (col && (!sl || col < sl)) { long v = strtol(col + 1, NULL, 10); if (v > 0 && v <= 65535) { *out_port = (uint16_t)v; return true; } }
     *out_port = !strncmp(url, "https://", 8) ? 443 : 80; return true;
 }
@@ -188,7 +189,7 @@ static int handle_pull(const char *body, size_t blen, Buf *out_bin) {
         Json *it = files->u.arr.items[i]; char proj[260], sid[80], fname[64]; struct stat st;
         if (!it || it->kind != J_STR || !safe_rel_parts(it->u.str.s, proj, sid, fname)) continue;
         buf_clear(&full); buf_printf(&full, "%s/%s/%s/%s", root, proj, sid, fname);
-        if (stat(full.data, &st) != 0 || read_file_buf(full.data, 64 * 1024 * 1024, &fdata) != 0) continue;
+        if (stat(full.data, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > 64ULL * 1024ULL * 1024ULL || out_bin->len + (size_t)st.st_size > PEERD_MAX_BODY || read_file_buf(full.data, 64 * 1024 * 1024, &fdata) != 0) continue;
         uint32_t rl = (uint32_t)strlen(it->u.str.s); uint64_t fl = fdata.len, ms = bs_sess_stat_mtime_ms(&st);
         unsigned char h[20] = { (unsigned char)rl, (unsigned char)(rl >> 8), (unsigned char)(rl >> 16), (unsigned char)(rl >> 24) };
         buf_push(out_bin, h, 4); buf_push(out_bin, it->u.str.s, rl);
@@ -212,7 +213,7 @@ static int handle_push(const char *body, size_t blen, Buf *out_json) {
         buf_clear(&ddir); buf_printf(&ddir, "%s/%s/%s", root, dp, sid); buf_clear(&dfile); buf_printf(&dfile, "%s/%s", ddir.data, fname);
         if (ensure_dir_p(ddir.data, 0700) != 0 || write_atomic(dfile.data, raw.data, raw.len, 0600) != 0) continue;
         if (*cwd) (void)session_reanchor_cwd(dfile.data, cwd, NULL);
-        uint64_t ms = (uint64_t)json_i64(ent, "mtimeMs", 0); if (ms > 0) (void)set_file_mtime_ms(dfile.data, ms);
+        int64_t ms_raw = json_i64(ent, "mtimeMs", 0); if (ms_raw > 0) (void)set_file_mtime_ms(dfile.data, (uint64_t)ms_raw);
         pushed++;
     }
     buf_free(&raw); buf_free(&ddir); buf_free(&dfile);
@@ -359,24 +360,33 @@ static void try_dispatch(PeerdConn *c, const char *token, const char *fp, uint64
     size_t ml = (size_t)(sp1 - blk), tl = (size_t)(sp2 - (sp1 + 1));
     if (ml >= sizeof(method) || tl >= sizeof(target)) { queue_err(c, 400, "Bad Request", "line too long", true); return; }
     memcpy(method, blk, ml); memcpy(target, sp1 + 1, tl);
-    bool authed = false, want_close = (rll >= 8 && !strncmp(sp2 + 1, "HTTP/1.0", 8)); uint64_t cl = 0;
+    bool authed = false, want_close = (rll >= 8 && !strncmp(sp2 + 1, "HTTP/1.0", 8)), has_cl = false, is_chunked = false; uint64_t cl = 0;
     for (const char *p = eol ? eol + 1 : blk + hend; p < blk + hend; p = eol ? eol + 1 : blk + hend) {
         eol = memchr(p, '\n', (size_t)(blk + hend - p)); size_t ll = eol ? (size_t)(eol - p) : (size_t)(blk + hend - p);
         if (ll > 0 && p[ll - 1] == '\r') ll--;
         if (ll > 14 && !strncasecmp(p, "authorization:", 14)) {
             const char *v = p + 14; size_t vl = ll - 14; while (vl > 0 && (*v == ' ' || *v == '\t')) { v++; vl--; }
-            if (vl > 7 && !strncmp(v, "Bearer ", 7)) {
+            if (vl > 7 && !strncasecmp(v, "Bearer ", 7)) {
                 char tok[128] = {0}; size_t kl = vl - 7;
                 while (kl > 0 && (v[7 + kl - 1] == ' ' || v[7 + kl - 1] == '\t')) kl--;
                 if (kl < sizeof(tok)) { memcpy(tok, v + 7, kl); authed = ct_eq(tok, token); }
             }
-        } else if (ll > 15 && !strncasecmp(p, "content-length:", 15)) cl = (uint64_t)strtoull(p + 15, NULL, 10);
-        else if (ll > 11 && !strncasecmp(p, "connection:", 11)) {
+        } else if (ll > 15 && !strncasecmp(p, "content-length:", 15)) {
+            const char *v = p + 15; size_t vl = ll - 15; while (vl && (*v == ' ' || *v == '\t')) { v++; vl--; } while (vl && (v[vl - 1] == ' ' || v[vl - 1] == '\t')) vl--;
+            uint64_t pcl = 0; bool ok = vl > 0;
+            for (size_t k = 0; k < vl && ok; k++) { if (!isdigit((unsigned char)v[k]) || pcl > (UINT64_MAX - 9) / 10) ok = false; else pcl = pcl * 10 + (uint64_t)(v[k] - '0'); }
+            if (!ok || (has_cl && cl != pcl)) { queue_err(c, 400, "Bad Request", "invalid content-length", true); return; }
+            has_cl = true; cl = pcl;
+        } else if (ll > 18 && !strncasecmp(p, "transfer-encoding:", 18)) {
+            char tb[64] = {0}; size_t tn = (ll - 18 < 63) ? (ll - 18) : 63; memcpy(tb, p + 18, tn);
+            if (strcasestr(tb, "chunked")) is_chunked = true;
+        } else if (ll > 11 && !strncasecmp(p, "connection:", 11)) {
             char cb[64] = {0}; size_t cn = (ll - 11 < 63) ? (ll - 11) : 63; memcpy(cb, p + 11, cn);
             if (strcasestr(cb, "close")) want_close = true; else if (strcasestr(cb, "keep-alive")) want_close = false;
         }
     }
     if (!authed) { queue_err(c, 401, "Unauthorized", "unauthorized", true); return; }
+    if (is_chunked) { queue_err(c, 411, "Length Required", "chunked encoding not supported", true); return; }
     bool is_proxy = !strncmp(target, "/v1/proxy/", 10);
     if (cl > (is_proxy ? PEERD_MAX_PROXY_BODY : PEERD_MAX_BODY)) { queue_err(c, 413, "Payload Too Large", "body too large", true); return; }
     if (is_proxy) { start_proxy(c, method, target, blk, hend, hend + sep, cl); return; }
@@ -403,23 +413,24 @@ static void step_conn_io(PeerdConn *c, bool is_up, short rev, const char *tok, c
                 c->last_active_ms = now_mono_ms();
                 if (c->st == ST_READ_REQ) { buf_push(&c->in_buf, scratch, (size_t)n); try_dispatch(c, tok, fp, start_ms); }
                 else if (c->st == ST_PROXY_STREAM) { size_t tk = ((uint64_t)n > c->req_body_rem) ? (size_t)c->req_body_rem : (size_t)n; buf_push(&c->up_out, scratch, tk); c->req_body_rem -= tk; }
-            } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) { conn_close_slot(c); return; }
-        } else if (rev & POLLHUP) { conn_close_slot(c); return; }
+            } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) { if (!c->out_buf.len) { conn_close_slot(c); return; } }
+        } else if ((rev & POLLHUP) && !c->out_buf.len) { conn_close_slot(c); return; }
         if (c->st != ST_FREE && (rev & POLLOUT) && c->out_buf.len > 0) {
             size_t ch = (c->out_buf.len > PEERD_IO_BUF) ? PEERD_IO_BUF : c->out_buf.len;
-            if (bs_tls_write(c->tls, c->out_buf.data, ch, 2000) < 0) { conn_close_slot(c); return; }
-            c->last_active_ms = now_mono_ms(); consume_buf(&c->out_buf, ch);
+            ssize_t wn = bs_tls_write(c->tls, c->out_buf.data, ch, 0);
+            if (wn < 0) { if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return; conn_close_slot(c); return; }
+            c->last_active_ms = now_mono_ms(); consume_buf(&c->out_buf, (size_t)wn);
             if (!c->out_buf.len && c->st == ST_WRITE_RESP) { if (c->close_after_write) conn_close_slot(c); else { c->st = ST_READ_REQ; try_dispatch(c, tok, fp, start_ms); } }
             else if (!c->out_buf.len && c->st == ST_PROXY_STREAM && c->up_eof) conn_close_slot(c);
         }
         return;
     }
+    if (c->st == ST_PROXY_CONN && (rev & (POLLOUT | POLLERR | POLLHUP))) {
+        int err = 0; socklen_t el = sizeof(err);
+        if (getsockopt(c->up_fd, SOL_SOCKET, SO_ERROR, &err, &el) || err) { close(c->up_fd); c->up_fd = -1; queue_err(c, 502, "Bad Gateway", "upstream unreachable", true); return; }
+        c->st = ST_PROXY_STREAM; c->last_active_ms = now_mono_ms();
+    }
     if (rev & POLLOUT) {
-        if (c->st == ST_PROXY_CONN) {
-            int err = 0; socklen_t el = sizeof(err);
-            if (getsockopt(c->up_fd, SOL_SOCKET, SO_ERROR, &err, &el) || err) { close(c->up_fd); c->up_fd = -1; queue_err(c, 502, "Bad Gateway", "upstream unreachable", true); return; }
-            c->st = ST_PROXY_STREAM; c->last_active_ms = now_mono_ms();
-        }
         if (c->st == ST_PROXY_STREAM && c->up_out.len > 0) {
             ssize_t wn = send(c->up_fd, c->up_out.data, c->up_out.len > PEERD_IO_BUF ? PEERD_IO_BUF : c->up_out.len, 0);
             if (wn > 0) { c->last_active_ms = now_mono_ms(); consume_buf(&c->up_out, (size_t)wn); }

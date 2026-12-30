@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install native bscode binary (BS v2.0.0+, zero runtime dependencies).
+# Install native bscode binary (BS v3.0.0+, zero runtime dependencies).
 #   curl -fsSL https://github.com/Balllvin/BS/releases/latest/download/install.sh | sh
 #   BSCODE_ASSETS=/path/to/assets sh install.sh
 #   sh install.sh --local    (from repo checkout after `make`)
@@ -14,11 +14,46 @@ REPO="${BSCODE_REPO:-Balllvin/BS}"
 VERSION="${BSCODE_VERSION:-latest}"
 PREFIX="${BSCODE_PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
-mkdir -p "$BIN_DIR"
+DOCS_DIR="$PREFIX/share/bscode"
+DOCS="HARNESSES.md CREDITS.md NOTICE LICENSE README.md COMMANDS.md SECURITY.md CHANGELOG.md"
+mkdir -p "$BIN_DIR" "$DOCS_DIR"
 
 say() { printf '%s\n' "$*"; }
 die() { say "install.sh: $*" >&2; exit 1; }
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'; else shasum -a 256 "$1" | awk '{print $1}'; fi; }
+pick_archive() {
+  awk -v p="-$PLATFORM.tar.gz" '{f=$2; sub(/^\*/,"",f); if (length(f)>length(p) && substr(f,length(f)-length(p)+1)==p) {print f; exit}}' "$1"
+}
+valid_archive_name() {
+  case "$1" in
+    ""|-*|*/*|*..*|*" "*|*"	"*) return 1;;
+    *"-$PLATFORM.tar.gz") return 0;;
+    *) return 1;;
+  esac
+}
+dl_url() {
+  if [ -n "$TOKEN" ]; then
+    esc_tok="$(printf '%s' "$TOKEN" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    printf 'header = "Authorization: Bearer %s"\n' "$esc_tok" | curl -fsSL -K - "$1" -o "$2"
+  else
+    curl -fsSL "$1" -o "$2"
+  fi
+}
+sign_and_install() {
+  src="$1"
+  doc_src="$2"
+  tmp_bin="$BIN_DIR/.bscode-new-$$"
+  cp "$src" "$tmp_bin"
+  chmod 755 "$tmp_bin"
+  if [ "$PLATFORM" = "darwin-arm64" ] && command -v codesign >/dev/null 2>&1; then
+    codesign -s - -f "$tmp_bin" >/dev/null 2>&1 || { rm -f "$tmp_bin"; die "codesign failed for $tmp_bin"; }
+  fi
+  GOT_V="$(BSCODE_NO_UPDATE_CHECK=1 "$tmp_bin" --version)" || { rm -f "$tmp_bin"; die "smoke test failed"; }
+  mv -f "$tmp_bin" "$BIN_DIR/bscode"
+  for doc in $DOCS; do
+    [ -f "$doc_src/$doc" ] && cp "$doc_src/$doc" "$DOCS_DIR/$doc"
+  done
+}
 
 case "$(uname -s)" in
   Linux) os=linux;;
@@ -46,16 +81,7 @@ if [ "$LOCAL_INSTALL" = 1 ]; then
   here="$(cd "$(dirname "$0")" && pwd)"
   bin="$here/build/bscode"
   [ -x "$bin" ] || die "$bin missing; run make first"
-  tmp_bin="$BIN_DIR/.bscode-new-$$"
-  cp "$bin" "$tmp_bin"
-  chmod 755 "$tmp_bin"
-  GOT_V="$(BSCODE_NO_UPDATE_CHECK=1 "$tmp_bin" --version)" || { rm -f "$tmp_bin"; die "smoke test failed"; }
-  rm -f "$BIN_DIR/bscode"
-  mv -f "$tmp_bin" "$BIN_DIR/bscode"
-  mkdir -p "$HOME/.bs/docs"
-  for doc in CHANGELOG.md COMMANDS.md README.md SECURITY.md CREDITS.md; do
-    [ -f "$here/$doc" ] && cp "$here/$doc" "$HOME/.bs/docs/$doc"
-  done
+  sign_and_install "$bin" "$here"
   cleanup_legacy_node
   say "installed local build: $GOT_V ($(ls -lh "$BIN_DIR/bscode" | awk '{print $5}'))"
   exit 0
@@ -72,20 +98,21 @@ fi
 
 if [ -n "$ASSETS" ]; then
   [ -f "$ASSETS/SHA256SUMS" ] || die "$ASSETS has no SHA256SUMS"
-  name="$(awk -v p="-$PLATFORM.tar.gz" 'index($2, p) {print $2}' "$ASSETS/SHA256SUMS" | tr -d '*' | head -n1)"
-  [ -n "$name" ] && [ -f "$ASSETS/$name" ] || die "$ASSETS has no release archive for $PLATFORM"
+  name="$(pick_archive "$ASSETS/SHA256SUMS")"
+  valid_archive_name "$name" && [ -f "$ASSETS/$name" ] || die "$ASSETS has no valid release archive for $PLATFORM"
   say "using local release assets in $ASSETS ($name)"
   cp "$ASSETS/SHA256SUMS" "$ASSETS/$name" "$TMP/"
 elif command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
   if [ "$VERSION" = latest ]; then TAG="$(gh release view -R "$REPO" --json tagName -q .tagName)"; else TAG="v${VERSION#v}"; fi
   gh release download "$TAG" -R "$REPO" -p "bscode-*-$PLATFORM.tar.gz" -p SHA256SUMS -D "$TMP" --clobber
   name="$(ls "$TMP"/bscode-*-"$PLATFORM".tar.gz | xargs -n1 basename | head -n1)"
+  valid_archive_name "$name" || die "downloaded archive name invalid: $name"
 else
   if [ "$VERSION" = latest ]; then base="https://github.com/$REPO/releases/latest/download"; else base="https://github.com/$REPO/releases/download/v${VERSION#v}"; fi
-  curl -fsSL "$base/SHA256SUMS" -o "$TMP/SHA256SUMS" || die "could not download from $base"
-  name="$(awk -v p="-$PLATFORM.tar.gz" 'index($2, p) {print $2}' "$TMP/SHA256SUMS" | tr -d '*' | head -n1)"
-  [ -n "$name" ] || die "no binary archive for $PLATFORM in $base/SHA256SUMS"
-  curl -fsSL "$base/$name" -o "$TMP/$name"
+  dl_url "$base/SHA256SUMS" "$TMP/SHA256SUMS" || die "could not download from $base"
+  name="$(pick_archive "$TMP/SHA256SUMS")"
+  valid_archive_name "$name" || die "no valid binary archive for $PLATFORM in $base/SHA256SUMS"
+  dl_url "$base/$name" "$TMP/$name"
 fi
 
 WANT="$(awk -v n="$name" '{f=$2; sub(/^\*/,"",f); if (f==n) print $1}' "$TMP/SHA256SUMS")"
@@ -96,13 +123,8 @@ say "verified $name sha256 $GOT"
 
 mkdir -p "$TMP/unpack"
 tar -xzf "$TMP/$name" -C "$TMP/unpack"
-[ -x "$TMP/unpack/bscode" ] || die "archive $name has no executable bscode binary"
+[ -f "$TMP/unpack/bscode" ] && [ ! -L "$TMP/unpack/bscode" ] && [ -x "$TMP/unpack/bscode" ] || die "archive $name has no regular executable bscode binary"
 
-tmp_bin="$BIN_DIR/.bscode-new-$$"
-cp "$TMP/unpack/bscode" "$tmp_bin"
-chmod 755 "$tmp_bin"
-GOT_V="$(BSCODE_NO_UPDATE_CHECK=1 "$tmp_bin" --version)" || { rm -f "$tmp_bin"; die "smoke test failed"; }
-rm -f "$BIN_DIR/bscode"
-mv -f "$tmp_bin" "$BIN_DIR/bscode"
+sign_and_install "$TMP/unpack/bscode" "$TMP/unpack"
 cleanup_legacy_node
 say "installed: $GOT_V ($BIN_DIR/bscode · $(ls -lh "$BIN_DIR/bscode" | awk '{print $5}'))"

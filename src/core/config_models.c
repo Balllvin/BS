@@ -28,7 +28,7 @@ void split_model_target(const char *spec, const char *default_prov, char *out_pr
         char p[64]; size_t pl = (size_t)(col - spec); memcpy(p, spec, pl); p[pl] = '\0'; const char *m = col + 1;
         bool known = !strcmp(p, "openrouter") || !strcmp(p, dp) || find_preset(p);
         bool tag = bs_cfg_in3(m, "free", "nitro", "floor") || bs_cfg_in3(m, "exacto", "online", "latest") || (isdigit((unsigned char)m[0]) && strchr(m, 'b'));
-        if (known || (!tag && strcmp(dp, "ollama") && strcmp(dp, "lmstudio"))) { if (out_prov && pcap) snprintf(out_prov, pcap, "%s", p); if (out_model && mcap) snprintf(out_model, mcap, "%s", m); return; }
+        if (known || (!tag && !strcmp(dp, "openrouter"))) { if (out_prov && pcap) snprintf(out_prov, pcap, "%s", p); if (out_model && mcap) snprintf(out_model, mcap, "%s", m); return; }
     }
     if (out_prov && pcap) snprintf(out_prov, pcap, "%s", dp);
     if (out_model && mcap) snprintf(out_model, mcap, "%s", spec ? spec : "");
@@ -40,7 +40,8 @@ static void catalog_id_into(const char *id, char *out, size_t cap) {
 void wire_model_id(const char *provider, const char *model, const char *variant, char *out, size_t cap) {
     if (!out || !cap) return; else if (!model || !*model) { out[0] = '\0'; return; }
     char cid[256], v[16]; catalog_id_into(model, cid, sizeof(cid)); bs_cfg_lower_trim(variant, v, sizeof(v));
-    if (!provider || strcmp(provider, "openrouter") || !v[0] || strcmp(cid, model) || ends_with(cid, ":free") || !bs_cfg_in3(v, "nitro", "floor", "exacto")) snprintf(out, cap, "%s", model);
+    const char *lc = strrchr(cid, ':'), *ls = strrchr(cid, '/');
+    if (!provider || strcmp(provider, "openrouter") || !v[0] || strcmp(cid, model) || (lc && (!ls || lc > ls)) || !bs_cfg_in3(v, "nitro", "floor", "exacto")) snprintf(out, cap, "%s", model);
     else snprintf(out, cap, "%s:%s", model, v);
 }
 static const char *strip_local_prefix(const char *id) {
@@ -63,7 +64,7 @@ void display_model_id(const BsConfig *cfg, const char *provider, const char *mod
     }
     wire_model_id(provider, model, variant, out, cap);
 }
-static bool match_localhost_provider_model(const ProviderConfig *pc, const char *raw_spec, const char *base,
+static bool match_localhost_provider_model(const BsConfig *cfg, const ProviderConfig *pc, const char *raw_spec, const char *base,
                                            char *out_prov, size_t pcap, char *out_model, size_t mcap) {
     if (!pc || !pc->name) return false;
     for (size_t j = 0; j < pc->n_models; j++) {
@@ -72,6 +73,15 @@ static bool match_localhost_provider_model(const ProviderConfig *pc, const char 
         if ((raw_spec && !strcmp(m, raw_spec)) || !strcmp(strip_local_prefix(m), base) || !strcasecmp(strip_local_prefix(m), base)) {
             if (out_prov && pcap) snprintf(out_prov, pcap, "%s", pc->name);
             if (out_model && mcap) snprintf(out_model, mcap, "%s", m);
+            return true;
+        }
+    }
+    char broot[192]; bs_model_base_root(cfg, pc->name, base, broot, sizeof(broot));
+    if (broot[0] && strcmp(broot, base) != 0) for (size_t j = 0; j < pc->n_models; j++) {
+        const char *m = pc->models[j]; if (!m || !*m) continue;
+        if (!strcasecmp(strip_local_prefix(m), broot)) {
+            if (out_prov && pcap) snprintf(out_prov, pcap, "%s", pc->name);
+            if (out_model && mcap) snprintf(out_model, mcap, "%s%s", m, base + strlen(broot));
             return true;
         }
     }
@@ -85,7 +95,7 @@ bool resolve_localhost_model_alias(const BsConfig *cfg, const char *spec, char *
         const char *rest = col + 1;
         if (!is_localhost_provider(cfg, prov) || strncasecmp(rest, "balllvin/", 9) != 0 || !rest[9]) return false;
         const ProviderConfig *pc = config_find_provider(cfg, prov);
-        if (match_localhost_provider_model(pc, rest, rest + 9, out_prov, pcap, out_model, mcap)) return true;
+        if (match_localhost_provider_model(cfg, pc, rest, rest + 9, out_prov, pcap, out_model, mcap)) return true;
         if (out_prov && pcap) snprintf(out_prov, pcap, "%s", pc->name);
         if (out_model && mcap) snprintf(out_model, mcap, "%s", rest + 9);
         return true;
@@ -94,12 +104,12 @@ bool resolve_localhost_model_alias(const BsConfig *cfg, const char *spec, char *
     const char *base = spec + 9;
     if (cfg->provider && is_localhost_provider(cfg, cfg->provider)) {
         const ProviderConfig *pc = config_find_provider(cfg, cfg->provider);
-        if (match_localhost_provider_model(pc, spec, base, out_prov, pcap, out_model, mcap)) return true;
+        if (match_localhost_provider_model(cfg, pc, spec, base, out_prov, pcap, out_model, mcap)) return true;
     }
     for (size_t i = 0; i < cfg->n_providers; i++) {
         const ProviderConfig *pc = &cfg->providers[i];
         if (!is_localhost_provider(cfg, pc->name)) continue;
-        if (match_localhost_provider_model(pc, spec, base, out_prov, pcap, out_model, mcap)) return true;
+        if (match_localhost_provider_model(cfg, pc, spec, base, out_prov, pcap, out_model, mcap)) return true;
     }
     return false;
 }
@@ -137,7 +147,7 @@ static void ensure_or_cache_locked(void) {
             if (arr && arr->kind == J_ARR) {
                 for (size_t i = 0; i < g_or_n; i++) free(g_or[i].id);
                 free(g_or); g_or = (OrModelEntry *)calloc(arr->u.arr.len ? arr->u.arr.len : 1, sizeof(OrModelEntry)); g_or_n = 0;
-                for (size_t i = 0; i < arr->u.arr.len; i++) {
+                if (g_or) for (size_t i = 0; i < arr->u.arr.len; i++) {
                     const Json *it = arr->u.arr.items[i]; const char *id = json_str(it, "id", NULL); if (!id) continue;
                     OrModelEntry *e = &g_or[g_or_n++]; e->id = bs_strdup(id); e->ctx = (size_t)json_i64(it, "context", 0); e->vision = json_bool(it, "vision", false); e->pdf = json_bool(it, "pdf", false); e->free = json_bool(it, "free", false);
                     const Json *rf = json_get(it, "reasoning"), *ro = json_get(rf, "reasoning"); if (!ro && rf && rf->kind == J_OBJ) ro = rf;
@@ -201,17 +211,22 @@ static bool probe_local_model_caps(const BsConfig *cfg, const char *provider, co
     }
     pthread_mutex_unlock(&g_loc_mu);
 
-    char murl[544]; snprintf(murl, sizeof(murl), "%s/models", base);
+    char murl[544], auth[1024]; snprintf(murl, sizeof(murl), "%s/models", base);
+    char *lkey = get_api_key(cfg, provider); size_t nh = 0;
+    HttpHeader *hdrs = (HttpHeader *)calloc(1 + (pc ? pc->n_headers : 0), sizeof(HttpHeader));
+    if (hdrs) { if (lkey && *lkey) { snprintf(auth, sizeof(auth), "Bearer %s", lkey); hdrs[nh++] = (HttpHeader){ "Authorization", auth }; } for (size_t i = 0; pc && i < pc->n_headers; i++) hdrs[nh++] = pc->headers[i]; }
     HttpResponse resp; memset(&resp, 0, sizeof(resp));
     LocalModelCap *parsed = NULL; size_t nparsed = 0;
-    if (http_request("GET", murl, NULL, 0, NULL, 0, NULL, 300, &resp) == 0 && resp.status >= 200 && resp.status < 300 && resp.body.data && resp.body.len) {
+    int hrc = http_request("GET", murl, hdrs, nh, NULL, 0, NULL, 300, &resp);
+    free(hdrs); free(lkey);
+    if (hrc == 0 && resp.status >= 200 && resp.status < 300 && resp.body.data && resp.body.len) {
         Arena a; arena_init(&a, 8192);
         Json *doc = json_parse(&a, resp.body.data, resp.body.len, NULL, 0);
         const Json *arr = json_get(doc, "data");
         if (!arr || arr->kind != J_ARR) arr = json_get(doc, "models");
         if (arr && arr->kind == J_ARR && arr->u.arr.len > 0) {
             parsed = (LocalModelCap *)calloc(arr->u.arr.len, sizeof(LocalModelCap));
-            for (size_t i = 0; i < arr->u.arr.len; i++) {
+            if (parsed) for (size_t i = 0; i < arr->u.arr.len; i++) {
                 const Json *it = arr->u.arr.items[i];
                 const char *id = json_str(it, "id", NULL);
                 if (!id || !*id) id = json_str(it, "name", NULL);
@@ -261,55 +276,60 @@ static bool probe_local_model_caps(const BsConfig *cfg, const char *provider, co
     pthread_mutex_unlock(&g_loc_mu);
     return hit;
 }
+static bool model_base_fb(const BsConfig *cfg, const char *provider, const char *model, char root[192]) {
+    bs_model_base_root(cfg, provider, model, root, 192);
+    return root[0] && model && strcmp(root, model) != 0;
+}
 bool resolve_local_wire_model(const BsConfig *cfg, const char *provider, const char *model, char *out, size_t cap) {
     if (!out || !cap) return false;
     LocalModelCap lc;
-    if (!probe_local_model_caps(cfg, provider, model, &lc) || !lc.id[0]) return false;
-    snprintf(out, cap, "%s", lc.id);
-    return true;
+    if (probe_local_model_caps(cfg, provider, model, &lc) && lc.id[0]) { snprintf(out, cap, "%s", lc.id); return true; }
+    char root[192], lc_root[192];
+    if (model_base_fb(cfg, provider, model, root) && probe_local_model_caps(cfg, provider, root, &lc) && lc.id[0]) {
+        bs_model_base_root(cfg, provider, lc.id, lc_root, sizeof(lc_root));
+        if (!strcmp(lc_root, lc.id)) { snprintf(out, cap, "%s%s", lc.id, model + strlen(root)); return true; }
+    }
+    return false;
 }
 
 size_t context_window_for(const BsConfig *cfg, const char *provider, const char *model) {
-    if (!model) return 262144; else { int64_t cw = prov_raw_i64(cfg, provider, "contextWindows", model); if (cw > 0) return (size_t)cw; }
+    if (!model) return 262144;
+    int64_t cw = prov_raw_i64(cfg, provider, "contextWindows", model); if (cw > 0) return (size_t)cw;
     if (!provider || !strcmp(provider, "openrouter")) { char cid[256]; catalog_id_into(model, cid, sizeof(cid)); pthread_mutex_lock(&g_or_mu); const OrModelEntry *oe = find_or_cached_locked(cid); size_t c = oe ? oe->ctx : 0; pthread_mutex_unlock(&g_or_mu); if (c > 0) return c; else { const CuratedModel *cm = find_curated(cid); if (cm) return cm->ctx; } }
     LocalModelCap lc;
     if (probe_local_model_caps(cfg, provider, model, &lc) && lc.ctx > 0) return lc.ctx;
+    char root[192]; if (model_base_fb(cfg, provider, model, root)) return context_window_for(cfg, provider, root);
     return 262144;
 }
 size_t max_tokens_for(const BsConfig *cfg, const char *provider, const char *model) {
-    if (!model) return 32768; else { int64_t mt = prov_raw_i64(cfg, provider, "maxTokens", model); if (mt > 0) return (size_t)mt; }
+    if (!model) return 32768;
+    int64_t mt = prov_raw_i64(cfg, provider, "maxTokens", model); if (mt > 0) return (size_t)mt;
     if (!provider || !strcmp(provider, "openrouter")) { char cid[256]; catalog_id_into(model, cid, sizeof(cid)); const CuratedModel *cm = find_curated(cid); if (cm) return cm->max_tok; }
+    char root[192]; if (model_base_fb(cfg, provider, model, root)) return max_tokens_for(cfg, provider, root);
     return 32768;
 }
 bool model_supports_vision(const BsConfig *cfg, const char *provider, const char *model) {
     if (!model) return false;
     if (!provider || !strcmp(provider, "openrouter")) { char cid[256]; catalog_id_into(model, cid, sizeof(cid)); pthread_mutex_lock(&g_or_mu); const OrModelEntry *oe = find_or_cached_locked(cid); bool hit = oe != NULL, vis = oe ? oe->vision : false; pthread_mutex_unlock(&g_or_mu); if (hit) return vis; else { const CuratedModel *cm = find_curated(cid); return cm ? cm->vision : false; } }
-    Arena a; arena_init(&a, 2048);
-    Json *pj = parse_prov_raw(&a, cfg, provider);
-    bool res = json_arr_has_str(json_get(pj, "vision"), model) ||
-               json_arr_has_str(json_get(json_get(pj, "inputModalities"), model), "image");
-    arena_free(&a);
-    if (res) return true;
-    LocalModelCap lc;
-    return probe_local_model_caps(cfg, provider, model, &lc) && lc.vision;
+    Arena a; arena_init(&a, 2048); Json *pj = parse_prov_raw(&a, cfg, provider);
+    bool res = json_arr_has_str(json_get(pj, "vision"), model) || json_arr_has_str(json_get(json_get(pj, "inputModalities"), model), "image");
+    arena_free(&a); if (res) return true;
+    LocalModelCap lc; if (probe_local_model_caps(cfg, provider, model, &lc) && lc.vision) return true;
+    char root[192]; return model_base_fb(cfg, provider, model, root) && model_supports_vision(cfg, provider, root);
 }
 bool model_supports_pdf(const BsConfig *cfg, const char *provider, const char *model) {
     if (!model) return false;
     if (!provider || !strcmp(provider, "openrouter")) {
         char cid[256]; catalog_id_into(model, cid, sizeof(cid));
-        pthread_mutex_lock(&g_or_mu); const OrModelEntry *oe = find_or_cached_locked(cid);
-        bool pdf = oe ? oe->pdf : false;
-        pthread_mutex_unlock(&g_or_mu);
+        pthread_mutex_lock(&g_or_mu); const OrModelEntry *oe = find_or_cached_locked(cid); bool pdf = oe ? oe->pdf : false; pthread_mutex_unlock(&g_or_mu);
         return pdf;
     }
-    Arena a; arena_init(&a, 2048);
-    Json *pj = parse_prov_raw(&a, cfg, provider);
+    Arena a; arena_init(&a, 2048); Json *pj = parse_prov_raw(&a, cfg, provider);
     const Json *im = json_get(json_get(pj, "inputModalities"), model);
     bool res = json_arr_has_str(json_get(pj, "pdf"), model) || json_arr_has_str(im, "pdf") || json_arr_has_str(im, "file");
-    arena_free(&a);
-    if (res) return true;
-    LocalModelCap lc;
-    return probe_local_model_caps(cfg, provider, model, &lc) && lc.pdf;
+    arena_free(&a); if (res) return true;
+    LocalModelCap lc; if (probe_local_model_caps(cfg, provider, model, &lc) && lc.pdf) return true;
+    char root[192]; return model_base_fb(cfg, provider, model, root) && model_supports_pdf(cfg, provider, root);
 }
 size_t model_reasoning_levels(const BsConfig *cfg, const char *provider, const char *model, char out[][16], size_t max_out) {
     if (!model || !out || !max_out) return 0;
@@ -333,17 +353,14 @@ size_t model_reasoning_levels(const BsConfig *cfg, const char *provider, const c
     arena_free(&a);
     LocalModelCap lc;
     if (probe_local_model_caps(cfg, provider, model, &lc)) {
-        for (size_t i = 0; i < 8; i++) {
-            for (size_t j = 0; j < lc.n_levels; j++)
-                if (!strcmp(lc.levels[j], bs_cfg_efforts[i])) { has_eff[i] = true; break; }
-        }
+        for (size_t i = 0; i < 8; i++) for (size_t j = 0; j < lc.n_levels; j++) if (!strcmp(lc.levels[j], bs_cfg_efforts[i])) { has_eff[i] = true; break; }
     }
-    for (size_t i = 0; i < 8 && n < max_out; i++)
-        if (has_eff[i]) snprintf(out[n++], 16, "%s", bs_cfg_efforts[i]);
+    for (size_t i = 0; i < 8 && n < max_out; i++) if (has_eff[i]) snprintf(out[n++], 16, "%s", bs_cfg_efforts[i]);
+    char root[192]; if (!n && model_base_fb(cfg, provider, model, root)) return model_reasoning_levels(cfg, provider, root, out, max_out);
     return n;
 }
 int fetch_openrouter_models(const char *key, bool free_only, bool vision_only, Buf *out_json) {
-    char auth[512]; HttpHeader hdrs[1]; size_t nh = 0;
+    char auth[1024]; HttpHeader hdrs[1]; size_t nh = 0;
     if (key && *key) { snprintf(auth, sizeof(auth), "Bearer %s", key); hdrs[0].name = "Authorization"; hdrs[0].value = auth; nh = 1; }
     HttpResponse resp; memset(&resp, 0, sizeof(resp));
     if (http_request("GET", BS_OPENROUTER_BASE "/models", hdrs, nh, NULL, 0, NULL, 10000, &resp) != 0 || resp.status < 200 || resp.status >= 300) { http_response_free(&resp); return -1; }

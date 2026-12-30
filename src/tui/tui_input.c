@@ -168,7 +168,8 @@ static void handle_mouse_click(TuiState *t, int mx, int my) {
     if (my == 1) {
         if (t->bar_dash_x0 > 0 && mx >= t->bar_dash_x0 && mx <= t->bar_dash_x1) { if (t->modal.type != MODAL_APPROVAL) tui_toggle_dashboard(t); return; }
         if (t->modal.type == MODAL_NONE) {
-            if (t->bar_mode_x0 > 0 && mx >= t->bar_mode_x0 && mx <= t->bar_mode_x1) tui_cycle_mode(t);
+            if (t->bar_harness_x0 > 0 && mx >= t->bar_harness_x0 && mx <= t->bar_harness_x1) tui_exec_slash_command(t, "/harness");
+            else if (t->bar_mode_x0 > 0 && mx >= t->bar_mode_x0 && mx <= t->bar_mode_x1) tui_cycle_mode(t);
             else if (t->bar_model_x0 > 0 && mx >= t->bar_model_x0 && mx <= t->bar_model_x1) tui_exec_slash_command(t, "/model");
         }
         return;
@@ -455,7 +456,7 @@ bool tui_parse_next_key(const unsigned char *buf, size_t *pos, size_t len, KeyEv
                 if (*pos + 3 < len && buf[*pos + 2] == '<') {
                     size_t j = *pos + 3; while (j < len && buf[j] != 'M' && buf[j] != 'm') j++;
                     if (j >= len) return false;
-                    int mb = 0, mx = 1, my = 1; sscanf((const char *)buf + *pos + 3, "%d;%d;%d", &mb, &mx, &my);
+                    int mb = 0, mx = 1, my = 1; if (sscanf((const char *)buf + *pos + 3, "%d;%d;%d", &mb, &mx, &my) != 3) { *pos = j + 1; continue; }
                     *pos = j + 1; ev->mx = mx; ev->my = my;
                     if (mb == 64) ev->code = K_MW_UP; else if (mb == 65) ev->code = K_MW_DN;
                     else if ((mb & 32) && (mb & 3) == 0 && buf[j] == 'M') ev->code = K_M_DRAG;

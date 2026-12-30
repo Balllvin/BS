@@ -148,12 +148,15 @@ static void tui_agent_ev_cb(const AgentUiEvent *ev, void *ctx) {
     push_uiev_evq(cev, &q, 'E');
 }
 
+static void cond_wait_100ms(pthread_cond_t *cv, pthread_mutex_t *mu) {
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_nsec += 100000000L; if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; } (void)pthread_cond_timedwait(cv, mu, &ts);
+}
 static ApprovalDecision tui_approve_cb(const ApprovalRequest *req, void *ctx) {
     TuiChatEvq *cev = (TuiChatEvq *)ctx; TuiState *t = cev ? cev->owner : NULL;
     if (!t || !__atomic_load_n(&t->running, __ATOMIC_ACQUIRE) || __atomic_load_n(&cev->cancel_flag, __ATOMIC_ACQUIRE)) return APPROVE_DENY;
     pthread_mutex_lock(&t->mu);
     while (t->app_waiting && __atomic_load_n(&t->running, __ATOMIC_ACQUIRE) && !__atomic_load_n(&cev->cancel_flag, __ATOMIC_ACQUIRE))
-        pthread_cond_wait(&t->app_cv, &t->mu);
+        cond_wait_100ms(&t->app_cv, &t->mu);
     if (!__atomic_load_n(&t->running, __ATOMIC_ACQUIRE) || __atomic_load_n(&cev->cancel_flag, __ATOMIC_ACQUIRE)) { pthread_mutex_unlock(&t->mu); return APPROVE_DENY; }
     snprintf(t->app_req_tool, sizeof(t->app_req_tool), "%s", req && req->tool ? req->tool : "tool");
     snprintf(t->app_req_sum, sizeof(t->app_req_sum), "%s", req && req->summary ? req->summary : "");
@@ -161,7 +164,7 @@ static ApprovalDecision tui_approve_cb(const ApprovalRequest *req, void *ctx) {
     t->app_req = (ApprovalRequest){ t->app_req_tool, t->app_req_sum, t->app_req_det, req ? req->is_network : false, req ? req->is_escalation : false };
     t->app_ev = cev; t->app_resolved = false; t->app_waiting = true;
     if (t->ev_pipe[1] >= 0) { char b = 'A'; ssize_t w = write(t->ev_pipe[1], &b, 1); (void)w; }
-    while (!t->app_resolved && __atomic_load_n(&t->running, __ATOMIC_ACQUIRE) && !__atomic_load_n(&cev->cancel_flag, __ATOMIC_ACQUIRE)) pthread_cond_wait(&t->app_cv, &t->mu);
+    while (!t->app_resolved && __atomic_load_n(&t->running, __ATOMIC_ACQUIRE) && !__atomic_load_n(&cev->cancel_flag, __ATOMIC_ACQUIRE)) cond_wait_100ms(&t->app_cv, &t->mu);
     ApprovalDecision d = t->app_resolved ? t->app_dec : APPROVE_DENY;
     t->app_waiting = false; t->app_ev = NULL; pthread_cond_broadcast(&t->app_cv);
     pthread_mutex_unlock(&t->mu);
@@ -377,7 +380,7 @@ int tui_run(AgentSession *s, const char *initial_prompt, const ImageAttachment *
     if (!s) return -1;
     TuiState t; memset(&t, 0, sizeof(t));
     t.s = s; t.alt_screen = !no_alt_screen; t.mouse_on = !no_mouse; t.ascii_only = ascii_only;
-    g_sig_quit = 0; t.running = true; t.expand_thinking = true;
+    g_sig_quit = 0; t.running = true; t.expand_thinking = false;
     t.sel_entry = -1; t.active_subagent = -1; t.sub_follow = true; t.hist_idx = -1; t.desired_col = -1; t.editing_queue_idx = -1; t.send_on_idle = -1; t.psel_anchor = -1; signal(SIGPIPE, SIG_IGN);
     s->ev_cb = tui_agent_ev_cb; s->tctx.approve_cb = tui_approve_cb; s->tctx.approve_ctx = t.active_ev;
     tui_bind_active_ev(&t);

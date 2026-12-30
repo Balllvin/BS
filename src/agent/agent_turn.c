@@ -4,7 +4,7 @@ void builtin_tool_ptc_sdk(const ToolContext *ctx, bool inc_sub, bool (*allow_fn)
 static bool allow_sdk_tool(const void *p, const char *n) { return bs_agent_tool_allowed((const AgentSession *)p, n); }
 typedef struct { char prov[64], model[160], base[512], pin[65], tok[128]; } RunRoute;
 static void sync_route_bufs(const AgentSession *s, RunRoute *r, bool full) {
-    if (full) { snprintf(r->prov, sizeof(r->prov), "%s", s->provider); snprintf(r->model, sizeof(r->model), "%s", s->model); }
+    if (full) { snprintf(r->prov, sizeof(r->prov), "%s", s->provider); snprintf(r->model, sizeof(r->model), "%.159s", s->effective_model[0] ? s->effective_model : s->model); }
     snprintf(r->base, sizeof(r->base), "%s", s->active_base_url); snprintf(r->pin, sizeof(r->pin), "%s", s->active_pin); snprintf(r->tok, sizeof(r->tok), "%s", s->active_token);
 }
 static void build_system_prompt(const AgentSession *s, Buf *out) {
@@ -119,17 +119,9 @@ static void record_assistant_step(AgentSession *s, size_t turn_num, const char *
     Buf amsg, aev; buf_init(&amsg); buf_init(&aev);
     buf_puts(&amsg, "{\"role\":\"assistant\",\"content\":"); bs_jstr_n(&amsg, resp->text.data ? resp->text.data : "", resp->text.len);
     if (resp->n_tool_calls > 0 && resp->thinking.len > 0) { buf_puts(&amsg, ",\"reasoning_content\":"); bs_jstr_n(&amsg, resp->thinking.data, resp->thinking.len); }
-    if (resp->n_tool_calls > 0) {
-        buf_puts(&amsg, ",\"tool_calls\":[");
-        for (size_t i = 0; i < resp->n_tool_calls; i++) {
-            const char *args = (resp->tool_calls[i].arguments && resp->tool_calls[i].arguments[0]) ? resp->tool_calls[i].arguments : "{}";
-            if (i) buf_push_c(&amsg, ',');
-            buf_puts(&amsg, "{\"id\":"); bs_jstr(&amsg, resp->tool_calls[i].id);
-            buf_puts(&amsg, ",\"type\":\"function\",\"function\":{\"name\":"); bs_jstr(&amsg, resp->tool_calls[i].name);
-            buf_puts(&amsg, ",\"arguments\":"); bs_jstr(&amsg, args); buf_puts(&amsg, "}}");
-        }
-        buf_push_c(&amsg, ']');
-    }
+    if (resp->n_tool_calls > 0) { buf_puts(&amsg, ",\"tool_calls\":[");
+        for (size_t i = 0; i < resp->n_tool_calls; i++) { const char *args = (resp->tool_calls[i].arguments && resp->tool_calls[i].arguments[0]) ? resp->tool_calls[i].arguments : "{}"; if (i) buf_push_c(&amsg, ','); buf_puts(&amsg, "{\"id\":"); bs_jstr(&amsg, resp->tool_calls[i].id); buf_puts(&amsg, ",\"type\":\"function\",\"function\":{\"name\":"); bs_jstr(&amsg, resp->tool_calls[i].name); buf_puts(&amsg, ",\"arguments\":"); bs_jstr(&amsg, args); buf_puts(&amsg, "}}"); }
+        buf_push_c(&amsg, ']'); }
     buf_push_c(&amsg, '}'); bs_agent_history_push_take(s, &amsg);
     buf_printf(&aev, "{\"turn\":%zu,\"message\":{\"role\":\"assistant\",\"source\":{\"model\":", turn_num);
     bs_jstr(&aev, run_model); buf_puts(&aev, "},\"content\":[");
@@ -166,18 +158,20 @@ static int run_llm_step(AgentSession *s, RunRoute *r, const char *sys_prompt, co
                                  sys_prompt, s->history, s->n_history, tools_json, s->effort, s->variant, s->tctx.cancel_flag, on_llm_delta, s, s->tctx.subagent_depth > 0, resp);
     if (lrc == 0 || bs_agent_is_cancelled(s) || !is_fallback_err(resp->err_code)) { bs_agent_slot_release(gslot); return lrc; }
     for (size_t fi = 0; fi < s->cfg.n_fallback_models && !bs_agent_is_cancelled(s); fi++) {
-        RunRoute fr = {0};
+        RunRoute fr = {0}; void *ftm = NULL; char fvia[32] = "";
         split_model_target(s->cfg.fallback_models[fi], r->prov, fr.prov, sizeof(fr.prov), fr.model, sizeof(fr.model));
-        base_url_for_provider(&s->cfg, fr.prov, fr.base, sizeof(fr.base));
+        const ProviderConfig *fpc = config_find_provider(&s->cfg, fr.prov);
+        if (!strcmp(fr.prov, r->prov)) { snprintf(fr.base, sizeof(fr.base), "%s", r->base); snprintf(fr.pin, sizeof(fr.pin), "%s", r->pin); snprintf(fr.tok, sizeof(fr.tok), "%s", r->tok); }
+        else if (!strcmp(fr.prov, s->provider)) sync_route_bufs(s, &fr, false);
+        else if (fpc && fpc->has_tunnel) ftm = tunnel_mgr_open(&s->cfg, fr.prov, fr.base, sizeof(fr.base), fr.pin, sizeof(fr.pin), fr.tok, sizeof(fr.tok), fvia, sizeof(fvia));
+        if (!fr.base[0]) base_url_for_provider(&s->cfg, fr.prov, fr.base, sizeof(fr.base));
         bool need_slot = s->cfg.max_total_agents > 0 && bs_route_uses_local_slot(&s->cfg, fr.prov, fr.base);
         if (!need_slot && gslot >= 0) { bs_agent_slot_release(gslot); gslot = -2; }
-        else if (need_slot && gslot < 0) { gslot = bs_agent_slot_acquire(s->cfg.max_total_agents, s->tctx.cancel_flag); if (gslot == -1) break; }
-        char *fk = get_api_key(&s->cfg, fr.prov); const ProviderConfig *fpc = config_find_provider(&s->cfg, fr.prov);
-        ChatResponse fresp;
-        int frc = llm_stream_chat_ex(&s->cfg, fr.prov, fr.model, fr.base, fk, (fpc && fpc->api) ? fpc->api : provider_preset_api(fr.prov),
-                                     NULL, sys_prompt, s->history, s->n_history, tools_json, s->effort, s->variant, s->tctx.cancel_flag, on_llm_delta, s, s->tctx.subagent_depth > 0, &fresp);
-        free(fk);
-        if (frc == 0 || bs_agent_is_cancelled(s) || fresp.err_code == LLM_INTERRUPTED) { chat_response_free(resp); *resp = fresp; lrc = frc; if (frc == 0) *r = fr; break; }
+        else if (need_slot && gslot < 0) { gslot = bs_agent_slot_acquire(s->cfg.max_total_agents, s->tctx.cancel_flag); if (gslot == -1) { tunnel_mgr_close(ftm); break; } }
+        char *fk = (fr.pin[0] && fr.tok[0]) ? NULL : get_api_key(&s->cfg, fr.prov); ChatResponse fresp;
+        int frc = llm_stream_chat_ex(&s->cfg, fr.prov, fr.model, fr.base, fk ? fk : fr.tok, (fpc && fpc->api) ? fpc->api : provider_preset_api(fr.prov), fr.pin[0] ? fr.pin : NULL, sys_prompt, s->history, s->n_history, tools_json, s->effort, s->variant, s->tctx.cancel_flag, on_llm_delta, s, s->tctx.subagent_depth > 0, &fresp);
+        free(fk); tunnel_mgr_close(ftm);
+        if (frc == 0 || bs_agent_is_cancelled(s) || fresp.err_code == LLM_INTERRUPTED) { chat_response_free(resp); *resp = fresp; lrc = frc; if (frc == 0 && !ftm) *r = fr; break; }
         chat_response_free(&fresp);
     }
     bs_agent_slot_release(gslot);
@@ -223,19 +217,29 @@ static void *ro_worker(void *vctx) {
 static void run_ro_parallel_batch(AgentSession *s, const ChatResponse *resp, size_t start, size_t rlen,
                                   ToolSlot *slots, const RunRoute *r, char *pending_shot, size_t shot_cap) {
     RoTask *tasks = (RoTask *)calloc(rlen, sizeof(RoTask)); if (!tasks) abort();
+    size_t base_sa = s->tctx.n_session_allows;
     for (size_t k = 0; k < rlen; k++) {
         const ToolCall *tc = &resp->tool_calls[start + k];
         tasks[k].tc = tc; tasks[k].lctx = s->tctx; tasks[k].lctx.last_screenshot[0] = '\0'; tasks[k].out = &slots[start + k].out;
+        tasks[k].lctx.session_allows = base_sa ? (char **)calloc(base_sa, sizeof(char *)) : NULL;
+        tasks[k].lctx.n_session_allows = tasks[k].lctx.session_allows ? base_sa : 0;
+        for (size_t j = 0; j < tasks[k].lctx.n_session_allows; j++) tasks[k].lctx.session_allows[j] = bs_strdup(s->tctx.session_allows[j]);
         bs_agent_emit_ev(s, "tool_start", tc->arguments, tc->name, NULL, true);
     }
     RoBatch batch = { .tasks = tasks, .count = rlen, .next = 0 }; pthread_mutex_init(&batch.mu, NULL);
     size_t nw = rlen < 4 ? rlen : 4, spawned = 0; pthread_t ths[4];
     for (size_t w = 0; w < nw; w++) if (pthread_create(&ths[spawned], NULL, ro_worker, &batch) == 0) spawned++;
     if (spawned == 0) ro_worker(&batch); else for (size_t w = 0; w < spawned; w++) pthread_join(ths[w], NULL);
-    pthread_mutex_destroy(&batch.mu);
-    bool vis = model_supports_vision(&s->cfg, r->prov, r->model);
+    pthread_mutex_destroy(&batch.mu); bool vis = model_supports_vision(&s->cfg, r->prov, r->model);
     for (size_t k = 0; k < rlen; k++) {
-        if (tasks[k].declined) s->any_declined = true;
+        for (size_t j = base_sa; j < tasks[k].lctx.n_session_allows; j++) {
+            char *rule = tasks[k].lctx.session_allows[j]; bool dup = false;
+            for (size_t m = 0; rule && m < s->tctx.n_session_allows; m++) if (!strcmp(s->tctx.session_allows[m], rule)) { dup = true; break; }
+            if (rule && !dup) { char **na = (char **)realloc(s->tctx.session_allows, (s->tctx.n_session_allows + 1) * sizeof(char *)); if (na) { s->tctx.session_allows = na; s->tctx.session_allows[s->tctx.n_session_allows++] = rule; rule = NULL; } }
+            free(rule);
+        }
+        for (size_t j = 0; j < base_sa && j < tasks[k].lctx.n_session_allows; j++) free(tasks[k].lctx.session_allows[j]);
+        free(tasks[k].lctx.session_allows); if (tasks[k].declined) s->any_declined = true;
         if (tasks[k].lctx.last_screenshot[0] && !strcmp(tasks[k].tc->name, "read") && vis) snprintf(pending_shot, shot_cap, "%s", tasks[k].lctx.last_screenshot);
         slots[start + k].rc = tasks[k].rc; bs_agent_emit_ev(s, "tool_end", tasks[k].out->data, tasks[k].tc->name, NULL, tasks[k].rc == 0);
     }
@@ -314,41 +318,29 @@ static void execute_tool_calls(AgentSession *s, const ChatResponse *resp, const 
     }
     free(slots); free(sub_reqs);
 }
-int agent_run_turn(AgentSession *s, const char *prompt, const ImageAttachment *imgs, size_t n_imgs, Buf *out_final, LlmErrorCode *out_code) {
+int bs_native_run_turn(AgentSession *s, const char *prompt, const ImageAttachment *imgs, size_t n_imgs, Buf *out_final, LlmErrorCode *out_code) {
     if (out_code) *out_code = LLM_OK;
-    if (!s || !prompt) return -1;
+    if (!s || !prompt) { return -1; }
     s->last_err[0] = '\0';
-    if (bs_agent_is_cancelled(s)) { if (out_code) { *out_code = LLM_INTERRUPTED; } snprintf(s->last_err, sizeof(s->last_err), "interrupted"); return -1; }
-    RunRoute r = {0}; sync_route_bufs(s, &r, true);
-    bool has_img = false;
-    for (size_t i = 0; i < n_imgs; i++) if (!imgs[i].mime || strcmp(imgs[i].mime, "application/pdf") != 0) has_img = true;
+    if (bs_agent_is_cancelled(s)) { if (out_code) *out_code = LLM_INTERRUPTED; snprintf(s->last_err, sizeof(s->last_err), "interrupted"); return -1; }
+    RunRoute r = {0}; void *vis_tm = NULL; char vvia[32] = ""; bs_harness_cache_ui(s); sync_route_bufs(s, &r, true);
+    bool has_img = false; for (size_t i = 0; i < n_imgs; i++) if (!imgs[i].mime || strcmp(imgs[i].mime, "application/pdf") != 0) has_img = true;
     if (has_img && !model_supports_vision(&s->cfg, r.prov, r.model) && s->cfg.vision_model && s->cfg.vision_model[0]) {
         split_model_target(s->cfg.vision_model, s->provider, r.prov, sizeof(r.prov), r.model, sizeof(r.model));
-        base_url_for_provider(&s->cfg, r.prov, r.base, sizeof(r.base)); r.pin[0] = r.tok[0] = '\0';
+        if (!strcmp(r.prov, s->provider)) sync_route_bufs(s, &r, false);
+        else { r.base[0] = r.pin[0] = r.tok[0] = '\0'; const ProviderConfig *vpc = config_find_provider(&s->cfg, r.prov); if (vpc && vpc->has_tunnel) vis_tm = tunnel_mgr_open(&s->cfg, r.prov, r.base, sizeof(r.base), r.pin, sizeof(r.pin), r.tok, sizeof(r.tok), vvia, sizeof(vvia)); if (!r.base[0]) base_url_for_provider(&s->cfg, r.prov, r.base, sizeof(r.base)); }
     }
     Buf eff_p; buf_init(&eff_p); ImageAttachment *kept_imgs = NULL;
     const ImageAttachment *use_imgs = imgs; size_t use_n_imgs = n_imgs; const char *use_prompt = prompt;
-    if (n_imgs > 0) {
-        bool ok_v = model_supports_vision(&s->cfg, r.prov, r.model), ok_p = model_supports_pdf(&s->cfg, r.prov, r.model);
-        size_t d_img = 0, d_pdf = 0, kept = 0;
+    if (n_imgs > 0) { bool ok_v = model_supports_vision(&s->cfg, r.prov, r.model), ok_p = model_supports_pdf(&s->cfg, r.prov, r.model); size_t d_img = 0, d_pdf = 0, kept = 0;
         for (size_t i = 0; i < n_imgs; i++) { bool is_p = imgs[i].mime && !strcmp(imgs[i].mime, "application/pdf"); if ((is_p && ok_p) || (!is_p && ok_v)) kept++; else if (is_p) d_pdf++; else d_img++; }
-        if (d_img || d_pdf) {
-            const char *kind = (d_img && d_pdf) ? "image/PDF" : (d_pdf ? "PDF" : "image");
-            if (kept == 0 && bs_str_is_blank(prompt, strlen(prompt))) {
-                if (out_code) *out_code = LLM_NO_IMAGE_INPUT;
-                char em[96]; snprintf(em, sizeof(em), "selected model does not support %s input", kind);
-                snprintf(s->last_err, sizeof(s->last_err), "%s", em); bs_agent_emit_ev(s, "error", em, NULL, NULL, false); buf_free(&eff_p); return -1;
-            }
+        if (d_img || d_pdf) { const char *kind = (d_img && d_pdf) ? "image/PDF" : (d_pdf ? "PDF" : "image");
+            if (kept == 0 && bs_str_is_blank(prompt, strlen(prompt))) { if (out_code) *out_code = LLM_NO_IMAGE_INPUT; char em[96]; snprintf(em, sizeof(em), "selected model does not support %s input", kind); snprintf(s->last_err, sizeof(s->last_err), "%s", em); bs_agent_emit_ev(s, "error", em, NULL, NULL, false); buf_free(&eff_p); return -1; }
             if (kept > 0) { kept_imgs = (ImageAttachment *)calloc(kept, sizeof(ImageAttachment)); size_t ki = 0; for (size_t i = 0; i < n_imgs; i++) { bool is_p = imgs[i].mime && !strcmp(imgs[i].mime, "application/pdf"); if ((is_p && ok_p) || (!is_p && ok_v)) kept_imgs[ki++] = imgs[i]; } }
-            use_imgs = kept_imgs; use_n_imgs = kept;
-            char sm[288]; snprintf(sm, sizeof(sm), "note: stripped %zu unsupported %s attachment(s) for %s; continuing with text", d_img + d_pdf, kind, r.model);
-            bs_agent_emit_ev(s, "status", sm, NULL, NULL, true);
-            buf_printf(&eff_p, "[Note: %zu %s attachment(s) omitted because model %s does not support %s input; continue using text and tools.]\n\n%s", d_img + d_pdf, kind, r.model, kind, prompt);
-            use_prompt = eff_p.data;
-        }
-    }
+            use_imgs = kept_imgs; use_n_imgs = kept; char sm[288]; snprintf(sm, sizeof(sm), "note: stripped %zu unsupported %s attachment(s) for %s; continuing with text", d_img + d_pdf, kind, r.model);
+            bs_agent_emit_ev(s, "status", sm, NULL, NULL, true); buf_printf(&eff_p, "[Note: %zu %s attachment(s) omitted because model %s does not support %s input; continue using text and tools.]\n\n%s", d_img + d_pdf, kind, r.model, kind, prompt); use_prompt = eff_p.data; } }
     size_t turn_num = s->turns + 1;
-    Buf ts_ev; buf_init(&ts_ev); buf_printf(&ts_ev, "{\"turn\":%zu}", turn_num); bs_agent_append_session_str(s, "turn/start", ts_ev.data); buf_free(&ts_ev);
+    Buf ts_ev; buf_init(&ts_ev); buf_printf(&ts_ev, "{\"turn\":%zu,\"harness\":", turn_num); bs_jstr(&ts_ev, s->harness[0] ? s->harness : "native"); buf_push_c(&ts_ev, '}'); bs_agent_append_session_str(s, "turn/start", ts_ev.data); buf_free(&ts_ev);
     if (s->resumed_interrupted) {
         s->resumed_interrupted = false; bs_agent_emit_ev(s, "status", "resumed after interrupted turn", NULL, NULL, true);
         static const char k_int[] = "<system-reminder>Previous session turn was interrupted before completing; verify any half-finished tool work and note that prior background subagents are no longer running.</system-reminder>";
@@ -372,14 +364,14 @@ int agent_run_turn(AgentSession *s, const char *prompt, const ImageAttachment *i
         if (ptc_take_state_lost(&s->tctx)) { static const char k_ptc[] = "<system-reminder>The persistent run_code Python environment was reset; prior variables and imports are no longer defined.</system-reminder>"; bs_agent_push_user_msg(s, k_ptc, sizeof(k_ptc) - 1); bs_agent_sanitize_history(s, false); }
         if (bs_agent_is_cancelled(s)) { exit_rc = mark_interrupted(&final_code, final_err, sizeof(final_err)); break; }
         if (s->tctx.bg_flag) __atomic_store_n(s->tctx.bg_flag, 0, __ATOMIC_RELEASE);
-        if (s->cfg.compact_threshold > 0) { size_t trig = bs_agent_compact_trigger_tokens(s, context_window_for(&s->cfg, r.prov, r.model)); if (trig > 0 && bs_agent_current_tokens(s) >= trig && check_compact_rc(s, agent_compact(s), &final_code, final_err, sizeof(final_err)) < 0) { exit_rc = -1; break; } }
+        if (s->cfg.compact_threshold > 0) { size_t trig = bs_agent_compact_trigger_tokens(s, context_window_for(&s->cfg, r.prov, r.model)); if (trig > 0 && bs_agent_current_tokens(s) >= trig && check_compact_rc(s, bs_native_compact(s), &final_code, final_err, sizeof(final_err)) < 0) { exit_rc = -1; break; } }
         if (bs_agent_is_cancelled(s)) { exit_rc = mark_interrupted(&final_code, final_err, sizeof(final_err)); break; }
         ChatResponse resp; int lrc = run_llm_step(s, &r, sys.data, tools_buf.data, &resp);
         if (lrc != 0 || resp.err_code != LLM_OK) {
             final_code = resp.err_code != LLM_OK ? resp.err_code : LLM_PROVIDER_ERROR;
             int retry_after_ms = resp.retry_after_ms, http_st = resp.http_status;
             const char *emsg = resp.err_msg[0] ? resp.err_msg : llm_error_code_str(final_code);
-            if (http_st >= 400 && !strstr(emsg, "HTTP ")) snprintf(final_err, sizeof(final_err), "HTTP %d: %.480s", http_st, emsg);
+            if (http_st >= 400 && !strstr(emsg, "HTTP ")) snprintf(final_err, sizeof(final_err), "HTTP %d: %.*s", http_st, (int)bs_utf8_trunc_len(emsg, 480), emsg);
             else snprintf(final_err, sizeof(final_err), "%s", emsg);
             chat_response_free(&resp);
             if (final_code == LLM_INTERRUPTED || bs_agent_is_cancelled(s)) { exit_rc = mark_interrupted(&final_code, final_err, sizeof(final_err)); break; }
@@ -466,7 +458,7 @@ int agent_run_turn(AgentSession *s, const char *prompt, const ImageAttachment *i
         if (max_steps && step >= max_steps) {
             if (step_ext < 3) {
                 step_ext++; max_steps += 40;
-                if (check_compact_rc(s, agent_compact(s), &final_code, final_err, sizeof(final_err)) < 0) { exit_rc = -1; break; }
+                if (check_compact_rc(s, bs_native_compact(s), &final_code, final_err, sizeof(final_err)) < 0) { exit_rc = -1; break; }
                 bs_agent_push_recovery_msg(s, "step budget reached; history compacted and budget extended so you can finish cleanly.");
                 bs_agent_sanitize_history(s, false); bs_agent_emit_ev(s, "status", "compacted & extending step budget...", NULL, NULL, true); continue;
             }
@@ -492,7 +484,7 @@ int agent_run_turn(AgentSession *s, const char *prompt, const ImageAttachment *i
     if (exit_rc == 0) buf_printf(&te_ev, "{\"turn\":%zu,\"reason\":{\"kind\":\"completed\"}}", turn_num);
     else { const char *cs = llm_error_code_str(final_code), *ms = final_err[0] ? final_err : cs; if (final_err[0]) { snprintf(s->last_err, sizeof(s->last_err), "%s", final_err); } buf_printf(&te_ev, "{\"turn\":%zu,\"reason\":{\"kind\":\"error\",\"code\":", turn_num); bs_jstr(&te_ev, cs); buf_puts(&te_ev, ",\"message\":"); bs_jstr(&te_ev, ms); buf_puts(&te_ev, "}}"); }
     bs_agent_append_session_str(s, "turn/end", te_ev.data);
-    buf_free(&te_ev); buf_free(&sys); buf_free(&tools_buf); buf_free(&eff_p); free(kept_imgs);
+    tunnel_mgr_close(vis_tm); buf_free(&te_ev); buf_free(&sys); buf_free(&tools_buf); buf_free(&eff_p); free(kept_imgs);
     if (out_code) *out_code = final_code;
     return exit_rc;
 }

@@ -39,7 +39,7 @@
 
 #define BS_NAME "BS"
 #define BS_COMMAND "bscode"
-#define BS_VERSION "2.5.0"
+#define BS_VERSION "3.0.0"
 #define BS_DEFAULT_MODEL "poolside/laguna-s-2.1:free"
 #define BS_OPENROUTER_BASE "https://openrouter.ai/api/v1"
 #define BS_PEERD_DEFAULT_PORT 7473
@@ -228,19 +228,27 @@ typedef struct {
 typedef struct { char *name, *ssh, *fallback_ssh, *remote_home, *peerd_url, *peerd_fingerprint; bool auto_sync; uint64_t last_sync_at; } PeerConfig;
 typedef struct { char *name, *kind, *command, **args, *url; size_t n_args, n_env, n_headers; HttpHeader *env, *headers; bool enabled; } McpServerConfig;
 typedef struct { char *name, *model, *effort, *note; } SubagentOption;
+typedef struct {
+    char *name, *description, *protocol, *command, **args;
+    char *ui_badge, *ui_color, *ui_reasoning, *plugin_dir, *lora;
+    size_t n_args, n_env;
+    HttpHeader *env;
+    bool builtin, from_plugin_dir;
+} HarnessConfig;
 
 typedef struct {
     char *provider, *model, *mode, *effort, **fallback_models, *vision_model, *model_variant;
     char *subagent_model_mode, *subagent_model, *subagent_effort_mode, *subagent_effort;
     SubagentOption *subagent_model_opts, *subagent_effort_opts;
-    size_t n_fallback_models, n_subagent_model_opts, n_subagent_effort_opts, n_providers, n_peers, n_openrouter_models;
-    bool has_explicit_fallback, agents_skills, update_check, team, tool_network, show_thinking, remember_tool_approvals, plan_mode, show_tips, no_mcp;
-    ProviderConfig *providers; PeerConfig *peers; char **openrouter_models;
+    size_t n_fallback_models, n_subagent_model_opts, n_subagent_effort_opts, n_providers, n_peers, n_openrouter_models, n_harnesses;
+    bool has_explicit_fallback, harness_explicit, agents_skills, update_check, team, tool_network, show_thinking, remember_tool_approvals, plan_mode, show_tips, no_mcp;
+    ProviderConfig *providers; PeerConfig *peers; HarnessConfig *harnesses; char **openrouter_models;
     size_t max_steps, max_repeat_tool_calls, max_subagents, max_agents, max_total_agents, compact_threshold, auto_continue, n_mcp_servers, n_allow_rules, n_deny_rules;
     uint64_t kv_cache_ttl, approval_key_window_ms;
     int web_tools;
-    char *update_channel, *harness_mode, *web_model, *sandbox, **allow_rules, **deny_rules, *rules;
-    char *default_selected_permission, *project_file, *raw_user_json, *remote_host;
+    char *update_channel, *harness, *harness_mode, *reasoning_display, *web_model, *sandbox, **allow_rules, **deny_rules, *rules;
+    char *default_selected_permission, *project_file, *raw_user_json, *remote_host, *lora_override;
+    HttpHeader *harness_loras; size_t n_harness_loras;
     McpServerConfig *mcp_servers;
 } BsConfig;
 
@@ -282,6 +290,34 @@ const char *provider_preset_api(const char *name);
 int setting_apply(BsConfig *cfg, const char *key, const char *val, bool is_project, Buf *err);
 int setting_unset(BsConfig *cfg, const char *key, Buf *err);
 void setting_show_all(const BsConfig *cfg, Buf *out); int setting_get(const BsConfig *cfg, const char *key, Buf *out);
+
+const char *harness_canonical_name(const BsConfig *cfg, const char *raw);
+const HarnessConfig *harness_find(const BsConfig *cfg, const char *name);
+size_t harness_list_configs(const BsConfig *cfg, const HarnessConfig **out, size_t cap);
+bool harness_resolve_oppi_ext(char *out_ext, size_t cap);
+bool harness_resolve_cmd(const HarnessConfig *hc, char *out_bin, size_t bin_cap, char *out_hint, size_t hint_cap);
+bool harness_probe(const HarnessConfig *hc, char *out_detail, size_t cap);
+void harness_cfg_parse(const Json *obj, HarnessConfig **out, size_t *out_n);
+Json *harness_cfg_to_json(Arena *a, const HarnessConfig *items, size_t n);
+void harness_cfg_free(HarnessConfig *items, size_t n);
+HarnessConfig *harness_cfg_clone(const HarnessConfig *src, size_t n);
+void harness_discover_plugins(BsConfig *cfg);
+int harness_color_ci(const char *color, int fallback_ci);
+uint8_t harness_parse_reasoning(const char *s, bool allow_inherit, bool *ok);
+const char *harness_reasoning_name(uint8_t mode);
+int harness_init_cli(int argc, char **argv, const char *cwd);
+int harness_test_cli(int argc, char **argv, const char *cwd);
+int harness_lora_cli(int argc, char **argv, const char *cwd);
+int harness_cli(int argc, char **argv, const char *cwd);
+bool bs_lora_valid(const char *s);
+const char *bs_model_base_root(const BsConfig *cfg, const char *provider, const char *model, char *out, size_t cap);
+void bs_model_with_lora(const BsConfig *cfg, const char *provider, const char *base_model, const char *lora, char *out, size_t cap);
+const char *bs_harness_find_lora_map(const BsConfig *cfg, const char *harness);
+int bs_harness_set_lora_map(BsConfig *cfg, const char *harness, const char *adapter);
+void bs_harness_loras_parse(BsConfig *cfg, const Json *obj);
+void bs_harness_loras_merge_project(Arena *a, Json *proj, const Json *cj_hl, const Json *uj_hl);
+int bs_harness_save_lora_project(const char *cwd, const char *harness, const char *adapter);
+const char *bs_harness_resolve_lora_cfg(const BsConfig *cfg, const char *harness, const char *session_ovr);
 
 void split_model_target(const char *spec, const char *default_prov, char *out_prov, size_t pcap, char *out_model, size_t mcap);
 void wire_model_id(const char *provider, const char *model, const char *variant, char *out, size_t cap);

@@ -160,12 +160,12 @@ static void render_plan_entry(const char *txt, int w, int sbg, bool sel, TuiRLin
     arena_free(&a);
 }
 
-static void render_entry_lines(TuiState *t, Entry *e, int w, int sbg, bool sel, TuiRLines *rl, bool *tog) {
+static void render_entry_lines(TuiState *t, Entry *e, int w, int sbg, bool sel, ReasoningMode rm, TuiRLines *rl, bool *tog) {
     const char *txt = e->text.data ? e->text.data : "";
     if (e->kind == ENT_USER) tui_wrap_plain(rl, " \xe2\x9d\xaf ", "   ", txt, w, C_FG, sel ? C_PB_ACT : C_BG_HL, true, false, false);
     else if (e->kind == ENT_ASST) append_md_lines(rl, e, w, sbg, sel);
     else if (e->kind == ENT_THOUGHT) {
-        bool open = t->expand_all || ((bool)t->expand_thinking != (bool)e->expanded);
+        bool open = t->expand_all || ((rm == REASONING_EXPANDED ? !t->expand_thinking : t->expand_thinking) != (bool)e->expanded);
         *tog = (*txt != '\0');
         if (!open) {
             char m[128]; snprintf(m, sizeof(m), "%s %s (%zu bytes)  ctrl+e to expand", e->open ? TUI_SPIN[t->tick % 10] : "\xe2\x9c\xbb", e->open ? "Thinking..." : "Thought", e->text.len);
@@ -180,13 +180,16 @@ static void render_entry_lines(TuiState *t, Entry *e, int w, int sbg, bool sel, 
 
 void tui_build_transcript(TuiState *t, int w, TuiRLines *rl) {
     if (!t || !rl) return;
+    ReasoningMode rm = tui_effective_reasoning(t);
+    bool hide_th = (rm == REASONING_HIDDEN || rm == REASONING_STATUS || rm == REASONING_DRAWER) && !t->expand_all && !t->expand_thinking;
     t->n_spans = 0;
     for (size_t i = 0; i < t->n_entries; i++) {
         Entry *e = &t->entries[i];
+        if (e->kind == ENT_THOUGHT && hide_th) continue;
         bool sel = (t->focus == 1 && t->sel_entry == (int)i), tog = false;
         if (rl->len > 0) tui_rlines_push_plain(rl, "", C_FG, C_BG, false, false, false);
         int start = (int)rl->len, sbg = sel ? C_BG_HL : C_BG;
-        render_entry_lines(t, e, w, sbg, sel, rl, &tog);
+        render_entry_lines(t, e, w, sbg, sel, rm, rl, &tog);
         if (t->n_spans == t->cap_spans) {
             t->cap_spans = t->cap_spans ? t->cap_spans * 2 : 64;
             t->spans = (BlockSpan *)realloc(t->spans, t->cap_spans * sizeof(BlockSpan));

@@ -58,7 +58,7 @@ size_t screen_split_hotkey(const Json *args, char tokens[][32], size_t max_token
         for (size_t i = 0; i < arr->u.arr.len && count < max_tokens; i++) {
             Json *it = arr->u.arr.items[i];
             if (!it || it->kind != J_STR || !it->u.str.s[0]) continue;
-            snprintf(tokens[count], 32, "%s", it->u.str.s);
+            snprintf(tokens[count], 32, "%.31s", it->u.str.s);
             trim_ascii(tokens[count]);
             if (tokens[count][0]) count++;
         }
@@ -72,7 +72,7 @@ size_t screen_split_hotkey(const Json *args, char tokens[][32], size_t max_token
         char *plus = strchr(p, '+');
         if (plus) *plus = '\0';
         trim_ascii(p);
-        if (p[0]) snprintf(tokens[count++], 32, "%s", p);
+        if (p[0]) snprintf(tokens[count++], 32, "%.31s", p);
         if (!plus) break;
         p = plus + 1;
     }
@@ -226,7 +226,9 @@ static int action_create(ScreenMgr *mgr, Arena *a, const Json *args, const char 
     }
     pthread_mutex_unlock(&mgr->mu);
 
-    if (ensure_dir_p(SCREEN_ROOT_DIR, 0700) != 0) { free(s); return screen_json_err(out, "failed to create %s", SCREEN_ROOT_DIR); }
+    struct stat rst;
+    if (ensure_dir_p(SCREEN_ROOT_DIR, 0700) != 0 || lstat(SCREEN_ROOT_DIR, &rst) != 0 ||
+        !S_ISDIR(rst.st_mode) || rst.st_uid != getuid()) { free(s); return screen_json_err(out, "unsafe or unavailable %s", SCREEN_ROOT_DIR); }
     snprintf(s->state_dir, sizeof(s->state_dir), "%s/%d-%s", SCREEN_ROOT_DIR, (int)getpid(), s->id);
     if (ensure_dir_p(s->state_dir, 0700) != 0) { free(s); return screen_json_err(out, "failed to create state_dir"); }
 

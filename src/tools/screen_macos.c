@@ -204,7 +204,8 @@ int screen_macos_action(ScreenMgr *mgr, ScreenSession *s, const char *action,
             json_obj_set(&a, p, "bundle_id", json_new_str(&a, app));
         } else json_obj_set(&a, p, "name", json_new_str(&a, app));
 
-        if (json_bool(args, "new_instance", false) || json_bool(args, "creates_new_application_instance", false)) {
+        bool want_new = json_bool(args, "new_instance", false) || json_bool(args, "creates_new_application_instance", false);
+        if (want_new) {
             json_obj_set(&a, p, "creates_new_application_instance", json_new_bool(&a, true));
         }
         Json *urls = json_get(args, "urls");
@@ -229,7 +230,7 @@ int screen_macos_action(ScreenMgr *mgr, ScreenSession *s, const char *action,
         const char *lname = resp ? json_str(resp, "name", app ? app : "") : (app ? app : "");
         if (lpid > 0 && lwid == 0) lwid = macos_lookup_first_window_id(lpid, &wcnt);
         if (lpid > 0) {
-            macos_record_owned_pid(mgr, s, lpid);
+            if (want_new) macos_record_owned_pid(mgr, s, lpid);
             pthread_mutex_lock(&mgr->mu);
             s->target_pid = lpid;
             if (lwid > 0) s->target_window_id = lwid;
@@ -306,16 +307,8 @@ int screen_macos_action(ScreenMgr *mgr, ScreenSession *s, const char *action,
         buf_free(&raw);
         Json *wins = resp ? json_get(resp, "windows") : NULL;
         wcnt = (wins && wins->kind == J_ARR) ? wins->u.arr.len : 0;
-        Json *res = json_new_obj(&a);
-        json_obj_set(&a, res, "ok", json_new_bool(&a, true));
-        json_obj_set(&a, res, "screen_id", json_new_str(&a, sid));
-        json_obj_set(&a, res, "path", json_new_str(&a, ""));
-        json_obj_set(&a, res, "width", json_new_num(&a, (double)width));
-        json_obj_set(&a, res, "height", json_new_num(&a, (double)height));
-        json_obj_set(&a, res, "windows_count", json_new_num(&a, (double)wcnt));
-        buf_clear(out); json_write(out, res);
         arena_free(&a);
-        return 0;
+        return screen_json_err(out, "no target window for screenshot (launch an app or pass pid/window_id); %zu windows available", wcnt);
     }
 
     if (!strcmp(action, "windows")) {

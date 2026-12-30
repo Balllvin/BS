@@ -320,7 +320,16 @@ ssize_t bs_tls_read(BsTlsConn *conn, void *buf, size_t len, int timeout_ms) {
     return (conn && conn->ssl && buf && len > 0 && g_tls_state == 1) ? net_io_read_some(conn->fd, conn->ssl, buf, len, timeout_ms, NULL) : -1;
 }
 ssize_t bs_tls_write(BsTlsConn *conn, const void *buf, size_t len, int timeout_ms) {
-    return (conn && conn->ssl && (buf || len == 0) && g_tls_state == 1 && net_io_write_all_c(conn->fd, conn->ssl, buf, len, timeout_ms, NULL) == 0) ? (ssize_t)len : -1;
+    if (!conn || !conn->ssl || (!buf && len > 0) || g_tls_state != 1) return -1;
+    if (len == 0) return 0;
+    if (timeout_ms == 0) {
+        int rc = g_ssl.SSL_write(conn->ssl, buf, (len > (size_t)INT_MAX) ? INT_MAX : (int)len);
+        if (rc > 0) return (ssize_t)rc;
+        int err = g_ssl.SSL_get_error(conn->ssl, rc);
+        errno = (err == BS_SSL_ERROR_WANT_READ || err == BS_SSL_ERROR_WANT_WRITE) ? EAGAIN : EIO;
+        return -1;
+    }
+    return (net_io_write_all_c(conn->fd, conn->ssl, buf, len, timeout_ms, NULL) == 0) ? (ssize_t)len : -1;
 }
 int bs_tls_pending(BsTlsConn *conn) { return (conn && conn->ssl && g_tls_state == 1) ? g_ssl.SSL_pending(conn->ssl) : 0; }
 void bs_tls_free(BsTlsConn *conn) { if (!conn) return; if (conn->ssl && g_tls_state == 1) { g_ssl.SSL_shutdown(conn->ssl); g_ssl.SSL_free(conn->ssl); } free(conn); }

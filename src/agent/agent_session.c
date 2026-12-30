@@ -2,17 +2,12 @@
 
 const char *bs_agent_resolve_key(AgentSession *s, const char *prov) {
     if (!s || !prov) return NULL;
-    if (!s->cached_key_prov || strcmp(s->cached_key_prov, prov) != 0) {
-        free(s->cached_key_prov); free(s->cached_key_val);
-        s->cached_key_prov = bs_strdup(prov); s->cached_key_val = get_api_key(&s->cfg, prov);
-    }
+    if (!s->cached_key_prov || strcmp(s->cached_key_prov, prov) != 0) { free(s->cached_key_prov); free(s->cached_key_val); s->cached_key_prov = bs_strdup(prov); s->cached_key_val = get_api_key(&s->cfg, prov); }
     return s->cached_key_val;
 }
-void bs_agent_emit_ev(const AgentSession *s, const char *kind, const char *text,
-                      const char *tool, const LiveStats *st, bool ok) {
+void bs_agent_emit_ev(const AgentSession *s, const char *kind, const char *text, const char *tool, const LiveStats *st, bool ok) {
     if (!s || !s->ev_cb) return;
-    AgentUiEvent ev = { kind, text, tool, st, ok };
-    s->ev_cb(&ev, s->ev_ctx);
+    AgentUiEvent ev = { kind, text, tool, st, ok }; s->ev_cb(&ev, s->ev_ctx);
 }
 static char **copy_str_arr(char *const *src, size_t n) {
     if (!src || !n) return NULL;
@@ -20,23 +15,42 @@ static char **copy_str_arr(char *const *src, size_t n) {
     for (size_t i = 0; i < n; i++) dst[i] = bs_strdup(src[i]);
     return dst;
 }
+static void copy_missing_providers(BsConfig *dst, const BsConfig *src) {
+    for (size_t i = 0; i < src->n_providers; i++) {
+        const ProviderConfig *sp = &src->providers[i]; if (!sp->name || config_find_provider(dst, sp->name)) continue;
+        ProviderConfig *np = (ProviderConfig *)realloc(dst->providers, (dst->n_providers + 1) * sizeof(ProviderConfig)); if (!np) abort();
+        dst->providers = np; ProviderConfig *dp = &dst->providers[dst->n_providers++]; memset(dp, 0, sizeof(*dp));
+        dp->name = bs_strdup(sp->name);
+        if (sp->base_url) dp->base_url = bs_strdup(sp->base_url);
+        if (sp->preset) dp->preset = bs_strdup(sp->preset);
+        if (sp->key_env) dp->key_env = bs_strdup(sp->key_env);
+        if (sp->api) dp->api = bs_strdup(sp->api);
+        if (sp->tunnel_host) dp->tunnel_host = bs_strdup(sp->tunnel_host);
+        if (sp->tunnel_remote_host) dp->tunnel_remote_host = bs_strdup(sp->tunnel_remote_host);
+        if (sp->raw_json) dp->raw_json = bs_strdup(sp->raw_json);
+        dp->models = copy_str_arr(sp->models, sp->n_models); dp->n_models = sp->n_models;
+        dp->no_key = sp->no_key; dp->has_tunnel = sp->has_tunnel; dp->tunnel_remote_port = sp->tunnel_remote_port; dp->tunnel_local_port = sp->tunnel_local_port;
+        if (sp->headers && sp->n_headers) { dp->headers = (HttpHeader *)calloc(sp->n_headers, sizeof(HttpHeader)); if (!dp->headers) abort(); for (size_t k = 0; k < sp->n_headers; k++) { dp->headers[k].name = sp->headers[k].name ? bs_strdup(sp->headers[k].name) : NULL; dp->headers[k].value = sp->headers[k].value ? bs_strdup(sp->headers[k].value) : NULL; } dp->n_headers = sp->n_headers; }
+    }
+}
 static void copy_cfg_overrides(BsConfig *dst, const BsConfig *src, const char *cwd) {
-    config_init_defaults(dst); config_load(dst, cwd, true);
-    if (!src) return;
+    config_load(dst, cwd, true); if (!src) return;
+    copy_missing_providers(dst, src);
     struct { char **d; const char *s; } strs[] = {
         { &dst->provider, src->provider }, { &dst->model, src->model }, { &dst->mode, src->mode },
         { &dst->effort, src->effort }, { &dst->vision_model, src->vision_model }, { &dst->model_variant, src->model_variant },
-        { &dst->harness_mode, src->harness_mode }, { &dst->sandbox, src->sandbox }, { &dst->rules, src->rules }, { &dst->web_model, src->web_model },
+        { &dst->harness, src->harness }, { &dst->harness_mode, src->harness_mode }, { &dst->reasoning_display, src->reasoning_display }, { &dst->sandbox, src->sandbox }, { &dst->rules, src->rules }, { &dst->web_model, src->web_model }, { &dst->lora_override, src->lora_override },
     };
-    for (size_t i = 0; i < sizeof(strs) / sizeof(strs[0]); i++)
-        if (strs[i].s) { free(*strs[i].d); *strs[i].d = bs_strdup(strs[i].s); }
+    for (size_t i = 0; i < sizeof(strs) / sizeof(strs[0]); i++) if (strs[i].s) { free(*strs[i].d); *strs[i].d = bs_strdup(strs[i].s); }
+    dst->harness_explicit = src->harness_explicit;
+    if (src->n_harnesses) { harness_cfg_free(dst->harnesses, dst->n_harnesses); dst->harnesses = harness_cfg_clone(src->harnesses, src->n_harnesses); dst->n_harnesses = src->n_harnesses; }
+    for (size_t i = 0; i < src->n_harness_loras; i++) (void)bs_harness_set_lora_map(dst, src->harness_loras[i].name, src->harness_loras[i].value);
     dst->agents_skills = src->agents_skills; dst->tool_network = src->tool_network; dst->team = src->team;
     dst->plan_mode = src->plan_mode; dst->show_thinking = src->show_thinking;
     dst->remember_tool_approvals = src->remember_tool_approvals; dst->update_check = src->update_check; dst->no_mcp = src->no_mcp;
     if (src->web_tools >= 0) dst->web_tools = src->web_tools;
-    dst->max_agents = src->max_agents;
+    dst->max_agents = src->max_agents; dst->max_total_agents = src->max_total_agents;
     if (src->max_subagents) dst->max_subagents = src->max_subagents;
-    dst->max_total_agents = src->max_total_agents;
     if (src->max_steps) dst->max_steps = src->max_steps;
     if (src->max_repeat_tool_calls) dst->max_repeat_tool_calls = src->max_repeat_tool_calls;
     if (src->compact_threshold) dst->compact_threshold = src->compact_threshold;
@@ -202,22 +216,14 @@ static void parse_assistant_content(Arena *a, const Json *msg, Buf *txt, Buf *th
             if (av && av->kind == J_STR) buf_puts(&ab, av->u.str.s);
             else if (av) json_write(&ab, av);
             else buf_puts(&ab, "{}");
-            if (*nm) {
-                Json *tc = json_new_obj(a), *fn = json_new_obj(a);
-                json_obj_set(a, fn, "name", json_new_str(a, nm));
-                json_obj_set(a, fn, "arguments", json_new_str(a, ab.data));
-                json_obj_set(a, tc, "id", json_new_str(a, id));
-                json_obj_set(a, tc, "type", json_new_str(a, "function"));
-                json_obj_set(a, tc, "function", fn);
-                json_arr_push(a, arr, tc);
-            }
+            if (*nm) { Json *tc = json_new_obj(a), *fn = json_new_obj(a); json_obj_set(a, fn, "name", json_new_str(a, nm)); json_obj_set(a, fn, "arguments", json_new_str(a, ab.data)); json_obj_set(a, tc, "id", json_new_str(a, id)); json_obj_set(a, tc, "type", json_new_str(a, "function")); json_obj_set(a, tc, "function", fn); json_arr_push(a, arr, tc); }
             buf_free(&ab);
         }
     }
     if (arr && arr->u.arr.len) json_write(tcb, arr);
 }
 
-typedef struct { AgentSession *s; Arena a; Buf txt, think, tcb; bool turn_open; } ResumeCtx;
+typedef struct { AgentSession *s; Arena a; Buf txt, think, tcb; bool turn_open; char resumed_harness[64]; } ResumeCtx;
 
 static int resume_line_cb(const char *line, size_t len, void *vctx) {
     ResumeCtx *rc = (ResumeCtx *)vctx; AgentSession *s = rc->s;
@@ -229,25 +235,17 @@ static int resume_line_cb(const char *line, size_t len, void *vctx) {
     const char *tp = json_str(ev, "type", "");
     const Json *data = json_get(ev, "data");
 
-    if (!strcmp(tp, "session/compact")) {
-        bs_agent_history_clear(s);
-        const char *sum = json_str(data, "summary", "");
-        if (*sum) {
-            buf_clear(&rc->txt); buf_printf(&rc->txt, "[Previous conversation summary]\n%s", sum);
-            bs_agent_push_user_msg(s, rc->txt.data, rc->txt.len);
-        }
-    } else if (!strcmp(tp, "turn/start")) {
-        rc->turn_open = true;
-    } else if (!strcmp(tp, "turn/end")) {
-        rc->turn_open = false; s->turns++;
-    } else if (!strcmp(tp, "user/message")) {
+    if (!strcmp(tp, "session/compact")) { bs_agent_history_clear(s); const char *sum = json_str(data, "summary", ""); if (*sum) { buf_clear(&rc->txt); buf_printf(&rc->txt, "[Previous conversation summary]\n%s", sum); bs_agent_push_user_msg(s, rc->txt.data, rc->txt.len); } }
+    else if (!strcmp(tp, "turn/start") || !strcmp(tp, "harness/switch")) { const char *hn = json_str(data, "harness", NULL); if (hn && *hn) snprintf(rc->resumed_harness, sizeof(rc->resumed_harness), "%s", hn); if (tp[0] == 't') rc->turn_open = true; }
+    else if (!strcmp(tp, "turn/end")) { rc->turn_open = false; s->turns++; } else if (!strcmp(tp, "user/message")) {
         const Json *msg = json_get(data, "message"), *uc = json_get(data, "content");
         if (!uc && msg) uc = json_get(msg, "content");
         buf_clear(&rc->txt); bs_sess_text_of_json(uc, &rc->txt);
         if (rc->txt.len) bs_agent_push_user_msg(s, rc->txt.data, rc->txt.len);
     } else if (!strcmp(tp, "assistant/message")) {
         const Json *usage = json_get(data, "usage"), *perf = json_get(data, "perf");
-        uint64_t u_in = usage ? (uint64_t)json_i64(usage, "inputTokens", 0) : 0, u_out = usage ? (uint64_t)json_i64(usage, "outputTokens", 0) : 0, u_cch = usage ? (uint64_t)json_i64(usage, "cachedTokens", 0) : 0;
+        int64_t ji = usage ? json_i64(usage, "inputTokens", 0) : 0, jo = usage ? json_i64(usage, "outputTokens", 0) : 0, jc = usage ? json_i64(usage, "cachedTokens", 0) : 0;
+        uint64_t u_in = ji > 0 ? (uint64_t)ji : 0, u_out = jo > 0 ? (uint64_t)jo : 0, u_cch = jc > 0 ? (uint64_t)jc : 0;
         if (usage) { s->total_in += u_in; s->total_out += u_out; s->total_cached += u_cch; if (u_in > 0) { s->last_stats.prompt_tokens = u_in; s->last_stats.completion_tokens = u_out; s->last_stats.cached_tokens = u_cch; } }
         if (perf && perf->kind == J_OBJ) {
             double tm = json_num(perf, "totalMs", 0.0), tt = json_num(perf, "ttftMs", -1.0);
@@ -308,6 +306,7 @@ void agent_refresh_route(AgentSession *s) {
     s->tunnel_mgr = tunnel_mgr_open(&s->cfg, s->provider, s->active_base_url, sizeof(s->active_base_url),
                                     s->active_pin, sizeof(s->active_pin), s->active_token, sizeof(s->active_token),
                                     s->transport, sizeof(s->transport));
+    if (!s->transport[0]) snprintf(s->transport, sizeof(s->transport), "direct");
     if (!s->active_base_url[0]) base_url_for_provider(&s->cfg, s->provider, s->active_base_url, sizeof(s->active_base_url));
 }
 int bs_agent_start_inner(AgentSession *s, const BsConfig *cfg, const char *cwd,
@@ -323,6 +322,9 @@ int bs_agent_start_inner(AgentSession *s, const BsConfig *cfg, const char *cwd,
     split_model_target(s->cfg.model, s->cfg.provider, s->provider, sizeof(s->provider), s->model, sizeof(s->model));
     if (s->cfg.effort && s->cfg.effort[0]) snprintf(s->effort, sizeof(s->effort), "%s", s->cfg.effort);
     if (s->cfg.model_variant && s->cfg.model_variant[0]) snprintf(s->variant, sizeof(s->variant), "%s", s->cfg.model_variant);
+    if (s->cfg.lora_override && s->cfg.lora_override[0] && strcasecmp(s->cfg.lora_override, "inherit")) snprintf(s->lora_override, sizeof(s->lora_override), "%s", s->cfg.lora_override);
+    const char *hc = harness_canonical_name(&s->cfg, s->cfg.harness); snprintf(s->harness, sizeof(s->harness), "%s", hc ? hc : "native");
+    bs_harness_cache_ui(s);
 
     bool strict = false;
     s->tctx.mode = parse_mode_id(s->cfg.mode, NULL);
@@ -342,18 +344,12 @@ int bs_agent_start_inner(AgentSession *s, const BsConfig *cfg, const char *cwd,
                 if (!s->cfg.mcp_servers[i].enabled) continue;
                 McpClient *mc = mcp_connect(&s->cfg.mcp_servers[i], 5000);
                 s->tctx.mcp_clients[s->tctx.n_mcp_clients++] = mc;
-                if (!mc) {
-                    char msg[192];
-                    snprintf(msg, sizeof(msg), "MCP server '%s' failed to connect (skipped)",
-                             s->cfg.mcp_servers[i].name ? s->cfg.mcp_servers[i].name : "?");
-                    bs_agent_emit_ev(s, "status", msg, NULL, NULL, false);
-                    continue;
-                }
+                if (!mc) { char msg[192]; snprintf(msg, sizeof(msg), "MCP server '%s' failed to connect (skipped)", s->cfg.mcp_servers[i].name ? s->cfg.mcp_servers[i].name : "?"); bs_agent_emit_ev(s, "status", msg, NULL, NULL, false); continue; }
                 McpTool *mt = NULL; size_t n_mt = 0;
                 if (mcp_list_tools(mc, s->cfg.mcp_servers[i].name, &mt, &n_mt) == 0 && n_mt > 0) {
-                    s->tctx.mcp_tools = (McpTool *)realloc(s->tctx.mcp_tools, (s->tctx.n_mcp_tools + n_mt) * sizeof(McpTool));
-                    memcpy(s->tctx.mcp_tools + s->tctx.n_mcp_tools, mt, n_mt * sizeof(McpTool));
-                    s->tctx.n_mcp_tools += n_mt; free(mt);
+                    McpTool *nm = (McpTool *)realloc(s->tctx.mcp_tools, (s->tctx.n_mcp_tools + n_mt) * sizeof(McpTool));
+                    if (nm) { s->tctx.mcp_tools = nm; memcpy(nm + s->tctx.n_mcp_tools, mt, n_mt * sizeof(McpTool)); s->tctx.n_mcp_tools += n_mt; free(mt); }
+                    else mcp_tools_free(mt, n_mt);
                 }
             }
             s->tctx.owns_mcp = true;
@@ -380,6 +376,7 @@ int bs_agent_start_inner(AgentSession *s, const BsConfig *cfg, const char *cwd,
             buf_init(&rctx.txt); buf_init(&rctx.think); buf_init(&rctx.tcb);
             session_stream_events(s->session_file, resume_line_cb, &rctx);
             s->resumed_interrupted = rctx.turn_open;
+            if (!s->cfg.harness_explicit && rctx.resumed_harness[0]) { const char *rh = harness_canonical_name(&s->cfg, rctx.resumed_harness); if (rh) { snprintf(s->harness, sizeof(s->harness), "%s", rh); bs_harness_cache_ui(s); } }
             if (s->total_decode_s > 0.0) s->avg_tok_s = round((s->total_decode_tok / s->total_decode_s) * 10.0) / 10.0;
             if (s->n_ttft > 0) s->avg_ttft_ms = round((s->total_ttft_ms / (double)s->n_ttft) * 10.0) / 10.0;
             if (s->avg_tok_s > 0.0 || s->n_ttft > 0 || s->total_in > 0) { s->last_stats.has_stats = true; s->last_stats.decode_tok_s = s->avg_tok_s; s->last_stats.ttft_ms = s->avg_ttft_ms; if (s->total_in > 0) { double p = round(((double)s->total_cached / (double)s->total_in) * 1000.0) / 10.0; s->last_stats.cache_hit_pct = p > 100.0 ? 100.0 : p; } }
@@ -401,7 +398,7 @@ int agent_start(AgentSession *s, const BsConfig *cfg, const char *cwd,
 }
 void agent_shutdown(AgentSession *s) {
     if (!s) return;
-    bs_agent_subpool_free(s);
+    harness_shutdown(s); bs_agent_subpool_free(s);
     if (s->session_id[0]) take_parent_sid(s->session_id, NULL, 0);
     if (s->tctx.ptc_runner) { ptc_stop(s->tctx.ptc_runner); s->tctx.ptc_runner = NULL; }
     if (s->tctx.bg_jobs) { bg_jobs_free(s->tctx.bg_jobs); s->tctx.bg_jobs = NULL; }

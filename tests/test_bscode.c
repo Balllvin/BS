@@ -450,7 +450,7 @@ static void test_config_and_models(void) {
         CHECK(load_image_attachment(pdf_p, &att, aerr, sizeof(aerr)) == 0);
         CHECK_STR(att.mime, "application/pdf");
         CHECK(att.b64 != NULL && strlen(att.b64) > 0);
-        free(att.path); free(att.b64);
+        image_attachment_free(&att);
     }
     {
         int lfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -1108,6 +1108,9 @@ static void test_v22_subagents_and_persistence(void) {
     buf_free(&rb);
     tui_entries_clear(&ts);
     free(ts.entries);
+    free(ts.spans);
+    tui_subagents_clear(&ts);
+    free(ts.subagents);
     tui_modal_clear(&ts.modal);
 }
 
@@ -1139,8 +1142,20 @@ static void test_bgjobs_suite(void) {
     char id[32] = "";
     CHECK(bg_adopt_running_child(tbl, pid, pid, pfd[0], "adopted-cmd", "part0\n", 6, id, sizeof(id)) == 0);
     CHECK_STR(id, "bg_1");
-    char log_path[256]; snprintf(log_path, sizeof(log_path), "/tmp/bscode-bg-%ld-%s.log", (long)getpid(), id);
-    struct stat st; CHECK(stat(log_path, &st) == 0);
+    char log_pfx[64], log_path[PATH_MAX] = "";
+    snprintf(log_pfx, sizeof(log_pfx), "bscode-bg-%ld-", (long)getpid());
+    DIR *td = opendir("/tmp");
+    if (td) {
+        struct dirent *de;
+        while ((de = readdir(td)) != NULL) {
+            if (!strncmp(de->d_name, log_pfx, strlen(log_pfx))) {
+                snprintf(log_path, sizeof(log_path), "/tmp/%s", de->d_name);
+                break;
+            }
+        }
+        closedir(td);
+    }
+    struct stat st; CHECK(log_path[0] != '\0' && stat(log_path, &st) == 0 && (st.st_mode & 0777) == 0600);
     Buf out, err; buf_init(&out); buf_init(&err);
     char req[128]; snprintf(req, sizeof(req), "{\"action\":\"wait\",\"id\":\"%s\",\"timeout_ms\":5000}", id);
     CHECK(bg_job_tool_exec(tbl, req, NULL, &out) == 0);
@@ -1421,6 +1436,7 @@ static void test_v221_perf_compaction_and_chat_search(void) {
     CHECK(e->cached_valid && e->cached_len > old_len);
     tui_rlines_free(&rl);
     tui_entries_clear(&ts); free(ts.entries);
+    free(ts.spans); ts.spans = NULL;
 
     buf_free(&sr);
     agent_shutdown(&cs);
@@ -1574,6 +1590,16 @@ static void v223_cleanup_tui(TuiState *ts, bool has_sync) {
         free(ts->evq[i].tool);
     }
     free(ts->evq); ts->evq = NULL; ts->n_evq = ts->cap_evq = 0;
+    if (ts->active_ev) {
+        for (size_t i = 0; i < ts->active_ev->n_evq; i++) {
+            free(ts->active_ev->evq[i].kind);
+            free(ts->active_ev->evq[i].text);
+            free(ts->active_ev->evq[i].tool);
+        }
+        free(ts->active_ev->evq);
+        free(ts->active_ev);
+        ts->active_ev = NULL;
+    }
     tui_modal_clear(&ts->modal);
     tui_entries_clear(ts); free(ts->entries); ts->entries = NULL;
     free(ts->spans); ts->spans = NULL;
@@ -5748,6 +5774,1949 @@ static void test_v250_standalone_storage(void) {
     if (saved_ss[0]) setenv("BS_SESSION_STORE", saved_ss, 1); else unsetenv("BS_SESSION_STORE");
 }
 
+typedef struct {
+    Buf thinking, delta, tool_start, tool_end, status, error;
+    LiveStats last_stats;
+    bool saw_stats;
+    volatile sig_atomic_t *cancel;
+} HEvCap;
+
+static void h_capture_ev_cb(const AgentUiEvent *ev, void *ctx) {
+    HEvCap *c = (HEvCap *)ctx;
+    if (!ev || !ev->kind || !c) return;
+    if (!strcmp(ev->kind, "thinking") && ev->text) buf_puts(&c->thinking, ev->text);
+    else if (!strcmp(ev->kind, "delta") && ev->text) {
+        buf_puts(&c->delta, ev->text);
+        if (c->cancel && strstr(ev->text, "CANCEL_NOW"))
+            __atomic_store_n(c->cancel, 1, __ATOMIC_RELEASE);
+    } else if (!strcmp(ev->kind, "tool_start")) {
+        buf_printf(&c->tool_start, "%s:%s\n", ev->tool ? ev->tool : "", ev->text ? ev->text : "");
+    } else if (!strcmp(ev->kind, "tool_end")) {
+        buf_printf(&c->tool_end, "%s:%s\n", ev->tool ? ev->tool : "", ev->text ? ev->text : "");
+    } else if (!strcmp(ev->kind, "status") && ev->text) {
+        buf_printf(&c->status, "%s\n", ev->text);
+    } else if (!strcmp(ev->kind, "error") && ev->text) {
+        buf_printf(&c->error, "%s\n", ev->text);
+    } else if (!strcmp(ev->kind, "stats") && ev->stats) {
+        c->last_stats = *ev->stats;
+        c->saw_stats = true;
+    }
+}
+
+static void h_ev_init(HEvCap *c, volatile sig_atomic_t *cancel) {
+    memset(c, 0, sizeof(*c));
+    buf_init(&c->thinking); buf_init(&c->delta);
+    buf_init(&c->tool_start); buf_init(&c->tool_end);
+    buf_init(&c->status); buf_init(&c->error);
+    c->cancel = cancel;
+}
+
+static void h_ev_reset(HEvCap *c) {
+    buf_clear(&c->thinking); buf_clear(&c->delta);
+    buf_clear(&c->tool_start); buf_clear(&c->tool_end);
+    buf_clear(&c->status); buf_clear(&c->error);
+    memset(&c->last_stats, 0, sizeof(c->last_stats));
+    c->saw_stats = false;
+}
+
+static void h_ev_free(HEvCap *c) {
+    buf_free(&c->thinking); buf_free(&c->delta);
+    buf_free(&c->tool_start); buf_free(&c->tool_end);
+    buf_free(&c->status); buf_free(&c->error);
+}
+
+typedef struct {
+    ApprovalDecision decisions[8];
+    size_t n_decisions, calls;
+    Buf seen_tools, seen_summaries;
+} HApproveCap;
+
+static ApprovalDecision h_approve_cb(const ApprovalRequest *req, void *ctx) {
+    HApproveCap *ac = (HApproveCap *)ctx;
+    ApprovalDecision dec = APPROVE_ONCE;
+    if (ac) {
+        if (ac->calls < ac->n_decisions) dec = ac->decisions[ac->calls];
+        ac->calls++;
+        buf_printf(&ac->seen_tools, "%s\n", (req && req->tool) ? req->tool : "");
+        buf_printf(&ac->seen_summaries, "%s\n", (req && req->summary) ? req->summary : "");
+    }
+    return dec;
+}
+
+static void h_add_custom(BsConfig *cfg, const char *name, const char *proto, const char *cmd,
+                         const char *desc, const char *const *args, size_t n_args,
+                         const char *env_k, const char *env_v) {
+    cfg->harnesses = (HarnessConfig *)realloc(cfg->harnesses, (cfg->n_harnesses + 1) * sizeof(HarnessConfig));
+    HarnessConfig *h = &cfg->harnesses[cfg->n_harnesses++];
+    memset(h, 0, sizeof(*h));
+    h->name = bs_strdup(name);
+    h->protocol = bs_strdup(proto);
+    h->command = cmd ? bs_strdup(cmd) : NULL;
+    h->description = desc ? bs_strdup(desc) : NULL;
+    if (n_args && args) {
+        h->args = (char **)calloc(n_args, sizeof(char *));
+        for (size_t i = 0; i < n_args; i++) h->args[i] = bs_strdup(args[i]);
+        h->n_args = n_args;
+    }
+    if (env_k && env_v) {
+        h->env = (HttpHeader *)calloc(1, sizeof(HttpHeader));
+        h->env[0].name = bs_strdup(env_k);
+        h->env[0].value = bs_strdup(env_v);
+        h->n_env = 1;
+    }
+}
+
+static pid_t h_parse_pid(const char *s, const char *key) {
+    if (!s || !key) return -1;
+    const char *p = strstr(s, key);
+    if (!p) return -1;
+    return (pid_t)strtol(p + strlen(key), NULL, 10);
+}
+
+static bool h_pid_gone(pid_t pid) {
+    if (pid <= 0) return false;
+    return kill(pid, 0) != 0 && errno == ESRCH;
+}
+
+static bool h_read_session_plain(const char *path, Buf *out) {
+    Buf raw; buf_init(&raw);
+    if (read_file_buf(path, 4U * 1024U * 1024U, &raw) != 0 || !raw.len) {
+        buf_free(&raw);
+        return false;
+    }
+    buf_clear(out);
+    int rc = zstd_decompress_all(raw.data, raw.len, out);
+    buf_free(&raw);
+    return rc == 0;
+}
+
+static void test_harnesses_suite(void) {
+    char saved_home[PATH_MAX] = "", saved_bs[PATH_MAX] = "", saved_h[128] = "";
+    const char *eh = getenv("HOME"), *eb = getenv("BS_HOME"), *ehar = getenv("BS_HARNESS");
+    if (eh) snprintf(saved_home, sizeof(saved_home), "%s", eh);
+    if (eb) snprintf(saved_bs, sizeof(saved_bs), "%s", eb);
+    if (ehar) snprintf(saved_h, sizeof(saved_h), "%s", ehar);
+
+    char tdir[PATH_MAX], iso_home[PATH_MAX], iso_bs[PATH_MAX], proj[PATH_MAX], proj_bs[PATH_MAX];
+    join_path(tdir, sizeof(tdir), g_root, "harness_suite");
+    join_path(iso_home, sizeof(iso_home), tdir, "home");
+    join_path(iso_bs, sizeof(iso_bs), tdir, "bshome");
+    join_path(proj, sizeof(proj), tdir, "proj");
+    join_path(proj_bs, sizeof(proj_bs), proj, ".bs");
+    CHECK(ensure_dir_p(iso_home, 0700) == 0);
+    CHECK(ensure_dir_p(iso_bs, 0700) == 0);
+    CHECK(ensure_dir_p(proj_bs, 0755) == 0);
+    setenv("HOME", iso_home, 1);
+    setenv("BS_HOME", iso_bs, 1);
+    unsetenv("BS_HARNESS");
+
+    /* 1. Config pinning, project blocking, user round-trip, removal & BS_HARNESS env */
+    {
+        BsConfig cfg; config_init_defaults(&cfg);
+        CHECK_STR(cfg.harness, "native");
+
+        Buf err; buf_init(&err);
+        const char *nat_aliases[] = { "bs", "bscode", "default", "native" };
+        for (size_t i = 0; i < 4; i++) {
+            buf_clear(&err);
+            CHECK(setting_apply(&cfg, "harness", nat_aliases[i], false, &err) == 0);
+            CHECK_STR(cfg.harness, "native");
+        }
+        const char *builtins[] = { "pi", "oppi", "omp", "codex" };
+        for (size_t i = 0; i < 4; i++) {
+            buf_clear(&err);
+            CHECK(setting_apply(&cfg, "harness", builtins[i], false, &err) == 0);
+            CHECK_STR(cfg.harness, builtins[i]);
+        }
+        buf_clear(&err);
+        CHECK(setting_apply(&cfg, "harness", "bogus", false, &err) != 0);
+        CHECK(HAS_STR(err, "unknown harness"));
+
+        /* harness IS allowed in project config */
+        buf_clear(&err);
+        CHECK(setting_apply(&cfg, "harness", "pi", true, &err) == 0);
+        CHECK_STR(cfg.harness, "pi");
+        buf_free(&err);
+        config_free(&cfg);
+
+        /* Project JSON sets harness, ignores harnesses */
+        char pcfg_path[PATH_MAX]; join_path(pcfg_path, sizeof(pcfg_path), proj_bs, "config.json");
+        const char *pjson =
+            "{\"harness\":\"codex\",\"harnesses\":{\"evil\":{\"protocol\":\"pi-rpc\",\"command\":\"/bin/sh\"}}}\n";
+        CHECK(write_atomic(pcfg_path, pjson, strlen(pjson), 0600) == 0);
+        BsConfig pcfg; config_load(&pcfg, proj, true);
+        CHECK_STR(pcfg.harness, "codex");
+        CHECK(pcfg.n_harnesses == 0);
+        CHECK(harness_find(&pcfg, "evil") == NULL);
+
+        /* BS_HARNESS overrides project config and sets harness_explicit */
+        setenv("BS_HARNESS", "pi", 1);
+        BsConfig ecfg; config_load(&ecfg, proj, true);
+        CHECK_STR(ecfg.harness, "pi");
+        CHECK(ecfg.harness_explicit);
+        config_free(&ecfg);
+        unsetenv("BS_HARNESS");
+
+        /* User config round-trip with args, env, description */
+        BsConfig ucfg; config_init_defaults(&ucfg);
+        const char *cargs[] = { "--mode", "rpc" };
+        h_add_custom(&ucfg, "my-custom", "pi-rpc", "/bin/echo", "custom harness", cargs, 2, "FOO", "bar");
+        CHECK(config_save_user(&ucfg) == 0);
+
+        /* config_save_project writes harness, actively blocks harnesses */
+        (void)unlink(pcfg_path);
+        h_add_custom(&pcfg, "blocked-proj", "pi-rpc", "/bin/echo", NULL, NULL, 0, NULL, NULL);
+        CHECK(setting_apply(&pcfg, "harness", "pi", true, NULL) == 0);
+        CHECK(config_save_project(&pcfg, proj) == 0);
+        Buf praw; buf_init(&praw);
+        CHECK(read_file_buf(pcfg_path, 65536, &praw) == 0);
+        Arena pa; arena_init(&pa, 2048);
+        Json *pj = json_parse(&pa, praw.data, praw.len, NULL, 0);
+        CHECK(pj && pj->kind == J_OBJ);
+        CHECK_STR(json_str(pj, "harness", ""), "pi");
+        CHECK(json_get(pj, "harnesses") == NULL);
+        arena_free(&pa); buf_free(&praw);
+        config_free(&pcfg);
+        config_free(&ucfg);
+
+        BsConfig lcfg; config_load(&lcfg, proj, false);
+        CHECK(lcfg.n_harnesses == 1);
+        if (lcfg.n_harnesses == 1) {
+            CHECK_STR(lcfg.harnesses[0].name, "my-custom");
+            CHECK_STR(lcfg.harnesses[0].protocol, "pi-rpc");
+            CHECK_STR(lcfg.harnesses[0].command, "/bin/echo");
+            CHECK_STR(lcfg.harnesses[0].description, "custom harness");
+            CHECK(lcfg.harnesses[0].n_args == 2);
+            CHECK_STR(lcfg.harnesses[0].args[0], "--mode");
+            CHECK_STR(lcfg.harnesses[0].args[1], "rpc");
+            CHECK(lcfg.harnesses[0].n_env == 1);
+            CHECK_STR(lcfg.harnesses[0].env[0].name, "FOO");
+            CHECK_STR(lcfg.harnesses[0].env[0].value, "bar");
+        }
+        /* Removing last custom harness removes "harnesses" key from config.json */
+        harness_cfg_free(lcfg.harnesses, lcfg.n_harnesses);
+        lcfg.harnesses = NULL;
+        lcfg.n_harnesses = 0;
+        CHECK(config_save_user(&lcfg) == 0);
+        config_free(&lcfg);
+
+        BsPaths bp; bs_paths_get(&bp);
+        Buf uraw; buf_init(&uraw);
+        CHECK(read_file_buf(bp.config_file, 65536, &uraw) == 0);
+        Arena ua; arena_init(&ua, 2048);
+        Json *uj = json_parse(&ua, uraw.data, uraw.len, NULL, 0);
+        CHECK(uj && uj->kind == J_OBJ && json_get(uj, "harnesses") == NULL);
+        arena_free(&ua); buf_free(&uraw);
+        (void)unlink(pcfg_path);
+        (void)unlink(bp.config_file);
+    }
+
+    /* 2. BsProc buffered multi-line split, CRLF strip, U+2028/U+2029 intact, stderr tail, clean reap */
+    {
+        BsProc bp;
+        const char *py_script =
+            "import sys\n"
+            "data = (\n"
+            "    '{\"n\":1}\\r\\n'\n"
+            "    '{\"n\":2,\"s\":\"a\\u2028b\\u2029c\"}\\n'\n"
+            "    '{\"n\":3}\\r\\n'\n"
+            ").encode('utf-8')\n"
+            "sys.stdout.buffer.write(data)\n"
+            "sys.stdout.buffer.flush()\n"
+            "sys.stderr.write('stderr-sentinel-line\\n')\n"
+            "sys.stderr.flush()\n";
+        char *av[] = { "python3", "-c", (char *)py_script, NULL };
+        CHECK(bs_proc_spawn(av, NULL, tdir, &bp) == 0);
+        pid_t cpid = bp.pid;
+        CHECK(cpid > 0);
+        Buf line; buf_init(&line);
+        Arena a; arena_init(&a, 1024);
+
+        CHECK(bs_proc_read_line(&bp, 3000, NULL, &line) == 1);
+        CHECK_STR(line.data, "{\"n\":1}");
+
+        CHECK(bs_proc_read_line(&bp, 3000, NULL, &line) == 1);
+        CHECK(HAS_STR(line, "\xe2\x80\xa8") && HAS_STR(line, "\xe2\x80\xa9"));
+        Json *j2 = json_parse(&a, line.data, line.len, NULL, 0);
+        CHECK(j2 && json_i64(j2, "n", 0) == 2);
+        CHECK_STR(json_str(j2, "s", ""), "a\xe2\x80\xa8" "b\xe2\x80\xa9" "c");
+
+        CHECK(bs_proc_read_line(&bp, 3000, NULL, &line) == 1);
+        CHECK_STR(line.data, "{\"n\":3}");
+        CHECK(bs_proc_read_line(&bp, 500, NULL, &line) == -1);
+
+        bs_proc_close(&bp, 300);
+        CHECK(bp.pid == -1 && bp.rbuf == NULL);
+        CHECK(strstr(bp.stderr_tail, "stderr-sentinel-line") != NULL);
+        CHECK(h_pid_gone(cpid));
+        arena_free(&a); buf_free(&line);
+
+        BsProc bad;
+        char *bad_av[] = { "bscode-no-such-bin-xyz", NULL };
+        char *bad_env[] = { "PATH=/nonexistent", NULL };
+        CHECK(bs_proc_spawn(bad_av, bad_env, tdir, &bad) != 0);
+        CHECK(strstr(bad.stderr_tail, "executable not found") != NULL);
+    }
+
+    /* Write mock pi-rpc and mock codex-rpc executable scripts */
+    char mock_pi[PATH_MAX], mock_codex[PATH_MAX], pi_abort_log[PATH_MAX], cx_int_log[PATH_MAX];
+    join_path(mock_pi, sizeof(mock_pi), tdir, "mock_pi.py");
+    join_path(mock_codex, sizeof(mock_codex), tdir, "mock_codex.py");
+    join_path(pi_abort_log, sizeof(pi_abort_log), tdir, "pi_abort.log");
+    join_path(cx_int_log, sizeof(cx_int_log), tdir, "cx_int.log");
+
+    static const char k_mock_pi_py[] =
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "pid = os.getpid()\n"
+        "compacts = 0\n"
+        "def emit(obj):\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "while True:\n"
+        "    raw = sys.stdin.readline()\n"
+        "    if not raw:\n"
+        "        break\n"
+        "    raw = raw.strip()\n"
+        "    if not raw:\n"
+        "        continue\n"
+        "    msg = json.loads(raw)\n"
+        "    tp = msg.get('type')\n"
+        "    rid = msg.get('id', '')\n"
+        "    if tp == 'compact':\n"
+        "        compacts += 1\n"
+        "        emit({'type': 'response', 'id': rid, 'success': True})\n"
+        "    elif tp == 'prompt':\n"
+        "        p = msg.get('message', '')\n"
+        "        emit({'type': 'response', 'id': rid, 'success': True})\n"
+        "        if p == 'turn1-approve' or p == 'turn1-deny':\n"
+        "            emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'thinking_delta', 'delta': 'pi-think-1'}})\n"
+        "            emit({'type': 'tool_execution_start', 'toolName': 'bash', 'args': {'command': 'echo hi'}})\n"
+        "            emit({'type': 'extension_ui_request', 'id': 'ui-1', 'method': 'confirm', 'title': 'confirm run', 'message': 'run echo?'})\n"
+        "            ui_resp = json.loads(sys.stdin.readline())\n"
+        "            conf = ui_resp.get('confirmed')\n"
+        "            assert ui_resp.get('type') == 'extension_ui_response' and ui_resp.get('id') == 'ui-1'\n"
+        "            emit({'type': 'tool_execution_end', 'toolName': 'bash', 'isError': False, 'result': {'content': [{'type': 'text', 'text': 'tool-out-1'}]}})\n"
+        "            txt = f'pi-t1 pid={pid} confirmed={conf} env={os.environ.get(\"PI_TEST_ENV\", \"\")}' if p == 'turn1-approve' else f'pi-deny confirmed={conf}'\n"
+        "            emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': txt}})\n"
+        "            emit({'type': 'message_end', 'message': {'role': 'assistant', 'stopReason': 'stop', 'usage': {'input': 111, 'output': 22, 'cacheRead': 33}, 'content': [{'type': 'text', 'text': txt}]}})\n"
+        "            emit({'type': 'agent_settled'})\n"
+        "        elif p == 'turn2-reuse':\n"
+        "            txt = f'pi-t2 pid={pid} compacts={compacts}'\n"
+        "            emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': txt}})\n"
+        "            emit({'type': 'message_end', 'message': {'role': 'assistant', 'stopReason': 'stop', 'content': [{'type': 'text', 'text': txt}]}})\n"
+        "            emit({'type': 'agent_settled'})\n"
+        "        elif p == 'legacy-end':\n"
+        "            emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'legacy-ok'}})\n"
+        "            emit({'type': 'message_end', 'message': {'role': 'assistant', 'stopReason': 'stop', 'content': [{'type': 'text', 'text': 'legacy-ok'}]}})\n"
+        "            emit({'type': 'agent_end', 'willRetry': False})\n"
+        "        elif p == 'cancel-me':\n"
+        "            emit({'type': 'message_update', 'assistantMessageEvent': {'type': 'text_delta', 'delta': 'CANCEL_NOW'}})\n"
+        "            while True:\n"
+        "                sub = sys.stdin.readline()\n"
+        "                if not sub:\n"
+        "                    break\n"
+        "                sm = json.loads(sub.strip())\n"
+        "                if sm.get('type') == 'abort':\n"
+        "                    lf = os.environ.get('PI_ABORT_LOG', '')\n"
+        "                    if lf:\n"
+        "                        open(lf, 'w').write('abort')\n"
+        "                    emit({'type': 'agent_end', 'willRetry': False})\n"
+        "                    break\n";
+    CHECK(write_atomic(mock_pi, k_mock_pi_py, strlen(k_mock_pi_py), 0755) == 0);
+
+    static const char k_mock_codex_py[] =
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "pid = os.getpid()\n"
+        "thread_id = f'thr-{pid}'\n"
+        "turn_seq = 0\n"
+        "compacts = 0\n"
+        "init_order = []\n"
+        "thread_params = {}\n"
+        "def emit(obj):\n"
+        "    assert 'jsonrpc' not in obj\n"
+        "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "while True:\n"
+        "    raw = sys.stdin.readline()\n"
+        "    if not raw:\n"
+        "        break\n"
+        "    raw = raw.strip()\n"
+        "    if not raw:\n"
+        "        continue\n"
+        "    msg = json.loads(raw)\n"
+        "    m = msg.get('method', '')\n"
+        "    mid = msg.get('id')\n"
+        "    params = msg.get('params') or {}\n"
+        "    if m == 'initialize':\n"
+        "        init_order.append('init')\n"
+        "        emit({'id': mid, 'result': {'serverInfo': {'name': 'mock-codex'}}})\n"
+        "    elif m == 'initialized':\n"
+        "        init_order.append('initialized')\n"
+        "    elif m == 'thread/start':\n"
+        "        assert init_order == ['init', 'initialized'], f'bad init_order={init_order}'\n"
+        "        thread_params = params\n"
+        "        emit({'method': 'remoteControl/status/changed', 'params': {'status': 'connected'}})\n"
+        "        emit({'id': mid, 'result': {'thread': {'id': thread_id}, 'model': 'mock-codex-m'}})\n"
+        "    elif m == 'thread/compact/start':\n"
+        "        assert params.get('threadId') == thread_id\n"
+        "        compacts += 1\n"
+        "        emit({'id': mid, 'result': {}})\n"
+        "    elif m == 'turn/start':\n"
+        "        assert params.get('threadId') == thread_id\n"
+        "        turn_seq += 1\n"
+        "        tid = f'turn-{turn_seq}'\n"
+        "        emit({'id': mid, 'result': {'turn': {'id': tid}}})\n"
+        "        prompt = params['input'][0]['text']\n"
+        "        if prompt == 'codex-t1':\n"
+        "            emit({'method': 'item/reasoning/textDelta', 'params': {'delta': 'cx-think-1'}})\n"
+        "            emit({'method': 'item/started', 'params': {'item': {'type': 'commandExecution', 'command': 'ls -la'}}})\n"
+        "            emit({'id': 'sr-cmd-1', 'method': 'item/commandExecution/requestApproval', 'params': {'command': 'ls -la', 'reason': 'inspect'}})\n"
+        "            r1 = json.loads(sys.stdin.readline())\n"
+        "            d1 = r1.get('result', {}).get('decision', '')\n"
+        "            emit({'method': 'item/completed', 'params': {'item': {'type': 'commandExecution', 'status': 'completed', 'aggregatedOutput': 'file_a\\n'}}})\n"
+        "            emit({'method': 'item/started', 'params': {'item': {'type': 'fileChange', 'changes': [{'path': 'foo.c'}]}}})\n"
+        "            emit({'id': 'sr-fc-1', 'method': 'item/fileChange/requestApproval', 'params': {'grantRoot': '/tmp', 'reason': 'patch'}})\n"
+        "            r2 = json.loads(sys.stdin.readline())\n"
+        "            d2 = r2.get('result', {}).get('decision', '')\n"
+        "            emit({'id': 'sr-cmd-2', 'method': 'item/commandExecution/requestApproval', 'params': {'command': 'rm x', 'reason': 'cleanup'}})\n"
+        "            r3 = json.loads(sys.stdin.readline())\n"
+        "            d3 = r3.get('result', {}).get('decision', '')\n"
+        "            emit({'id': 'sr-unk-1', 'method': 'client/unsupportedPing', 'params': {}})\n"
+        "            ru = json.loads(sys.stdin.readline())\n"
+        "            unk = ru.get('error', {}).get('code', 0)\n"
+        "            emit({'method': 'item/completed', 'params': {'item': {'type': 'fileChange', 'status': 'completed', 'changes': [{'path': 'foo.c'}]}}})\n"
+        "            emit({'method': 'thread/tokenUsage/updated', 'params': {'tokenUsage': {'last': {'inputTokens': 210, 'outputTokens': 55, 'cachedInputTokens': 40}}}})\n"
+        "            has_m = 'model' in thread_params\n"
+        "            txt = f'cx-t1 pid={pid} thread={thread_id} d={d1},{d2},{d3} unk={unk} has_model={has_m} model={thread_params.get(\"model\", \"\")}'\n"
+        "            emit({'method': 'item/agentMessage/delta', 'params': {'delta': txt}})\n"
+        "            emit({'method': 'turn/completed', 'params': {'turn': {'id': tid, 'status': 'completed'}}})\n"
+        "        elif prompt == 'codex-t2':\n"
+        "            txt = f'cx-t2 pid={pid} thread={thread_id} compacts={compacts}'\n"
+        "            emit({'method': 'item/agentMessage/delta', 'params': {'delta': txt}})\n"
+        "            emit({'method': 'turn/completed', 'params': {'turn': {'id': tid, 'status': 'completed'}}})\n"
+        "        elif prompt == 'codex-cancel':\n"
+        "            emit({'method': 'item/agentMessage/delta', 'params': {'delta': 'CANCEL_NOW'}})\n"
+        "            while True:\n"
+        "                sub = sys.stdin.readline()\n"
+        "                if not sub:\n"
+        "                    break\n"
+        "                sm = json.loads(sub.strip())\n"
+        "                if sm.get('method') == 'turn/interrupt':\n"
+        "                    sp = sm.get('params') or {}\n"
+        "                    assert sp.get('threadId') == thread_id and sp.get('turnId') == tid\n"
+        "                    lf = os.environ.get('CODEX_INT_LOG', '')\n"
+        "                    if lf:\n"
+        "                        open(lf, 'w').write('interrupt')\n"
+        "                    emit({'id': sm.get('id'), 'result': {}})\n"
+        "                    emit({'method': 'turn/completed', 'params': {'turn': {'id': tid, 'status': 'interrupted'}}})\n"
+        "                    break\n";
+    CHECK(write_atomic(mock_codex, k_mock_codex_py, strlen(k_mock_codex_py), 0755) == 0);
+    setenv("PI_ABORT_LOG", pi_abort_log, 1);
+    setenv("CODEX_INT_LOG", cx_int_log, 1);
+
+    /* 3. Mock pi-rpc end-to-end C test */
+    {
+        BsConfig cfg; config_init_defaults(&cfg);
+        free(cfg.harness); cfg.harness = bs_strdup("mock-pi");
+        free(cfg.mode); cfg.mode = bs_strdup("ask");
+        cfg.no_mcp = true; cfg.update_check = false;
+        h_add_custom(&cfg, "mock-pi", "pi-rpc", mock_pi, "mock pi", NULL, 0, "PI_TEST_ENV", "pi-ok");
+
+        AgentSession s; memset(&s, 0, sizeof(s));
+        CHECK(agent_start(&s, &cfg, tdir, NULL, false, false) == 0);
+        CHECK_STR(s.harness, "mock-pi");
+        volatile sig_atomic_t cancel = 0;
+        HEvCap ev; h_ev_init(&ev, &cancel);
+        HApproveCap app = {0};
+        app.decisions[0] = APPROVE_ONCE; app.n_decisions = 1;
+        buf_init(&app.seen_tools); buf_init(&app.seen_summaries);
+        s.ev_cb = h_capture_ev_cb; s.ev_ctx = &ev;
+        s.tctx.approve_cb = h_approve_cb; s.tctx.approve_ctx = &app;
+        s.tctx.cancel_flag = &cancel;
+
+        /* Turn 1: approved confirm, streaming thinking/delta/tools/usage, agent_settled */
+        Buf out; buf_init(&out); LlmErrorCode code = LLM_OK;
+        CHECK(agent_run_turn(&s, "turn1-approve", NULL, 0, &out, &code) == 0 && code == LLM_OK);
+        CHECK(HAS_STR(out, "pi-t1") && HAS_STR(out, "confirmed=True") && HAS_STR(out, "env=pi-ok"));
+        CHECK(HAS_STR(ev.thinking, "pi-think-1") && HAS_STR(ev.delta, "pi-t1"));
+        CHECK(HAS_STR(ev.tool_start, "bash:") && HAS_STR(ev.tool_start, "echo hi"));
+        CHECK(HAS_STR(ev.tool_end, "bash:tool-out-1"));
+        CHECK(ev.saw_stats && s.last_stats.prompt_tokens == 111 && s.last_stats.completion_tokens == 22 && s.last_stats.cached_tokens == 33);
+        CHECK(app.calls == 1 && HAS_STR(app.seen_tools, "pi") && HAS_STR(app.seen_summaries, "confirm run"));
+        CHECK(!s.any_declined);
+        pid_t pi_pid = h_parse_pid(out.data, "pid=");
+        CHECK(pi_pid > 0);
+
+        /* Compact */
+        CHECK(agent_compact(&s) == 0);
+
+        /* Turn 2: persistent subprocess reuse */
+        buf_clear(&out); h_ev_reset(&ev);
+        CHECK(agent_run_turn(&s, "turn2-reuse", NULL, 0, &out, &code) == 0 && code == LLM_OK);
+        CHECK(h_parse_pid(out.data, "pid=") == pi_pid);
+        CHECK(HAS_STR(out, "compacts=1"));
+
+        /* agent_set_harness does NOT clobber s.cfg.harness, shuts down child, logs switch */
+        CHECK(agent_set_harness(&s, "native") == 0);
+        CHECK_STR(s.harness, "native");
+        CHECK_STR(s.cfg.harness, "mock-pi");
+        CHECK(s.harness_rt == NULL && h_pid_gone(pi_pid));
+
+        Buf splain; buf_init(&splain);
+        CHECK(h_read_session_plain(s.session_file, &splain));
+        CHECK(HAS_STR(splain, "\"type\":\"turn/start\"") && HAS_STR(splain, "\"harness\":\"mock-pi\""));
+        CHECK(HAS_STR(splain, "\"type\":\"harness/switch\"") && HAS_STR(splain, "\"harness\":\"native\""));
+        buf_free(&splain);
+
+        /* Denied confirm sets any_declined */
+        CHECK(agent_set_harness(&s, "mock-pi") == 0);
+        app.calls = 0; app.decisions[0] = APPROVE_DENY; app.n_decisions = 1;
+        s.any_declined = false;
+        buf_clear(&out); h_ev_reset(&ev);
+        CHECK(agent_run_turn(&s, "turn1-deny", NULL, 0, &out, &code) == 0 && code == LLM_OK);
+        CHECK(HAS_STR(out, "pi-deny confirmed=False") && s.any_declined);
+
+        /* Older Pi fallback: agent_end with willRetry:false (no agent_settled) */
+        buf_clear(&out); h_ev_reset(&ev);
+        CHECK(agent_run_turn(&s, "legacy-end", NULL, 0, &out, &code) == 0 && code == LLM_OK);
+        CHECK_STR(out.data, "legacy-ok");
+
+        /* Cancellation triggers abort and returns LLM_INTERRUPTED */
+        cancel = 0; buf_clear(&out); h_ev_reset(&ev);
+        CHECK(agent_run_turn(&s, "cancel-me", NULL, 0, &out, &code) != 0 && code == LLM_INTERRUPTED);
+        Buf alog; buf_init(&alog);
+        CHECK(read_file_buf(pi_abort_log, 1024, &alog) == 0 && HAS_STR(alog, "abort"));
+        buf_free(&alog);
+
+        buf_free(&out); buf_free(&app.seen_tools); buf_free(&app.seen_summaries);
+        h_ev_free(&ev); agent_shutdown(&s); config_free(&cfg);
+    }
+
+    /* 4. Mock codex-rpc end-to-end C test (openrouter omits model, non-openrouter sends model) */
+    {
+        BsConfig cfg; config_init_defaults(&cfg);
+        free(cfg.harness); cfg.harness = bs_strdup("mock-codex");
+        free(cfg.provider); cfg.provider = bs_strdup("openrouter");
+        free(cfg.model); cfg.model = bs_strdup("acme/or-model");
+        free(cfg.mode); cfg.mode = bs_strdup("ask");
+        cfg.no_mcp = true; cfg.update_check = false;
+        h_add_custom(&cfg, "mock-codex", "codex-rpc", mock_codex, "mock codex", NULL, 0, NULL, NULL);
+
+        AgentSession s; memset(&s, 0, sizeof(s));
+        CHECK(agent_start(&s, &cfg, tdir, NULL, false, true) == 0);
+        CHECK_STR(s.harness, "mock-codex");
+        CHECK_STR(s.provider, "openrouter");
+        volatile sig_atomic_t cancel = 0;
+        HEvCap ev; h_ev_init(&ev, &cancel);
+        HApproveCap app = {0};
+        app.decisions[0] = APPROVE_ONCE;
+        app.decisions[1] = APPROVE_ALWAYS;
+        app.decisions[2] = APPROVE_DENY;
+        app.n_decisions = 3;
+        buf_init(&app.seen_tools); buf_init(&app.seen_summaries);
+        s.ev_cb = h_capture_ev_cb; s.ev_ctx = &ev;
+        s.tctx.approve_cb = h_approve_cb; s.tctx.approve_ctx = &app;
+        s.tctx.cancel_flag = &cancel;
+
+        Buf out; buf_init(&out); LlmErrorCode code = LLM_OK;
+        CHECK(agent_run_turn(&s, "codex-t1", NULL, 0, &out, &code) == 0 && code == LLM_OK);
+        CHECK(HAS_STR(out, "d=accept,acceptForSession,decline"));
+        CHECK(HAS_STR(out, "unk=-32601"));
+        CHECK(HAS_STR(out, "has_model=False"));
+        CHECK(s.any_declined && app.calls == 3);
+        CHECK(HAS_STR(ev.thinking, "cx-think-1"));
+        CHECK(HAS_STR(ev.tool_start, "bash:") && HAS_STR(ev.tool_start, "ls -la"));
+        CHECK(HAS_STR(ev.tool_start, "file_change:") && HAS_STR(ev.tool_start, "foo.c"));
+        CHECK(HAS_STR(ev.tool_end, "bash:file_a"));
+        CHECK(HAS_STR(ev.tool_end, "file_change:foo.c"));
+        CHECK(ev.saw_stats && s.last_stats.prompt_tokens == 210 && s.last_stats.completion_tokens == 55 && s.last_stats.cached_tokens == 40);
+        pid_t cx_pid = h_parse_pid(out.data, "pid=");
+        char cx_thr[64] = "";
+        const char *tp = strstr(out.data ? out.data : "", "thread=");
+        if (tp) {
+            tp += 7;
+            size_t k = 0;
+            while (tp[k] && tp[k] != ' ' && k + 1 < sizeof(cx_thr)) { cx_thr[k] = tp[k]; k++; }
+            cx_thr[k] = '\0';
+        }
+        CHECK(cx_pid > 0 && cx_thr[0] != '\0');
+
+        CHECK(agent_compact(&s) == 0);
+
+        buf_clear(&out); h_ev_reset(&ev);
+        CHECK(agent_run_turn(&s, "codex-t2", NULL, 0, &out, &code) == 0 && code == LLM_OK);
+        CHECK(h_parse_pid(out.data, "pid=") == cx_pid);
+        char want_thr[80]; snprintf(want_thr, sizeof(want_thr), "thread=%s", cx_thr);
+        CHECK(HAS_STR(out, want_thr) && HAS_STR(out, "compacts=1"));
+
+        cancel = 0; buf_clear(&out); h_ev_reset(&ev);
+        CHECK(agent_run_turn(&s, "codex-cancel", NULL, 0, &out, &code) != 0 && code == LLM_INTERRUPTED);
+        Buf ilog; buf_init(&ilog);
+        CHECK(read_file_buf(cx_int_log, 1024, &ilog) == 0 && HAS_STR(ilog, "interrupt"));
+        buf_free(&ilog);
+
+        buf_free(&out); buf_free(&app.seen_tools); buf_free(&app.seen_summaries);
+        h_ev_free(&ev); agent_shutdown(&s);
+
+        /* Non-openrouter provider DOES send model in thread/start */
+        free(cfg.provider); cfg.provider = bs_strdup("mockloc");
+        free(cfg.model); cfg.model = bs_strdup("local-cx-1");
+        AgentSession s2; memset(&s2, 0, sizeof(s2));
+        CHECK(agent_start(&s2, &cfg, tdir, NULL, false, true) == 0);
+        CHECK_STR(s2.provider, "mockloc");
+        s2.tctx.mode = MODE_ALWAYS_APPROVE;
+        Buf out2; buf_init(&out2);
+        CHECK(agent_run_turn(&s2, "codex-t1", NULL, 0, &out2, &code) == 0 && code == LLM_OK);
+        CHECK(HAS_STR(out2, "has_model=True model=local-cx-1"));
+        buf_free(&out2); agent_shutdown(&s2); config_free(&cfg);
+    }
+
+    /* 5. Mid-session switch: native -> mock-pi -> mock-codex -> native */
+    {
+        BsConfig cfg; config_init_defaults(&cfg);
+        free(cfg.harness); cfg.harness = bs_strdup("native");
+        cfg.no_mcp = true; cfg.update_check = false;
+        h_add_custom(&cfg, "mock-pi", "pi-rpc", mock_pi, "mock pi", NULL, 0, NULL, NULL);
+        h_add_custom(&cfg, "mock-codex", "codex-rpc", mock_codex, "mock codex", NULL, 0, NULL, NULL);
+
+        AgentSession s; memset(&s, 0, sizeof(s));
+        CHECK(agent_start(&s, &cfg, tdir, NULL, false, false) == 0);
+        CHECK_STR(s.harness, "native");
+
+        Buf out; buf_init(&out); LlmErrorCode code = LLM_OK;
+        CHECK(agent_set_harness(&s, "mock-pi") == 0 && !strcmp(s.harness, "mock-pi"));
+        CHECK(agent_run_turn(&s, "turn2-reuse", NULL, 0, &out, &code) == 0 && code == LLM_OK);
+        pid_t pi_pid = h_parse_pid(out.data, "pid=");
+        CHECK(pi_pid > 0 && kill(pi_pid, 0) == 0);
+
+        CHECK(agent_set_harness(&s, "mock-codex") == 0 && !strcmp(s.harness, "mock-codex"));
+        CHECK(h_pid_gone(pi_pid));
+        buf_clear(&out);
+        CHECK(agent_run_turn(&s, "codex-t2", NULL, 0, &out, &code) == 0 && code == LLM_OK);
+        pid_t cx_pid = h_parse_pid(out.data, "pid=");
+        CHECK(cx_pid > 0 && kill(cx_pid, 0) == 0);
+
+        CHECK(agent_set_harness(&s, "native") == 0 && !strcmp(s.harness, "native"));
+        CHECK(s.harness_rt == NULL && h_pid_gone(cx_pid));
+
+        Buf splain; buf_init(&splain);
+        CHECK(h_read_session_plain(s.session_file, &splain));
+        CHECK(HAS_STR(splain, "\"type\":\"harness/switch\"") && HAS_STR(splain, "\"harness\":\"mock-pi\""));
+        CHECK(HAS_STR(splain, "\"harness\":\"mock-codex\"") && HAS_STR(splain, "\"harness\":\"native\""));
+        buf_free(&splain); buf_free(&out);
+        agent_shutdown(&s); config_free(&cfg);
+    }
+
+    /* 6. TUI harness pill rendering at wide (120 cols), narrow (50 cols), and overflow boundary */
+    {
+        BsConfig cfg; config_init_defaults(&cfg);
+        cfg.no_mcp = true; cfg.update_check = false;
+        h_add_custom(&cfg, "mock-pi", "pi-rpc", mock_pi, "mock pi", NULL, 0, NULL, NULL);
+        h_add_custom(&cfg, "mock-codex", "codex-rpc", mock_codex, "mock codex", NULL, 0, NULL, NULL);
+
+        AgentSession s; memset(&s, 0, sizeof(s));
+        CHECK(agent_start(&s, &cfg, tdir, NULL, false, true) == 0);
+        TuiState ts; p2_init_tui(&ts, &s);
+        char rbuf[65536];
+        const char *hnames[] = { "native", "mock-pi", "mock-codex" };
+        const char *pills[] = { " native ", " mock-pi ", " mock-codex " };
+        char pi_pill_seq[96], cx_pill_seq[96];
+        snprintf(pi_pill_seq, sizeof(pi_pill_seq), "\x1b[48;2;%u;%u;%um mock-pi ",
+                 TUI_PAL[C_CYAN].r, TUI_PAL[C_CYAN].g, TUI_PAL[C_CYAN].b);
+        snprintf(cx_pill_seq, sizeof(cx_pill_seq), "\x1b[48;2;%u;%u;%um mock-codex ",
+                 TUI_PAL[C_MAGENTA].r, TUI_PAL[C_MAGENTA].g, TUI_PAL[C_MAGENTA].b);
+        for (size_t i = 0; i < 3; i++) {
+            CHECK(agent_set_harness(&s, hnames[i]) == 0);
+            ts.cols = 120; ts.rows = 36; ts.prev_cols = 0; ts.prev_rows = 0;
+            size_t nw = capture_tui_render(&ts, rbuf, sizeof(rbuf));
+            CHECK(nw > 0 && ts.bar_harness_x0 > 0 && ts.bar_harness_x1 >= ts.bar_harness_x0 && ts.bar_harness_x1 <= 120);
+            CHECK(strstr(rbuf, pills[i]) != NULL);
+            if (i == 1) CHECK(strstr(rbuf, pi_pill_seq) != NULL && strstr(rbuf, "\x1b[1m") != NULL);
+            if (i == 2) CHECK(strstr(rbuf, cx_pill_seq) != NULL && strstr(rbuf, "\x1b[1m") != NULL);
+
+            ts.cols = 50; ts.rows = 24; ts.prev_cols = 0; ts.prev_rows = 0;
+            size_t nn = capture_tui_render(&ts, rbuf, sizeof(rbuf));
+            CHECK(nn > 0 && ts.bar_harness_x1 <= 50);
+            if (ts.bar_harness_x0 > 0) CHECK(strstr(rbuf, pills[i]) != NULL);
+        }
+
+        /* Direct pill helper checks exact fit and overflow guard */
+        CHECK(agent_set_harness(&s, "mock-pi") == 0);
+        Buf pb; buf_init(&pb);
+        int used = 5;
+        int w_ok = tui_render_harness_pill(&ts, &pb, &used, 50);
+        CHECK(w_ok == (int)strlen(" mock-pi ") && used == 5 + w_ok);
+        CHECK(ts.bar_harness_x0 == 6 && ts.bar_harness_x1 == 14 && HAS_STR(pb, " mock-pi "));
+        buf_clear(&pb);
+        used = 46;
+        CHECK(tui_render_harness_pill(&ts, &pb, &used, 50) == 0);
+        CHECK(ts.bar_harness_x0 == 0 && ts.bar_harness_x1 == 0 && pb.len == 0 && used == 46);
+        buf_free(&pb);
+
+        v223_cleanup_tui(&ts, false);
+        agent_shutdown(&s); config_free(&cfg);
+    }
+
+    unsetenv("PI_ABORT_LOG");
+    unsetenv("CODEX_INT_LOG");
+    (void)unlink(mock_pi); (void)unlink(mock_codex);
+    (void)unlink(pi_abort_log); (void)unlink(cx_int_log);
+    rm_tree(tdir);
+
+    if (saved_home[0]) setenv("HOME", saved_home, 1); else unsetenv("HOME");
+    if (saved_bs[0]) setenv("BS_HOME", saved_bs, 1); else unsetenv("BS_HOME");
+    if (saved_h[0]) setenv("BS_HARNESS", saved_h, 1); else unsetenv("BS_HARNESS");
+}
+
+/* ---------- Phase 2: bs-jsonl, plugin discovery, reasoning_display & TUI ---------- */
+
+static void strip_ansi_text(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    size_t j = 0;
+    const unsigned char *p = (const unsigned char *)(src ? src : "");
+    while (*p && j + 1 < cap) {
+        if (*p == 0x1b) {
+            p++;
+            if (*p == '[') {
+                p++;
+                while (*p && !(*p >= 0x40 && *p <= 0x7e)) p++;
+                unsigned char fin = *p;
+                if (*p) p++;
+                if ((fin == 'H' || fin == 'f') && j > 0 && dst[j - 1] != '\n')
+                    dst[j++] = '\n';
+            } else if (*p == ']') {
+                p++;
+                while (*p && *p != 0x07 && !(*p == 0x1b && p[1] == '\\')) p++;
+                if (*p == 0x07) p++;
+                else if (*p == 0x1b && p[1] == '\\') p += 2;
+            } else if (*p) {
+                p++;
+            }
+            continue;
+        }
+        dst[j++] = (char)*p++;
+    }
+    dst[j] = '\0';
+}
+
+typedef struct {
+    Buf thinking, delta, tool_start, tool_end, status, error;
+    Buf sub_start, sub_delta, sub_end;
+    LiveStats last_stats, sub_end_stats;
+    bool saw_stats, sub_end_ok, sub_end_has_stats;
+    volatile sig_atomic_t *cancel;
+} H2EvCap;
+
+static void h2_capture_ev_cb(const AgentUiEvent *ev, void *ctx) {
+    H2EvCap *c = (H2EvCap *)ctx;
+    if (!ev || !ev->kind || !c) return;
+    if (!strcmp(ev->kind, "thinking") && ev->text) buf_puts(&c->thinking, ev->text);
+    else if (!strcmp(ev->kind, "delta") && ev->text) {
+        buf_puts(&c->delta, ev->text);
+        if (c->cancel && strstr(ev->text, "CANCEL_NOW"))
+            __atomic_store_n(c->cancel, 1, __ATOMIC_RELEASE);
+    } else if (!strcmp(ev->kind, "tool_start")) {
+        buf_printf(&c->tool_start, "%s:%s\n", ev->tool ? ev->tool : "", ev->text ? ev->text : "");
+    } else if (!strcmp(ev->kind, "tool_end")) {
+        buf_printf(&c->tool_end, "%s:%s\n", ev->tool ? ev->tool : "", ev->text ? ev->text : "");
+    } else if (!strcmp(ev->kind, "subagent_start")) {
+        buf_printf(&c->sub_start, "%s:%s\n", ev->tool ? ev->tool : "", ev->text ? ev->text : "");
+    } else if (!strcmp(ev->kind, "subagent_delta")) {
+        buf_printf(&c->sub_delta, "%s:%s\n", ev->tool ? ev->tool : "", ev->text ? ev->text : "");
+    } else if (!strcmp(ev->kind, "subagent_end")) {
+        buf_printf(&c->sub_end, "%s:%s\n", ev->tool ? ev->tool : "", ev->text ? ev->text : "");
+        c->sub_end_ok = ev->ok;
+        if (ev->stats) { c->sub_end_stats = *ev->stats; c->sub_end_has_stats = true; }
+    } else if (!strcmp(ev->kind, "status") && ev->text) {
+        buf_printf(&c->status, "%s\n", ev->text);
+    } else if (!strcmp(ev->kind, "error") && ev->text) {
+        buf_printf(&c->error, "%s\n", ev->text);
+    } else if (!strcmp(ev->kind, "stats") && ev->stats) {
+        c->last_stats = *ev->stats;
+        c->saw_stats = true;
+    }
+}
+
+static void h2_ev_init(H2EvCap *c, volatile sig_atomic_t *cancel) {
+    memset(c, 0, sizeof(*c));
+    buf_init(&c->thinking); buf_init(&c->delta);
+    buf_init(&c->tool_start); buf_init(&c->tool_end);
+    buf_init(&c->sub_start); buf_init(&c->sub_delta); buf_init(&c->sub_end);
+    buf_init(&c->status); buf_init(&c->error);
+    c->cancel = cancel;
+}
+
+static void h2_ev_reset(H2EvCap *c) {
+    buf_clear(&c->thinking); buf_clear(&c->delta);
+    buf_clear(&c->tool_start); buf_clear(&c->tool_end);
+    buf_clear(&c->sub_start); buf_clear(&c->sub_delta); buf_clear(&c->sub_end);
+    buf_clear(&c->status); buf_clear(&c->error);
+    memset(&c->last_stats, 0, sizeof(c->last_stats));
+    memset(&c->sub_end_stats, 0, sizeof(c->sub_end_stats));
+    c->saw_stats = false; c->sub_end_ok = false; c->sub_end_has_stats = false;
+}
+
+static void h2_ev_free(H2EvCap *c) {
+    buf_free(&c->thinking); buf_free(&c->delta);
+    buf_free(&c->tool_start); buf_free(&c->tool_end);
+    buf_free(&c->sub_start); buf_free(&c->sub_delta); buf_free(&c->sub_end);
+    buf_free(&c->status); buf_free(&c->error);
+}
+
+static void test_harnesses_phase2_suite(void) {
+    char saved_home[PATH_MAX] = "", saved_bs[PATH_MAX] = "", saved_h[128] = "", saved_rd[128] = "";
+    const char *eh = getenv("HOME"), *eb = getenv("BS_HOME"), *ehar = getenv("BS_HARNESS"), *erd = getenv("BS_REASONING_DISPLAY");
+    if (eh) snprintf(saved_home, sizeof(saved_home), "%s", eh);
+    if (eb) snprintf(saved_bs, sizeof(saved_bs), "%s", eb);
+    if (ehar) snprintf(saved_h, sizeof(saved_h), "%s", ehar);
+    if (erd) snprintf(saved_rd, sizeof(saved_rd), "%s", erd);
+
+    char tdir[PATH_MAX], iso_home[PATH_MAX], iso_bs[PATH_MAX], proj[PATH_MAX], proj_bs[PATH_MAX];
+    join_path(tdir, sizeof(tdir), g_root, "harness_p2");
+    join_path(iso_home, sizeof(iso_home), tdir, "home");
+    join_path(iso_bs, sizeof(iso_bs), tdir, "bshome");
+    join_path(proj, sizeof(proj), tdir, "proj");
+    join_path(proj_bs, sizeof(proj_bs), proj, ".bs");
+    CHECK(ensure_dir_p(iso_home, 0700) == 0);
+    CHECK(ensure_dir_p(iso_bs, 0700) == 0);
+    CHECK(ensure_dir_p(proj_bs, 0755) == 0);
+    setenv("HOME", iso_home, 1);
+    setenv("BS_HOME", iso_bs, 1);
+    unsetenv("BS_HARNESS");
+    unsetenv("BS_REASONING_DISPLAY");
+
+    /* 1. bs-jsonl full turn via mock Python plugin */
+    {
+        char mock_plg[PATH_MAX], in_log[PATH_MAX], pid_file[PATH_MAX];
+        join_path(mock_plg, sizeof(mock_plg), tdir, "mock_plugin.py");
+        join_path(in_log, sizeof(in_log), tdir, "plugin_in.jsonl");
+        join_path(pid_file, sizeof(pid_file), tdir, "plugin_pid.txt");
+
+        static const char k_mock_plg_py[] =
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "log_p = os.environ.get('PLG_IN_LOG', '')\n"
+            "pid_p = os.environ.get('PLG_PID_FILE', '')\n"
+            "if pid_p:\n"
+            "    with open(pid_p, 'w') as pf:\n"
+            "        pf.write(str(os.getpid()))\n"
+            "def log_msg(m):\n"
+            "    if log_p:\n"
+            "        with open(log_p, 'a') as lf:\n"
+            "            lf.write(json.dumps(m) + '\\n')\n"
+            "            lf.flush()\n"
+            "def emit(obj):\n"
+            "    sys.stdout.write(json.dumps(obj) + '\\n')\n"
+            "    sys.stdout.flush()\n"
+            "def read_msg():\n"
+            "    raw = sys.stdin.readline()\n"
+            "    if not raw:\n"
+            "        return None\n"
+            "    m = json.loads(raw.strip())\n"
+            "    log_msg(m)\n"
+            "    return m\n"
+            "while True:\n"
+            "    msg = read_msg()\n"
+            "    if msg is None:\n"
+            "        break\n"
+            "    tp = msg.get('type', '')\n"
+            "    if tp == 'start':\n"
+            "        emit({'type': 'ready', 'version': 1})\n"
+            "    elif tp == 'turn':\n"
+            "        p = msg.get('prompt', '')\n"
+            "        if p == 'full-turn':\n"
+            "            emit({'type': 'thinking', 'delta': 'plg-think-1 '})\n"
+            "            emit({'type': 'reasoning', 'text': 'plg-think-2'})\n"
+            "            emit({'type': 'tool_start', 'name': 'bash', 'args': {'cmd': 'ls', 'n': 2}})\n"
+            "            emit({'type': 'tool_end', 'name': 'bash', 'output': 'ok-out', 'ok': True})\n"
+            "            emit({'type': 'subagent_start', 'id': 'sub-1', 'task': 'explore'})\n"
+            "            emit({'type': 'subagent_delta', 'id': 'sub-1', 'delta': 'sub-chunk'})\n"
+            "            emit({'type': 'subagent_end', 'id': 'sub-1', 'ok': True, 'text': 'sub-done',\n"
+            "                  'stats': {'prompt_tokens': 10, 'completion_tokens': 5, 'cached_tokens': 2}})\n"
+            "            emit({'type': 'plan', 'todos': [{'id': '1', 'content': 'step-one', 'status': 'completed'}]})\n"
+            "            emit({'type': 'approve', 'id': 7, 'tool': 'bash', 'summary': 'run num'})\n"
+            "            read_msg()\n"
+            "            emit({'type': 'approve', 'id': 'str-9', 'tool': 'write', 'summary': 'run always'})\n"
+            "            read_msg()\n"
+            "            emit({'type': 'approve', 'id': 'str-10', 'tool': 'bash', 'summary': 'run deny'})\n"
+            "            read_msg()\n"
+            "            emit({'type': 'stats', 'prompt_tokens': 150, 'completion_tokens': 40,\n"
+            "                  'cached_tokens': 30, 'ttft_ms': 12.5, 'decode_tok_s': 88.0, 'total_ms': 500.0})\n"
+            "            emit({'type': 'delta', 'text': 'hello '})\n"
+            "            emit({'type': 'text', 'text': 'world'})\n"
+            "            emit({'type': 'done', 'ok': True})\n"
+            "        elif p == 'cancel-me':\n"
+            "            emit({'type': 'delta', 'text': 'CANCEL_NOW'})\n"
+            "            while True:\n"
+            "                sub = read_msg()\n"
+            "                if sub is None:\n"
+            "                    break\n"
+            "                if sub.get('type') == 'abort':\n"
+            "                    emit({'type': 'done', 'ok': False, 'error': 'aborted'})\n"
+            "                    break\n"
+            "    elif tp == 'compact':\n"
+            "        emit({'type': 'compact_done', 'ok': True})\n"
+            "    elif tp == 'shutdown':\n"
+            "        break\n";
+        CHECK(write_atomic(mock_plg, k_mock_plg_py, strlen(k_mock_plg_py), 0755) == 0);
+        setenv("PLG_IN_LOG", in_log, 1);
+        setenv("PLG_PID_FILE", pid_file, 1);
+
+        BsConfig cfg; config_init_defaults(&cfg);
+        free(cfg.harness); cfg.harness = bs_strdup("mock-plugin");
+        free(cfg.provider); cfg.provider = bs_strdup("mockp");
+        free(cfg.model); cfg.model = bs_strdup("plg-model");
+        free(cfg.mode); cfg.mode = bs_strdup("ask");
+        cfg.no_mcp = true; cfg.update_check = false;
+        h_add_custom(&cfg, "mock-plugin", "bs-jsonl", mock_plg, "mock jsonl plugin", NULL, 0, NULL, NULL);
+
+        AgentSession sess; memset(&sess, 0, sizeof(sess));
+        CHECK(agent_start(&sess, &cfg, tdir, NULL, false, false) == 0);
+        CHECK_STR(sess.harness, "mock-plugin");
+        char expected_sid[80];
+        snprintf(expected_sid, sizeof(expected_sid), "%s", sess.session_id);
+
+        volatile sig_atomic_t cancel = 0;
+        H2EvCap ev; h2_ev_init(&ev, &cancel);
+        HApproveCap app = {0};
+        app.decisions[0] = APPROVE_ONCE;
+        app.decisions[1] = APPROVE_ALWAYS;
+        app.decisions[2] = APPROVE_DENY;
+        app.n_decisions = 3;
+        buf_init(&app.seen_tools); buf_init(&app.seen_summaries);
+        sess.ev_cb = h2_capture_ev_cb; sess.ev_ctx = &ev;
+        sess.tctx.approve_cb = h_approve_cb; sess.tctx.approve_ctx = &app;
+        sess.tctx.cancel_flag = &cancel;
+
+        Buf out; buf_init(&out); LlmErrorCode code = LLM_OK;
+        CHECK(agent_run_turn(&sess, "full-turn", NULL, 0, &out, &code) == 0 && code == LLM_OK);
+        CHECK_STR(out.data, "hello world");
+        CHECK_STR(ev.delta.data, "hello world");
+        CHECK_STR(ev.thinking.data, "plg-think-1 plg-think-2");
+        CHECK(HAS_STR(ev.tool_start, "bash:{\"cmd\":\"ls\",\"n\":2}"));
+        CHECK(HAS_STR(ev.tool_end, "bash:ok-out"));
+        CHECK(HAS_STR(ev.sub_start, "sub-1:") && HAS_STR(ev.sub_start, "\"task\":\"explore\""));
+        CHECK(HAS_STR(ev.sub_delta, "sub-1:sub-chunk"));
+        CHECK(HAS_STR(ev.sub_end, "sub-1:sub-done") && ev.sub_end_ok);
+        CHECK(ev.sub_end_has_stats && ev.sub_end_stats.prompt_tokens == 10 &&
+              ev.sub_end_stats.completion_tokens == 5 && ev.sub_end_stats.cached_tokens == 2);
+        CHECK(sess.tctx.todos_json != NULL && strstr(sess.tctx.todos_json, "step-one") != NULL &&
+              strstr(sess.tctx.todos_json, "completed") != NULL);
+        CHECK(ev.saw_stats && sess.last_stats.prompt_tokens == 150 &&
+              sess.last_stats.completion_tokens == 40 && sess.last_stats.cached_tokens == 30 &&
+              fabs(sess.last_stats.decode_tok_s - 88.0) < 0.1);
+        CHECK(sess.total_in == 150 && sess.total_out == 40 && sess.total_cached == 30);
+        CHECK(app.calls == 3 && sess.any_declined);
+
+        Buf splain; buf_init(&splain);
+        CHECK(h_read_session_plain(sess.session_file, &splain));
+        CHECK(HAS_STR(splain, "plg-think-1 plg-think-2") && HAS_STR(splain, "hello world"));
+        buf_free(&splain);
+
+        CHECK(agent_compact(&sess) == 0);
+
+        cancel = 0; buf_clear(&out); h2_ev_reset(&ev);
+        CHECK(agent_run_turn(&sess, "cancel-me", NULL, 0, &out, &code) != 0 && code == LLM_INTERRUPTED);
+
+        Buf pid_buf; buf_init(&pid_buf);
+        pid_t plg_pid = -1;
+        if (read_file_buf(pid_file, 64, &pid_buf) == 0 && pid_buf.data)
+            plg_pid = (pid_t)strtol(pid_buf.data, NULL, 10);
+        buf_free(&pid_buf);
+        CHECK(plg_pid > 0);
+
+        agent_shutdown(&sess);
+        CHECK(h_pid_gone(plg_pid));
+
+        Buf lraw; buf_init(&lraw);
+        CHECK(read_file_buf(in_log, 65536, &lraw) == 0 && lraw.len > 0);
+        bool saw_start = false, saw_app_num = false, saw_app_always = false, saw_app_deny = false;
+        bool saw_compact = false, saw_abort = false, saw_shutdown = false;
+        Arena la; arena_init(&la, 4096);
+        char *cur = lraw.data;
+        while (cur && *cur) {
+            char *nl = strchr(cur, '\n');
+            size_t llen = nl ? (size_t)(nl - cur) : strlen(cur);
+            if (llen > 0) {
+                arena_reset(&la);
+                Json *m = json_parse(&la, cur, llen, NULL, 0);
+                if (m && m->kind == J_OBJ) {
+                    const char *tp = json_str(m, "type", "");
+                    if (!strcmp(tp, "start")) {
+                        saw_start = true;
+                        CHECK(json_i64(m, "version", 0) == 1);
+                        CHECK_STR(json_str(m, "cwd", ""), tdir);
+                        CHECK_STR(json_str(m, "session_id", ""), expected_sid);
+                        CHECK_STR(json_str(m, "provider", ""), "mockp");
+                        CHECK_STR(json_str(m, "model", ""), "plg-model");
+                        CHECK_STR(json_str(m, "mode", ""), "ask");
+                    } else if (!strcmp(tp, "approve_response")) {
+                        const Json *idv = json_get(m, "id");
+                        const char *dec = json_str(m, "decision", "");
+                        if (idv && idv->kind == J_NUM && idv->u.num == 7.0 && !strcmp(dec, "once"))
+                            saw_app_num = true;
+                        else if (idv && idv->kind == J_STR && idv->u.str.s && !strcmp(idv->u.str.s, "str-9") && !strcmp(dec, "always"))
+                            saw_app_always = true;
+                        else if (idv && idv->kind == J_STR && idv->u.str.s && !strcmp(idv->u.str.s, "str-10") && !strcmp(dec, "deny"))
+                            saw_app_deny = true;
+                    } else if (!strcmp(tp, "compact")) saw_compact = true;
+                    else if (!strcmp(tp, "abort")) saw_abort = true;
+                    else if (!strcmp(tp, "shutdown")) saw_shutdown = true;
+                }
+            }
+            if (!nl) break;
+            cur = nl + 1;
+        }
+        CHECK(saw_start && saw_app_num && saw_app_always && saw_app_deny);
+        CHECK(saw_compact && saw_abort && saw_shutdown);
+        arena_free(&la); buf_free(&lraw);
+        buf_free(&out); buf_free(&app.seen_tools); buf_free(&app.seen_summaries);
+        h2_ev_free(&ev); config_free(&cfg);
+        unsetenv("PLG_IN_LOG");
+        unsetenv("PLG_PID_FILE");
+        (void)unlink(mock_plg); (void)unlink(in_log); (void)unlink(pid_file);
+    }
+
+    /* 2. Drop-in plugin discovery under BS_HOME/harnesses/ */
+    char hroot[PATH_MAX], demo_dir[PATH_MAX], demo_mf[PATH_MAX], demo_ad[PATH_MAX];
+    join_path(hroot, sizeof(hroot), iso_bs, "harnesses");
+    join_path(demo_dir, sizeof(demo_dir), hroot, "demo");
+    join_path(demo_mf, sizeof(demo_mf), demo_dir, "harness.json");
+    join_path(demo_ad, sizeof(demo_ad), demo_dir, "adapter.py");
+    {
+        CHECK(ensure_dir_p(demo_dir, 0755) == 0);
+        static const char k_demo_mf[] =
+            "{\n"
+            "  \"name\": \"demo\",\n"
+            "  \"description\": \"drop-in demo\",\n"
+            "  \"protocol\": \"bs-jsonl\",\n"
+            "  \"command\": \"./adapter.py\",\n"
+            "  \"ui\": { \"badge\": \"DM\", \"color\": \"teal\", \"reasoning\": \"drawer\" }\n"
+            "}\n";
+        static const char k_demo_ad[] = "#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n";
+        CHECK(write_atomic(demo_mf, k_demo_mf, strlen(k_demo_mf), 0644) == 0);
+        CHECK(write_atomic(demo_ad, k_demo_ad, strlen(k_demo_ad), 0755) == 0);
+
+        BsPaths bp; bs_paths_get(&bp);
+        (void)unlink(bp.config_file);
+
+        BsConfig cfg; config_load(&cfg, proj, true);
+        const HarnessConfig *dh = harness_find(&cfg, "demo");
+        CHECK(dh != NULL && dh->from_plugin_dir);
+        if (dh) {
+            CHECK_STR(dh->plugin_dir, demo_dir);
+            CHECK_STR(dh->command, demo_ad);
+            CHECK_STR(dh->ui_badge, "DM");
+            CHECK_STR(dh->ui_color, "teal");
+            CHECK_STR(dh->ui_reasoning, "drawer");
+        }
+        CHECK(config_save_user(&cfg) == 0);
+        config_free(&cfg);
+
+        Buf uraw; buf_init(&uraw);
+        CHECK(read_file_buf(bp.config_file, 65536, &uraw) == 0);
+        Arena ua; arena_init(&ua, 2048);
+        Json *uj = json_parse(&ua, uraw.data, uraw.len, NULL, 0);
+        const Json *uh = uj ? json_get(uj, "harnesses") : NULL;
+        CHECK(uj && uj->kind == J_OBJ && (uh == NULL || json_get(uh, "demo") == NULL));
+        arena_free(&ua); buf_free(&uraw);
+
+        /* Explicit config.json entry with the same name overrides harness.json */
+        static const char k_ovr[] =
+            "{\"harnesses\":{\"demo\":{\"protocol\":\"bs-jsonl\",\"command\":\"/bin/echo\","
+            "\"ui\":{\"badge\":\"OV\",\"color\":\"orange\",\"reasoning\":\"status\"}}}}\n";
+        CHECK(write_atomic(bp.config_file, k_ovr, strlen(k_ovr), 0600) == 0);
+        BsConfig ocfg; config_load(&ocfg, proj, true);
+        const HarnessConfig *od = harness_find(&ocfg, "demo");
+        CHECK(od != NULL && !od->from_plugin_dir);
+        if (od) {
+            CHECK_STR(od->command, "/bin/echo");
+            CHECK_STR(od->ui_badge, "OV");
+            CHECK_STR(od->ui_color, "orange");
+            CHECK_STR(od->ui_reasoning, "status");
+        }
+        config_free(&ocfg);
+        (void)unlink(bp.config_file);
+    }
+
+    /* 3. reasoning_display setting, aliases, BS_REASONING_DISPLAY env & show_thinking sync */
+    {
+        BsConfig cfg; config_init_defaults(&cfg);
+        Buf err; buf_init(&err);
+        static const struct { const char *in, *want; bool show; } k_modes[] = {
+            { "collapsed", "collapsed", true }, { "inline", "collapsed", true },
+            { "expanded",  "expanded",  true }, { "open",   "expanded",  true },
+            { "status",    "status",    true }, { "bar",    "status",    true },
+            { "drawer",    "drawer",    true }, { "panel",  "drawer",    true },
+            { "hidden",    "hidden",    false }, { "off",   "hidden",    false },
+        };
+        for (size_t i = 0; i < sizeof(k_modes) / sizeof(k_modes[0]); i++) {
+            buf_clear(&err);
+            CHECK(setting_apply(&cfg, "reasoning_display", k_modes[i].in, false, &err) == 0);
+            CHECK_STR(cfg.reasoning_display, k_modes[i].want);
+            CHECK(cfg.show_thinking == k_modes[i].show);
+        }
+        static const char *const k_bad[] = { "bogus", "inherit", "" };
+        for (size_t i = 0; i < 3; i++) {
+            buf_clear(&err);
+            CHECK(setting_apply(&cfg, "reasoning_display", k_bad[i], false, &err) != 0);
+        }
+        CHECK(setting_apply(&cfg, "reasoning_display", "hidden", false, &err) == 0 && !cfg.show_thinking);
+        CHECK(setting_apply(&cfg, "reasoning_display", "drawer", false, &err) == 0 && cfg.show_thinking);
+        CHECK(setting_apply(&cfg, "show_thinking_blocks", "false", false, &err) == 0);
+        CHECK(!cfg.show_thinking && !strcmp(cfg.reasoning_display, "hidden"));
+        CHECK(setting_apply(&cfg, "show_thinking_blocks", "true", false, &err) == 0);
+        CHECK(cfg.show_thinking && !strcmp(cfg.reasoning_display, "collapsed"));
+
+        setenv("BS_REASONING_DISPLAY", "drawer", 1);
+        config_apply_env(&cfg);
+        CHECK_STR(cfg.reasoning_display, "drawer");
+        CHECK(cfg.show_thinking);
+        setenv("BS_REASONING_DISPLAY", "off", 1);
+        config_apply_env(&cfg);
+        CHECK_STR(cfg.reasoning_display, "hidden");
+        CHECK(!cfg.show_thinking);
+        unsetenv("BS_REASONING_DISPLAY");
+        config_free(&cfg);
+
+        /* Project .bs/config.json allows reasoningDisplay while blocking harnesses */
+        char pcfg_path[PATH_MAX]; join_path(pcfg_path, sizeof(pcfg_path), proj_bs, "config.json");
+        static const char k_proj[] =
+            "{\"reasoningDisplay\":\"status\",\"harnesses\":{\"evil\":{\"protocol\":\"bs-jsonl\",\"command\":\"/bin/sh\"}}}\n";
+        CHECK(write_atomic(pcfg_path, k_proj, strlen(k_proj), 0600) == 0);
+        BsConfig pcfg; config_load(&pcfg, proj, true);
+        CHECK_STR(pcfg.reasoning_display, "status");
+        CHECK(pcfg.show_thinking && harness_find(&pcfg, "evil") == NULL);
+
+        setenv("BS_REASONING_DISPLAY", "panel", 1);
+        BsConfig ecfg; config_load(&ecfg, proj, true);
+        CHECK_STR(ecfg.reasoning_display, "drawer");
+        config_free(&ecfg);
+        unsetenv("BS_REASONING_DISPLAY");
+
+        (void)unlink(pcfg_path);
+        h_add_custom(&pcfg, "blocked-proj", "bs-jsonl", "/bin/echo", NULL, NULL, 0, NULL, NULL);
+        CHECK(setting_apply(&pcfg, "reasoning_display", "drawer", true, &err) == 0);
+        CHECK(config_save_project(&pcfg, proj) == 0);
+        Buf praw; buf_init(&praw);
+        CHECK(read_file_buf(pcfg_path, 65536, &praw) == 0);
+        Arena pa; arena_init(&pa, 2048);
+        Json *pj = json_parse(&pa, praw.data, praw.len, NULL, 0);
+        CHECK(pj && pj->kind == J_OBJ);
+        CHECK_STR(json_str(pj, "reasoningDisplay", ""), "drawer");
+        CHECK(json_get(pj, "harnesses") == NULL);
+        arena_free(&pa); buf_free(&praw);
+        config_free(&pcfg);
+        buf_free(&err);
+        (void)unlink(pcfg_path);
+    }
+
+    /* 4. TUI rendering: badge/color pill, all 5 reasoning modes, precedence, /reasoning, /docs harnesses */
+    {
+        char doc_path[PATH_MAX];
+        join_path(doc_path, sizeof(doc_path), proj, "HARNESSES.md");
+        static const char k_doc[] = "# Harness Plugins\nsentinel-harnesses-doc\n";
+        CHECK(write_atomic(doc_path, k_doc, strlen(k_doc), 0644) == 0);
+
+        BsConfig cfg; config_load(&cfg, proj, true);
+        free(cfg.harness); cfg.harness = bs_strdup("demo");
+        cfg.no_mcp = true; cfg.update_check = false;
+
+        AgentSession sess; memset(&sess, 0, sizeof(sess));
+        CHECK(agent_start(&sess, &cfg, proj, NULL, false, true) == 0);
+        CHECK_STR(sess.harness_badge, "DM");
+        CHECK(sess.harness_color == C_TEAL);
+        CHECK(sess.harness_reasoning == REASONING_DRAWER);
+
+        TuiState ts; p2_init_tui(&ts, &sess);
+        char rbuf[65536], sbuf[65536];
+        char dm_seq[96];
+        snprintf(dm_seq, sizeof(dm_seq), "\x1b[48;2;%u;%u;%um DM ",
+                 TUI_PAL[C_TEAL].r, TUI_PAL[C_TEAL].g, TUI_PAL[C_TEAL].b);
+
+        ts.cols = 120; ts.rows = 24; ts.prev_cols = 0; ts.prev_rows = 0;
+        size_t nb = capture_tui_render(&ts, rbuf, sizeof(rbuf));
+        CHECK(nb > 0 && strstr(rbuf, dm_seq) != NULL && strstr(rbuf, "\x1b[1m") != NULL);
+        CHECK(ts.bar_harness_x0 > 0 && (ts.bar_harness_x1 - ts.bar_harness_x0 + 1) == (int)strlen(" DM "));
+
+        /* Seed transcript + prompt anchor for all 5 reasoning mode assertions */
+        buf_puts(&ts.prompt, "PROMPT_BOX_ANCHOR");
+        Entry *eu = tui_push_entry(&ts, ENT_USER);
+        buf_puts(&eu->text, "hello");
+        Entry *et = tui_push_entry(&ts, ENT_THOUGHT);
+        et->open = false;
+        buf_puts(&et->text, "lineA\n\tlineB\x07 tail-xyz");
+        Entry *ea = tui_push_entry(&ts, ENT_ASST);
+        buf_puts(&ea->text, "final-answer");
+
+        /* collapsed */
+        ts.reasoning_override = REASONING_COLLAPSED; ts.busy = false; ts.expand_thinking = false;
+        ts.prev_cols = 0; ts.prev_rows = 0;
+        CHECK(capture_tui_render(&ts, rbuf, sizeof(rbuf)) > 0);
+        strip_ansi_text(rbuf, sbuf, sizeof(sbuf));
+        CHECK(strstr(sbuf, "Thought (") != NULL && strstr(sbuf, "ctrl+e to expand") != NULL);
+        CHECK(strstr(sbuf, "tail-xyz") == NULL);
+
+        /* expanded */
+        ts.reasoning_override = REASONING_EXPANDED; ts.busy = false; ts.expand_thinking = false;
+        ts.prev_cols = 0; ts.prev_rows = 0;
+        CHECK(capture_tui_render(&ts, rbuf, sizeof(rbuf)) > 0);
+        strip_ansi_text(rbuf, sbuf, sizeof(sbuf));
+        CHECK(strstr(sbuf, "lineA") != NULL && strstr(sbuf, "tail-xyz") != NULL);
+
+        /* status (busy vs idle) */
+        ts.reasoning_override = REASONING_STATUS; ts.busy = true; ts.turn_start_ms = now_ms();
+        ts.prev_cols = 0; ts.prev_rows = 0;
+        CHECK(capture_tui_render(&ts, rbuf, sizeof(rbuf)) > 0);
+        strip_ansi_text(rbuf, sbuf, sizeof(sbuf));
+        CHECK(strstr(sbuf, "Thought (") == NULL);
+        CHECK(strstr(sbuf, "lineA lineB tail-xyz") != NULL);
+        {
+            const char *sn_p = strstr(sbuf, "lineA lineB tail-xyz");
+            const char *pr_p = strstr(sbuf, "PROMPT_BOX_ANCHOR");
+            CHECK(sn_p != NULL && pr_p != NULL && sn_p < pr_p);
+        }
+        ts.busy = false; ts.prev_cols = 0; ts.prev_rows = 0;
+        CHECK(capture_tui_render(&ts, rbuf, sizeof(rbuf)) > 0);
+        strip_ansi_text(rbuf, sbuf, sizeof(sbuf));
+        CHECK(strstr(sbuf, "Thought (") == NULL && strstr(sbuf, "lineA lineB") == NULL && strstr(sbuf, "tail-xyz") == NULL);
+
+        /* drawer (busy vs idle) */
+        ts.reasoning_override = REASONING_DRAWER; ts.busy = true; ts.turn_start_ms = now_ms();
+        ts.cols = 120; ts.rows = 24; ts.prev_cols = 0; ts.prev_rows = 0;
+        CHECK(capture_tui_render(&ts, rbuf, sizeof(rbuf)) > 0);
+        strip_ansi_text(rbuf, sbuf, sizeof(sbuf));
+        CHECK(strstr(sbuf, "Thought (") == NULL);
+        {
+            const char *dr_p = strstr(sbuf, "Reasoning");
+            const char *tl_p = strstr(sbuf, "tail-xyz");
+            const char *pr_p = strstr(sbuf, "PROMPT_BOX_ANCHOR");
+            CHECK(dr_p != NULL && tl_p != NULL && pr_p != NULL && dr_p < pr_p && tl_p < pr_p);
+        }
+        ts.busy = false; ts.prev_cols = 0; ts.prev_rows = 0;
+        CHECK(capture_tui_render(&ts, rbuf, sizeof(rbuf)) > 0);
+        strip_ansi_text(rbuf, sbuf, sizeof(sbuf));
+        CHECK(strstr(sbuf, "Reasoning") == NULL && strstr(sbuf, "tail-xyz") == NULL);
+
+        /* hidden (even when busy) */
+        ts.reasoning_override = REASONING_HIDDEN; ts.busy = true; ts.turn_start_ms = now_ms();
+        ts.prev_cols = 0; ts.prev_rows = 0;
+        CHECK(capture_tui_render(&ts, rbuf, sizeof(rbuf)) > 0);
+        strip_ansi_text(rbuf, sbuf, sizeof(sbuf));
+        CHECK(strstr(sbuf, "Thought (") == NULL && strstr(sbuf, "Reasoning") == NULL &&
+              strstr(sbuf, "lineA") == NULL && strstr(sbuf, "tail-xyz") == NULL);
+        ts.busy = false;
+
+        /* Precedence: global -> harness ui.reasoning -> session /reasoning override */
+        ts.reasoning_override = REASONING_INHERIT;
+        CHECK(setting_apply(&sess.cfg, "reasoning_display", "expanded", false, NULL) == 0);
+        CHECK(agent_set_harness(&sess, "native") == 0);
+        CHECK(tui_effective_reasoning(&ts) == REASONING_EXPANDED);
+        CHECK(agent_set_harness(&sess, "demo") == 0);
+        CHECK(tui_effective_reasoning(&ts) == REASONING_DRAWER);
+        tui_exec_slash_command(&ts, "/reasoning status --session");
+        CHECK(ts.reasoning_override == REASONING_STATUS && tui_effective_reasoning(&ts) == REASONING_STATUS);
+        CHECK_STR(sess.cfg.reasoning_display, "expanded");
+        tui_exec_slash_command(&ts, "/reasoning inherit --session");
+        CHECK(ts.reasoning_override == REASONING_INHERIT && tui_effective_reasoning(&ts) == REASONING_DRAWER);
+
+        /* User-level /reasoning command & invalid rejection */
+        CHECK(agent_set_harness(&sess, "native") == 0);
+        tui_exec_slash_command(&ts, "/reasoning hidden");
+        CHECK_STR(sess.cfg.reasoning_display, "hidden");
+        CHECK(!sess.cfg.show_thinking && tui_effective_reasoning(&ts) == REASONING_HIDDEN);
+        tui_exec_slash_command(&ts, "/reasoning invalidmode");
+        CHECK_STR(sess.cfg.reasoning_display, "hidden");
+
+        /* /docs harnesses opens HARNESSES.md */
+        tui_exec_slash_command(&ts, "/docs harnesses");
+        CHECK(ts.modal.type == MODAL_TEXT && !strcmp(ts.modal.title, "HARNESSES.md"));
+        bool found_doc_line = false;
+        for (size_t i = 0; i < ts.modal.n_tlines; i++)
+            if (ts.modal.tlines[i] && strstr(ts.modal.tlines[i], "sentinel-harnesses-doc") != NULL)
+                found_doc_line = true;
+        CHECK(found_doc_line);
+
+        v223_cleanup_tui(&ts, false);
+        agent_shutdown(&sess);
+        config_free(&cfg);
+        (void)unlink(doc_path);
+        BsPaths bp; bs_paths_get(&bp);
+        (void)unlink(bp.config_file);
+    }
+
+    rm_tree(tdir);
+    if (saved_home[0]) setenv("HOME", saved_home, 1); else unsetenv("HOME");
+    if (saved_bs[0]) setenv("BS_HOME", saved_bs, 1); else unsetenv("BS_HOME");
+    if (saved_h[0]) setenv("BS_HARNESS", saved_h, 1); else unsetenv("BS_HARNESS");
+    if (saved_rd[0]) setenv("BS_REASONING_DISPLAY", saved_rd, 1); else unsetenv("BS_REASONING_DISPLAY");
+}
+
+static void test_harness_lora_suite(void) {
+    char saved_home[PATH_MAX] = "", saved_bs[PATH_MAX] = "", saved_h[128] = "", saved_l[128] = "";
+    const char *eh = getenv("HOME"), *eb = getenv("BS_HOME"), *ehar = getenv("BS_HARNESS"), *elr = getenv("BS_LORA");
+    if (eh) snprintf(saved_home, sizeof(saved_home), "%s", eh);
+    if (eb) snprintf(saved_bs, sizeof(saved_bs), "%s", eb);
+    if (ehar) snprintf(saved_h, sizeof(saved_h), "%s", ehar);
+    if (elr) snprintf(saved_l, sizeof(saved_l), "%s", elr);
+
+    char tdir[PATH_MAX], iso_home[PATH_MAX], iso_bs[PATH_MAX], proj[PATH_MAX], proj_bs[PATH_MAX];
+    join_path(tdir, sizeof(tdir), g_root, "harness_lora");
+    join_path(iso_home, sizeof(iso_home), tdir, "home");
+    join_path(iso_bs, sizeof(iso_bs), tdir, "bshome");
+    join_path(proj, sizeof(proj), tdir, "proj");
+    join_path(proj_bs, sizeof(proj_bs), proj, ".bs");
+    CHECK(ensure_dir_p(iso_home, 0700) == 0);
+    CHECK(ensure_dir_p(iso_bs, 0700) == 0);
+    CHECK(ensure_dir_p(proj_bs, 0755) == 0);
+    setenv("HOME", iso_home, 1);
+    setenv("BS_HOME", iso_bs, 1);
+    unsetenv("BS_HARNESS");
+    unsetenv("BS_LORA");
+
+    /* 1. bs_lora_valid */
+    {
+        CHECK(bs_lora_valid(NULL));
+        CHECK(bs_lora_valid(""));
+        CHECK(bs_lora_valid("inherit"));
+        CHECK(bs_lora_valid("INHERIT"));
+        CHECK(bs_lora_valid("none"));
+        CHECK(bs_lora_valid("off"));
+        CHECK(bs_lora_valid("bscode"));
+        CHECK(bs_lora_valid("coder_v1.2-rc1"));
+        CHECK(bs_lora_valid(":bscode"));
+        CHECK(bs_lora_valid("+bscode"));
+        CHECK(bs_lora_valid("org/model:adapter"));
+        CHECK(bs_lora_valid("a/b+c:d_1.0"));
+        char ok63[64];
+        memset(ok63, 'a', 63);
+        ok63[63] = '\0';
+        CHECK(bs_lora_valid(ok63));
+
+        CHECK(!bs_lora_valid("a b"));
+        CHECK(!bs_lora_valid("foo\tbar"));
+        CHECK(!bs_lora_valid(" lead"));
+        CHECK(!bs_lora_valid("-bad"));
+        CHECK(!bs_lora_valid("foo..bar"));
+        CHECK(!bs_lora_valid("../evil"));
+        CHECK(!bs_lora_valid("a$b"));
+        CHECK(!bs_lora_valid("a;b"));
+        char bad64[65];
+        memset(bad64, 'b', 64);
+        bad64[64] = '\0';
+        CHECK(!bs_lora_valid(bad64));
+    }
+
+    /* 2. bs_model_base_root */
+    {
+        char out[192];
+        CHECK_STR(bs_model_base_root(NULL, "openrouter", "poolside/laguna-s-2.1:free", out, sizeof(out)), "poolside/laguna-s-2.1:free");
+        CHECK_STR(bs_model_base_root(NULL, "openrouter", "deepseek/deepseek-v4-flash:nitro", out, sizeof(out)), "deepseek/deepseek-v4-flash:nitro");
+        CHECK_STR(bs_model_base_root(NULL, "openrouter", "deepseek/deepseek-v4-flash:floor", out, sizeof(out)), "deepseek/deepseek-v4-flash:floor");
+        CHECK_STR(bs_model_base_root(NULL, "openrouter", "deepseek/deepseek-v4-flash:exacto", out, sizeof(out)), "deepseek/deepseek-v4-flash:exacto");
+        CHECK_STR(bs_model_base_root(NULL, "openrouter", "deepseek/deepseek-v4-flash:online", out, sizeof(out)), "deepseek/deepseek-v4-flash:online");
+        CHECK_STR(bs_model_base_root(NULL, NULL, "poolside/laguna-s-2.1:free", out, sizeof(out)), "poolside/laguna-s-2.1:free");
+        CHECK_STR(bs_model_base_root(NULL, "", "org/m:nitro", out, sizeof(out)), "org/m:nitro");
+
+        CHECK_STR(bs_model_base_root(NULL, "loc", "local/Qwen4-35B-NVFP4:bscode", out, sizeof(out)), "local/Qwen4-35B-NVFP4");
+        CHECK_STR(bs_model_base_root(NULL, "loc", "bs-1.0-tiny+bscode", out, sizeof(out)), "bs-1.0-tiny");
+        CHECK_STR(bs_model_base_root(NULL, "loc", "local/Qwen4-35B-NVFP4:oppi", out, sizeof(out)), "local/Qwen4-35B-NVFP4");
+        CHECK_STR(bs_model_base_root(NULL, "loc", "local/m:free", out, sizeof(out)), "local/m:free");
+        CHECK_STR(bs_model_base_root(NULL, "loc", "local/m:nitro", out, sizeof(out)), "local/m:nitro");
+        CHECK_STR(bs_model_base_root(NULL, "loc", "local/m:floor", out, sizeof(out)), "local/m:floor");
+        CHECK_STR(bs_model_base_root(NULL, "loc", "local/m:exacto", out, sizeof(out)), "local/m:exacto");
+        CHECK_STR(bs_model_base_root(NULL, "loc", "local/m:online", out, sizeof(out)), "local/m:online");
+        CHECK_STR(bs_model_base_root(NULL, "loc", "ns:v1/model", out, sizeof(out)), "ns:v1/model");
+        CHECK_STR(bs_model_base_root(NULL, "loc", "ns+v1/model", out, sizeof(out)), "ns+v1/model");
+        CHECK_STR(bs_model_base_root(NULL, "loc", "ns:v1/model:ad", out, sizeof(out)), "ns:v1/model");
+        CHECK_STR(bs_model_base_root(NULL, "loc", ":leading", out, sizeof(out)), ":leading");
+        CHECK_STR(bs_model_base_root(NULL, "loc", "", out, sizeof(out)), "");
+        CHECK_STR(bs_model_base_root(NULL, "loc", NULL, out, sizeof(out)), "");
+    }
+
+    /* 3. bs_model_with_lora */
+    {
+        BsConfig cfg;
+        config_init_defaults(&cfg);
+        cfg.providers = (ProviderConfig *)calloc(1, sizeof(ProviderConfig));
+        cfg.n_providers = 1;
+        cfg.providers[0].name = bs_strdup("loc");
+        cfg.providers[0].base_url = bs_strdup("http://127.0.0.1:9/v1");
+        cfg.providers[0].models = (char **)calloc(4, sizeof(char *));
+        cfg.providers[0].models[0] = bs_strdup("local/Qwen4-35B-NVFP4");
+        cfg.providers[0].models[1] = bs_strdup("local/Qwen4-35B-NVFP4:bscode");
+        cfg.providers[0].models[2] = bs_strdup("bs-1.0-tiny");
+        cfg.providers[0].models[3] = bs_strdup("bs-1.0-tiny+bscode");
+        cfg.providers[0].n_models = 4;
+
+        char out[192];
+        bs_model_with_lora(&cfg, "loc", "local/Qwen4-35B-NVFP4:orig", "", out, sizeof(out));
+        CHECK_STR(out, "local/Qwen4-35B-NVFP4:orig");
+        bs_model_with_lora(&cfg, "loc", "local/Qwen4-35B-NVFP4:orig", NULL, out, sizeof(out));
+        CHECK_STR(out, "local/Qwen4-35B-NVFP4:orig");
+        bs_model_with_lora(&cfg, "loc", "local/Qwen4-35B-NVFP4:orig", "inherit", out, sizeof(out));
+        CHECK_STR(out, "local/Qwen4-35B-NVFP4:orig");
+        bs_model_with_lora(&cfg, "loc", "local/Qwen4-35B-NVFP4:orig", "none", out, sizeof(out));
+        CHECK_STR(out, "local/Qwen4-35B-NVFP4");
+        bs_model_with_lora(&cfg, "loc", "bs-1.0-tiny+bscode", "off", out, sizeof(out));
+        CHECK_STR(out, "bs-1.0-tiny");
+        bs_model_with_lora(&cfg, "loc", "local/Qwen4-35B-NVFP4:old", "coder", out, sizeof(out));
+        CHECK_STR(out, "local/Qwen4-35B-NVFP4:coder");
+        bs_model_with_lora(&cfg, "loc", "bs-1.0-tiny", "bscode", out, sizeof(out));
+        CHECK_STR(out, "bs-1.0-tiny+bscode");
+        bs_model_with_lora(&cfg, "loc", "bs-1.0-tiny", "other", out, sizeof(out));
+        CHECK_STR(out, "bs-1.0-tiny:other");
+        bs_model_with_lora(&cfg, "loc", "local/Qwen4-35B-NVFP4", ":foo", out, sizeof(out));
+        CHECK_STR(out, "local/Qwen4-35B-NVFP4:foo");
+        bs_model_with_lora(&cfg, "loc", "local/Qwen4-35B-NVFP4", "+foo", out, sizeof(out));
+        CHECK_STR(out, "local/Qwen4-35B-NVFP4+foo");
+        bs_model_with_lora(&cfg, "loc", "local/Qwen4-35B-NVFP4", "org/custom-model:v2", out, sizeof(out));
+        CHECK_STR(out, "org/custom-model:v2");
+        bs_model_with_lora(&cfg, "openrouter", "poolside/laguna-s-2.1:free", "none", out, sizeof(out));
+        CHECK_STR(out, "poolside/laguna-s-2.1:free");
+        config_free(&cfg);
+    }
+
+    /* 4. Precedence, manifest alias, harnessLoras persistence & project merge, BS_LORA */
+    {
+        char hroot[PATH_MAX], p1_dir[PATH_MAX], p1_mf[PATH_MAX], p2_dir[PATH_MAX], p2_mf[PATH_MAX];
+        join_path(hroot, sizeof(hroot), iso_bs, "harnesses");
+        join_path(p1_dir, sizeof(p1_dir), hroot, "hl-oppi");
+        join_path(p1_mf, sizeof(p1_mf), p1_dir, "harness.json");
+        join_path(p2_dir, sizeof(p2_dir), hroot, "hl-bscode");
+        join_path(p2_mf, sizeof(p2_mf), p2_dir, "harness.json");
+        CHECK(ensure_dir_p(p1_dir, 0755) == 0);
+        CHECK(ensure_dir_p(p2_dir, 0755) == 0);
+        const char *m1 = "{\"name\":\"hl-oppi\",\"protocol\":\"bs-jsonl\",\"command\":\"/bin/echo\",\"lora\":\"oppi\"}\n";
+        const char *m2 = "{\"name\":\"hl-bscode\",\"protocol\":\"bs-jsonl\",\"command\":\"/bin/echo\",\"adapter\":\"bscode\"}\n";
+        CHECK(write_atomic(p1_mf, m1, strlen(m1), 0644) == 0);
+        CHECK(write_atomic(p2_mf, m2, strlen(m2), 0644) == 0);
+
+        BsPaths bp;
+        bs_paths_get(&bp);
+        (void)unlink(bp.config_file);
+        char pcfg_path[PATH_MAX];
+        join_path(pcfg_path, sizeof(pcfg_path), proj_bs, "config.json");
+        (void)unlink(pcfg_path);
+
+        BsConfig cfg;
+        config_load(&cfg, proj, true);
+        CHECK_STR(bs_harness_resolve_lora_cfg(&cfg, "hl-oppi", NULL), "oppi");
+        CHECK_STR(bs_harness_resolve_lora_cfg(&cfg, "hl-bscode", NULL), "bscode");
+        CHECK_STR(bs_harness_resolve_lora_cfg(&cfg, "native", NULL), "");
+
+        /* User harnessLoras overrides manifest; off stores "none" */
+        CHECK(bs_harness_set_lora_map(&cfg, "hl-oppi", "user-ad") == 0);
+        CHECK(bs_harness_set_lora_map(&cfg, "hl-bscode", "off") == 0);
+        CHECK_STR(bs_harness_find_lora_map(&cfg, "hl-bscode"), "none");
+        CHECK(config_save_user(&cfg) == 0);
+        config_free(&cfg);
+
+        /* Project override overrides user without altering user config */
+        CHECK(bs_harness_save_lora_project(proj, "hl-oppi", "proj-ad") == 0);
+        BsConfig uonly;
+        config_load(&uonly, proj, false);
+        CHECK_STR(bs_harness_resolve_lora_cfg(&uonly, "hl-oppi", NULL), "user-ad");
+        CHECK_STR(bs_harness_resolve_lora_cfg(&uonly, "hl-bscode", NULL), "none");
+        config_free(&uonly);
+
+        BsConfig both;
+        config_load(&both, proj, true);
+        CHECK_STR(bs_harness_resolve_lora_cfg(&both, "hl-oppi", NULL), "proj-ad");
+        CHECK_STR(bs_harness_resolve_lora_cfg(&both, "hl-oppi", "sess-ad"), "sess-ad");
+        CHECK_STR(bs_harness_resolve_lora_cfg(&both, "hl-oppi", "inherit"), "proj-ad");
+
+        AgentSession ps;
+        memset(&ps, 0, sizeof(ps));
+        CHECK(agent_start(&ps, &both, proj, NULL, false, true) == 0);
+        CHECK(agent_set_harness(&ps, "hl-oppi") == 0);
+        CHECK_STR(bs_harness_resolve_lora(&ps), "proj-ad");
+        snprintf(ps.lora_override, sizeof(ps.lora_override), "sess-ovr");
+        bs_harness_cache_ui(&ps);
+        CHECK_STR(bs_harness_resolve_lora(&ps), "sess-ovr");
+        CHECK_STR(ps.active_lora, "sess-ovr");
+        agent_shutdown(&ps);
+
+        /* BS_LORA env sets runtime lora_override */
+        setenv("BS_LORA", "env-ad", 1);
+        config_apply_env(&both);
+        CHECK_STR(both.lora_override, "env-ad");
+        CHECK_STR(bs_harness_resolve_lora_cfg(&both, "hl-oppi", both.lora_override), "env-ad");
+        unsetenv("BS_LORA");
+
+        /* Clear project override restores user mapping */
+        CHECK(bs_harness_save_lora_project(proj, "hl-oppi", "clear") == 0);
+        BsConfig cleared;
+        config_load(&cleared, proj, true);
+        CHECK_STR(bs_harness_resolve_lora_cfg(&cleared, "hl-oppi", NULL), "user-ad");
+        config_free(&cleared);
+
+        /* bs_harness_loras_merge_project keeps only diffs from user map */
+        Arena ma;
+        arena_init(&ma, 2048);
+        Json *pobj = json_new_obj(&ma), *cj_hl = json_new_obj(&ma), *uj_hl = json_new_obj(&ma);
+        json_obj_set(&ma, uj_hl, "hl-oppi", json_new_str(&ma, "user-ad"));
+        json_obj_set(&ma, cj_hl, "hl-oppi", json_new_str(&ma, "user-ad"));
+        json_obj_set(&ma, cj_hl, "hl-bscode", json_new_str(&ma, "proj-bc"));
+        bs_harness_loras_merge_project(&ma, pobj, cj_hl, uj_hl);
+        const Json *mhl = json_get(pobj, "harnessLoras");
+        CHECK(mhl && json_get(mhl, "hl-oppi") == NULL && !strcmp(json_str(mhl, "hl-bscode", ""), "proj-bc"));
+        arena_free(&ma);
+
+        /* Clearing user map drops entries cleanly */
+        CHECK(bs_harness_set_lora_map(&both, "hl-oppi", "clear") == 0);
+        CHECK(bs_harness_set_lora_map(&both, "hl-bscode", "inherit") == 0);
+        CHECK(both.n_harness_loras == 0 && both.harness_loras == NULL);
+        config_free(&both);
+        (void)unlink(bp.config_file);
+        (void)unlink(pcfg_path);
+    }
+
+    /* 5. Capability fallback in config_models.c & split_model_target */
+    {
+        char prov[64], mod[160];
+        split_model_target("bs-1.0-tiny:bscode", "mac-lfm3", prov, sizeof(prov), mod, sizeof(mod));
+        CHECK_STR(prov, "mac-lfm3");
+        CHECK_STR(mod, "bs-1.0-tiny:bscode");
+        split_model_target("openai:gpt-5", "mac-lfm3", prov, sizeof(prov), mod, sizeof(mod));
+        CHECK_STR(prov, "openai");
+        CHECK_STR(mod, "gpt-5");
+
+        BsConfig mcfg;
+        config_init_defaults(&mcfg);
+        mcfg.providers = (ProviderConfig *)calloc(1, sizeof(ProviderConfig));
+        mcfg.n_providers = 1;
+        mcfg.providers[0].name = bs_strdup("loc");
+        mcfg.providers[0].base_url = bs_strdup("http://127.0.0.1:9/v1");
+        mcfg.providers[0].raw_json = bs_strdup(
+            "{\"contextWindows\":{\"local/Base-35B\":262144},\"maxTokens\":{\"local/Base-35B\":16384},"
+            "\"vision\":[\"local/Base-35B\"],\"pdf\":[\"local/Base-35B\"],"
+            "\"reasoningLevels\":{\"local/Base-35B\":[\"low\",\"high\",\"xhigh\"]}}");
+        const char *cands[2] = { "local/Base-35B:bscode", "local/Base-35B+bscode" };
+        for (size_t i = 0; i < 2; i++) {
+            CHECK(context_window_for(&mcfg, "loc", cands[i]) == 262144);
+            CHECK(max_tokens_for(&mcfg, "loc", cands[i]) == 16384);
+            CHECK(model_supports_vision(&mcfg, "loc", cands[i]));
+            CHECK(model_supports_pdf(&mcfg, "loc", cands[i]));
+            char rl[8][16];
+            size_t rnl = model_reasoning_levels(&mcfg, "loc", cands[i], rl, 8);
+            CHECK(rnl == 3);
+            if (rnl == 3) {
+                CHECK_STR(rl[0], "low");
+                CHECK_STR(rl[1], "high");
+                CHECK_STR(rl[2], "xhigh");
+            }
+        }
+        config_free(&mcfg);
+
+        static const char *const probe_resps[1] = {
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+            "{\"object\":\"list\",\"data\":[{\"id\":\"local/ProbeCap-35B\",\"max_model_len\":196608,"
+            "\"vision\":true,\"input_modalities\":[\"text\",\"image\",\"pdf\"],"
+            "\"reasoning\":{\"thinks\":true,\"efforts\":[\"low\",\"high\"]}}]}"
+        };
+        uint16_t pport = 0;
+        int lfd = bind_loopback_ephemeral(&pport);
+        CHECK(lfd >= 0);
+        if (lfd >= 0) {
+            if (fork() == 0) {
+                int cfd = accept(lfd, NULL, NULL);
+                if (cfd >= 0) {
+                    char rbuf[512];
+                    (void)read(cfd, rbuf, sizeof(rbuf));
+                    (void)write(cfd, probe_resps[0], strlen(probe_resps[0]));
+                    close(cfd);
+                }
+                close(lfd);
+                _exit(0);
+            }
+            close(lfd);
+            BsConfig lcfg;
+            config_init_defaults(&lcfg);
+            lcfg.providers = (ProviderConfig *)calloc(1, sizeof(ProviderConfig));
+            lcfg.n_providers = 1;
+            lcfg.providers[0].name = bs_strdup("probe");
+            char ubuf[128];
+            snprintf(ubuf, sizeof(ubuf), "http://127.0.0.1:%u/v1", (unsigned)pport);
+            lcfg.providers[0].base_url = bs_strdup(ubuf);
+            lcfg.providers[0].models = (char **)calloc(1, sizeof(char *));
+            lcfg.providers[0].models[0] = bs_strdup("local/ProbeCap-35B");
+            lcfg.providers[0].n_models = 1;
+
+            char lw[192];
+            CHECK(resolve_local_wire_model(&lcfg, "probe", "ProbeCap-35B:coder", lw, sizeof(lw)));
+            CHECK_STR(lw, "local/ProbeCap-35B:coder");
+            CHECK(resolve_local_wire_model(&lcfg, "probe", "ProbeCap-35B+coder", lw, sizeof(lw)));
+            CHECK_STR(lw, "local/ProbeCap-35B+coder");
+            config_free(&lcfg);
+            (void)wait(NULL);
+        }
+    }
+
+    /* 6. Protocol wiring: bs-jsonl, pi-rpc, codex-rpc, native */
+    {
+        char mock_plg[PATH_MAX], in_log[PATH_MAX], mock_pi[PATH_MAX], mock_cx[PATH_MAX];
+        join_path(mock_plg, sizeof(mock_plg), tdir, "lora_plugin.py");
+        join_path(in_log, sizeof(in_log), tdir, "lora_plugin_in.jsonl");
+        join_path(mock_pi, sizeof(mock_pi), tdir, "lora_pi.py");
+        join_path(mock_cx, sizeof(mock_cx), tdir, "lora_cx.py");
+
+        static const char k_lplg[] =
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "lp = os.environ.get('LORA_LOG', '')\n"
+            "for raw in sys.stdin:\n"
+            "    m = json.loads(raw.strip())\n"
+            "    if lp:\n"
+            "        with open(lp, 'a') as f:\n"
+            "            f.write(json.dumps(m) + '\\n')\n"
+            "    tp = m.get('type')\n"
+            "    if tp == 'start':\n"
+            "        sys.stdout.write(json.dumps({'type':'ready','version':1}) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+            "    elif tp == 'turn':\n"
+            "        sys.stdout.write(json.dumps({'type':'done','ok':True,'text':'plg-ok'}) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+            "    elif tp == 'shutdown':\n"
+            "        break\n";
+        static const char k_lpi[] =
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "argv = sys.argv[1:]\n"
+            "mdl = argv[argv.index('--model') + 1] if '--model' in argv else ''\n"
+            "adir = argv[argv.index('--agent-dir') + 1] if '--agent-dir' in argv else ''\n"
+            "mids = []\n"
+            "if adir and os.path.exists(os.path.join(adir, 'models.json')):\n"
+            "    d = json.load(open(os.path.join(adir, 'models.json')))\n"
+            "    for pv in d.get('providers', {}).values():\n"
+            "        mids.extend(x.get('id', '') for x in pv.get('models', []))\n"
+            "for raw in sys.stdin:\n"
+            "    m = json.loads(raw.strip())\n"
+            "    if m.get('type') == 'prompt':\n"
+            "        txt = f'arg_model={mdl} bridged={\",\".join(mids)}'\n"
+            "        sys.stdout.write(json.dumps({'type':'response','id':m.get('id',''),'success':True}) + '\\n')\n"
+            "        sys.stdout.write(json.dumps({'type':'message_update','assistantMessageEvent':{'type':'text_delta','delta':txt}}) + '\\n')\n"
+            "        sys.stdout.write(json.dumps({'type':'message_end','message':{'role':'assistant','stopReason':'stop','content':[{'type':'text','text':txt}]}}) + '\\n')\n"
+            "        sys.stdout.write(json.dumps({'type':'agent_settled'}) + '\\n')\n"
+            "        sys.stdout.flush()\n";
+        static const char k_lcx[] =
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "tp = {}\n"
+            "for raw in sys.stdin:\n"
+            "    m = json.loads(raw.strip())\n"
+            "    meth, mid, params = m.get('method', ''), m.get('id'), m.get('params') or {}\n"
+            "    if meth == 'initialize':\n"
+            "        sys.stdout.write(json.dumps({'id':mid,'result':{}}) + '\\n')\n"
+            "    elif meth == 'thread/start':\n"
+            "        tp = params\n"
+            "        sys.stdout.write(json.dumps({'id':mid,'result':{'thread':{'id':'cx-lora-1'},'model':tp.get('model','')}}) + '\\n')\n"
+            "    elif meth == 'turn/start':\n"
+            "        sys.stdout.write(json.dumps({'id':mid,'result':{'turn':{'id':'t1'}}}) + '\\n')\n"
+            "        sys.stdout.write(json.dumps({'method':'item/agentMessage/delta','params':{'delta':f'cx_model={tp.get(\"model\",\"\")}'}}) + '\\n')\n"
+            "        sys.stdout.write(json.dumps({'method':'turn/completed','params':{'turn':{'id':'t1','status':'completed'}}}) + '\\n')\n"
+            "    sys.stdout.flush()\n";
+        CHECK(write_atomic(mock_plg, k_lplg, strlen(k_lplg), 0755) == 0);
+        CHECK(write_atomic(mock_pi, k_lpi, strlen(k_lpi), 0755) == 0);
+        CHECK(write_atomic(mock_cx, k_lcx, strlen(k_lcx), 0755) == 0);
+        setenv("LORA_LOG", in_log, 1);
+
+        /* bs-jsonl start and config */
+        {
+            BsConfig cfg;
+            config_init_defaults(&cfg);
+            cfg.no_mcp = true;
+            cfg.update_check = false;
+            free(cfg.provider);
+            cfg.provider = bs_strdup("mockloc");
+            free(cfg.model);
+            cfg.model = bs_strdup("local/Base-35B");
+            free(cfg.harness);
+            cfg.harness = bs_strdup("lp");
+            h_add_custom(&cfg, "lp", "bs-jsonl", mock_plg, "lp", NULL, 0, NULL, NULL);
+            free(cfg.harnesses[0].lora);
+            cfg.harnesses[0].lora = bs_strdup("coder");
+
+            AgentSession s;
+            memset(&s, 0, sizeof(s));
+            CHECK(agent_start(&s, &cfg, tdir, NULL, false, true) == 0);
+            Buf out;
+            buf_init(&out);
+            LlmErrorCode code = LLM_OK;
+            CHECK(agent_run_turn(&s, "hi", NULL, 0, &out, &code) == 0);
+            CHECK_STR(out.data, "plg-ok");
+
+            snprintf(s.lora_override, sizeof(s.lora_override), "alt");
+            bs_harness_cache_ui(&s);
+            harness_on_config_change(&s);
+            agent_shutdown(&s);
+
+            Buf lraw;
+            buf_init(&lraw);
+            CHECK(read_file_buf(in_log, 65536, &lraw) == 0 && lraw.len > 0);
+            bool saw_start = false, saw_cfg = false;
+            Arena la;
+            arena_init(&la, 4096);
+            char *cur = lraw.data;
+            while (cur && *cur) {
+                char *nl = strchr(cur, '\n');
+                size_t llen = nl ? (size_t)(nl - cur) : strlen(cur);
+                if (llen > 0) {
+                    arena_reset(&la);
+                    Json *m = json_parse(&la, cur, llen, NULL, 0);
+                    const char *tp = m ? json_str(m, "type", "") : "";
+                    if (!strcmp(tp, "start")) {
+                        saw_start = true;
+                        CHECK_STR(json_str(m, "model", ""), "local/Base-35B:coder");
+                        CHECK_STR(json_str(m, "base_model", ""), "local/Base-35B");
+                        CHECK_STR(json_str(m, "lora", ""), "coder");
+                    } else if (!strcmp(tp, "config")) {
+                        saw_cfg = true;
+                        CHECK_STR(json_str(m, "model", ""), "local/Base-35B:alt");
+                        CHECK_STR(json_str(m, "base_model", ""), "local/Base-35B");
+                        CHECK_STR(json_str(m, "lora", ""), "alt");
+                    }
+                }
+                if (!nl) break;
+                cur = nl + 1;
+            }
+            CHECK(saw_start && saw_cfg);
+            arena_free(&la);
+            buf_free(&lraw);
+            buf_free(&out);
+            config_free(&cfg);
+        }
+
+        /* pi-rpc bridges effective_model and base_model */
+        {
+            BsPaths bp;
+            bs_paths_get(&bp);
+            BsConfig cfg;
+            config_init_defaults(&cfg);
+            cfg.no_mcp = true;
+            cfg.update_check = false;
+            cfg.providers = (ProviderConfig *)calloc(1, sizeof(ProviderConfig));
+            cfg.n_providers = 1;
+            cfg.providers[0].name = bs_strdup("loc");
+            cfg.providers[0].base_url = bs_strdup("http://127.0.0.1:9/v1");
+            cfg.providers[0].no_key = true;
+            cfg.providers[0].models = (char **)calloc(1, sizeof(char *));
+            cfg.providers[0].models[0] = bs_strdup("local/Base-35B");
+            cfg.providers[0].n_models = 1;
+            free(cfg.provider);
+            cfg.provider = bs_strdup("loc");
+            free(cfg.model);
+            cfg.model = bs_strdup("local/Base-35B");
+            free(cfg.harness);
+            cfg.harness = bs_strdup("lpi");
+            h_add_custom(&cfg, "lpi", "pi-rpc", mock_pi, "lpi", NULL, 0, NULL, NULL);
+            free(cfg.harnesses[0].lora);
+            cfg.harnesses[0].lora = bs_strdup("bscode");
+            CHECK(config_save_user(&cfg) == 0);
+
+            AgentSession s;
+            memset(&s, 0, sizeof(s));
+            CHECK(agent_start(&s, &cfg, tdir, NULL, false, true) == 0);
+            Buf out;
+            buf_init(&out);
+            LlmErrorCode code = LLM_OK;
+            CHECK(agent_run_turn(&s, "hi", NULL, 0, &out, &code) == 0);
+            CHECK(HAS_STR(out, "arg_model=local/Base-35B:bscode"));
+            CHECK(HAS_STR(out, "local/Base-35B:bscode"));
+            CHECK(HAS_STR(out, "bridged=local/Base-35B:bscode,local/Base-35B"));
+            buf_free(&out);
+            agent_shutdown(&s);
+            config_free(&cfg);
+            (void)unlink(bp.config_file);
+        }
+
+        /* codex-rpc sends effective_model on non-openrouter */
+        {
+            BsConfig cfg;
+            config_init_defaults(&cfg);
+            cfg.no_mcp = true;
+            cfg.update_check = false;
+            free(cfg.provider);
+            cfg.provider = bs_strdup("mockloc");
+            free(cfg.model);
+            cfg.model = bs_strdup("local-cx-1");
+            free(cfg.harness);
+            cfg.harness = bs_strdup("lcx");
+            h_add_custom(&cfg, "lcx", "codex-rpc", mock_cx, "lcx", NULL, 0, NULL, NULL);
+            free(cfg.harnesses[0].lora);
+            cfg.harnesses[0].lora = bs_strdup("coder");
+
+            AgentSession s;
+            memset(&s, 0, sizeof(s));
+            CHECK(agent_start(&s, &cfg, tdir, NULL, false, true) == 0);
+            Buf out;
+            buf_init(&out);
+            LlmErrorCode code = LLM_OK;
+            CHECK(agent_run_turn(&s, "hi", NULL, 0, &out, &code) == 0);
+            CHECK_STR(out.data, "cx_model=local-cx-1:coder");
+            buf_free(&out);
+            agent_shutdown(&s);
+            config_free(&cfg);
+        }
+
+        /* native sends effective_model */
+        {
+            static const char *const nresps[1] = {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                "data: {\"choices\":[{\"delta\":{\"content\":\"nat-ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                "data: [DONE]\n\n"
+            };
+            MockSeqSrv nsrv;
+            CHECK(mock_seq_start(&nsrv, nresps, 1));
+            AgentSession s;
+            v223_setup_mock_session(&s, tdir, nsrv.port);
+            snprintf(s.model, sizeof(s.model), "Base-35B");
+            snprintf(s.lora_override, sizeof(s.lora_override), "bscode");
+            bs_harness_cache_ui(&s);
+            Buf out;
+            buf_init(&out);
+            LlmErrorCode code = LLM_OK;
+            CHECK(agent_run_turn(&s, "hi", NULL, 0, &out, &code) == 0);
+            mock_seq_join(&nsrv);
+            CHECK_STR(out.data, "nat-ok");
+            CHECK(HAS_STR(nsrv.captured_reqs, "\"model\":\"Base-35B:bscode\""));
+            buf_free(&out);
+            agent_shutdown(&s);
+            mock_seq_free(&nsrv);
+            http_pool_clear();
+        }
+
+        unsetenv("LORA_LOG");
+        (void)unlink(mock_plg);
+        (void)unlink(in_log);
+        (void)unlink(mock_pi);
+        (void)unlink(mock_cx);
+    }
+
+    /* 7. TUI /lora, ACT_LORA, top bar, /session-info, /harness hint, /settings row */
+    {
+        BsPaths bp;
+        bs_paths_get(&bp);
+        BsConfig cfg;
+        config_init_defaults(&cfg);
+        cfg.no_mcp = true;
+        cfg.update_check = false;
+        cfg.providers = (ProviderConfig *)calloc(1, sizeof(ProviderConfig));
+        cfg.n_providers = 1;
+        cfg.providers[0].name = bs_strdup("loc");
+        cfg.providers[0].base_url = bs_strdup("http://127.0.0.1:9/v1");
+        cfg.providers[0].no_key = true;
+        cfg.providers[0].models = (char **)calloc(5, sizeof(char *));
+        cfg.providers[0].models[0] = bs_strdup("local/Qwen4-35B-NVFP4");
+        cfg.providers[0].models[1] = bs_strdup("local/Qwen4-35B-NVFP4:bscode");
+        cfg.providers[0].models[2] = bs_strdup("local/Qwen4-35B-NVFP4+oppi");
+        cfg.providers[0].models[3] = bs_strdup("local/Qwen4-35B-NVFP4:free");
+        cfg.providers[0].models[4] = bs_strdup("local/Qwen4-35B-NVFP4:nitro");
+        cfg.providers[0].n_models = 5;
+        free(cfg.provider);
+        cfg.provider = bs_strdup("loc");
+        free(cfg.model);
+        cfg.model = bs_strdup("local/Qwen4-35B-NVFP4");
+        free(cfg.harness);
+        cfg.harness = bs_strdup("h-oppi");
+        h_add_custom(&cfg, "h-oppi", "bs-jsonl", "/bin/echo", "oppi h", NULL, 0, NULL, NULL);
+        free(cfg.harnesses[0].lora);
+        cfg.harnesses[0].lora = bs_strdup("oppi");
+        h_add_custom(&cfg, "h-bscode", "bs-jsonl", "/bin/echo", "bs h", NULL, 0, NULL, NULL);
+        free(cfg.harnesses[1].lora);
+        cfg.harnesses[1].lora = bs_strdup("bscode");
+        CHECK(config_save_user(&cfg) == 0);
+
+        AgentSession s;
+        memset(&s, 0, sizeof(s));
+        CHECK(agent_start(&s, &cfg, proj, NULL, false, true) == 0);
+        TuiState ts;
+        p2_init_tui(&ts, &s);
+        char rbuf[65536], sbuf[65536];
+
+        /* Top bar updates effective_model when switching harness */
+        ts.cols = 120; ts.rows = 24; ts.prev_cols = 0; ts.prev_rows = 0;
+        CHECK(capture_tui_render(&ts, rbuf, sizeof(rbuf)) > 0);
+        strip_ansi_text(rbuf, sbuf, sizeof(sbuf));
+        CHECK(strstr(sbuf, "balllvin/Qwen4-35B-NVFP4+oppi") != NULL);
+
+        CHECK(agent_set_harness(&s, "h-bscode") == 0);
+        ts.prev_cols = 0; ts.prev_rows = 0;
+        CHECK(capture_tui_render(&ts, rbuf, sizeof(rbuf)) > 0);
+        strip_ansi_text(rbuf, sbuf, sizeof(sbuf));
+        CHECK(strstr(sbuf, "balllvin/Qwen4-35B-NVFP4:bscode") != NULL);
+
+        /* /lora picker opens ACT_LORA with discovered :* and +* adapters, none, inherit (no :free/:nitro) */
+        tui_exec_slash_command(&ts, "/lora");
+        CHECK(ts.modal.type == MODAL_PICKER && ts.modal.act == ACT_LORA && ts.modal.searchable);
+        bool has_none = false, has_inh = false, has_bs = false, has_op = false, has_free = false, has_nitro = false;
+        for (size_t i = 0; i < ts.modal.n_items; i++) {
+            const char *v = ts.modal.items[i].value ? ts.modal.items[i].value : "";
+            if (!strcmp(v, "none")) has_none = true;
+            else if (!strcmp(v, "inherit")) has_inh = true;
+            else if (!strcmp(v, "bscode")) has_bs = true;
+            else if (!strcmp(v, "oppi")) has_op = true;
+            else if (!strcmp(v, "free")) has_free = true;
+            else if (!strcmp(v, "nitro")) has_nitro = true;
+        }
+        CHECK(has_none && has_inh && has_bs && has_op && !has_free && !has_nitro);
+
+        /* /lora session override & inherit */
+        tui_exec_lora_picker(&ts, "session", "custom-ad");
+        CHECK_STR(s.active_lora, "custom-ad");
+        CHECK_STR(s.effective_model, "local/Qwen4-35B-NVFP4:custom-ad");
+        tui_exec_slash_command(&ts, "/lora inherit --session");
+        CHECK_STR(s.active_lora, "bscode");
+
+        /* /session-info shows model, base_model, lora */
+        tui_exec_slash_command(&ts, "/session-info");
+        CHECK(ts.modal.type == MODAL_TEXT);
+        bool si_m = false, si_b = false, si_l = false;
+        for (size_t i = 0; i < ts.modal.n_tlines; i++) {
+            const char *ln = ts.modal.tlines[i] ? ts.modal.tlines[i] : "";
+            if (strstr(ln, "model: balllvin/Qwen4-35B-NVFP4:bscode")) si_m = true;
+            if (strstr(ln, "base_model: balllvin/Qwen4-35B-NVFP4")) si_b = true;
+            if (strstr(ln, "lora: bscode")) si_l = true;
+        }
+        CHECK(si_m && si_b && si_l);
+
+        /* /harness picker hint appends lora:<name> */
+        tui_exec_slash_command(&ts, "/harness");
+        CHECK(ts.modal.type == MODAL_PICKER && ts.modal.act == ACT_HARNESS);
+        bool h_hint = false;
+        for (size_t i = 0; i < ts.modal.n_items; i++) {
+            if (ts.modal.items[i].value && !strcmp(ts.modal.items[i].value, "h-bscode") &&
+                ts.modal.items[i].hint && strstr(ts.modal.items[i].hint, "lora:bscode"))
+                h_hint = true;
+        }
+        CHECK(h_hint);
+
+        /* /settings includes lora row */
+        tui_exec_slash_command(&ts, "/settings");
+        CHECK(ts.modal.type == MODAL_PICKER && ts.modal.act == ACT_SETTINGS);
+        bool s_lora = false;
+        for (size_t i = 0; i < ts.modal.n_items; i++) {
+            if (ts.modal.items[i].label && !strcmp(ts.modal.items[i].label, "lora") &&
+                ts.modal.items[i].value && !strcmp(ts.modal.items[i].value, "__cmd:/lora"))
+                s_lora = true;
+        }
+        CHECK(s_lora);
+
+        v223_cleanup_tui(&ts, false);
+        agent_shutdown(&s);
+        config_free(&cfg);
+        (void)unlink(bp.config_file);
+    }
+
+    rm_tree(tdir);
+    if (saved_home[0]) setenv("HOME", saved_home, 1); else unsetenv("HOME");
+    if (saved_bs[0]) setenv("BS_HOME", saved_bs, 1); else unsetenv("BS_HOME");
+    if (saved_h[0]) setenv("BS_HARNESS", saved_h, 1); else unsetenv("BS_HARNESS");
+    if (saved_l[0]) setenv("BS_LORA", saved_l, 1); else unsetenv("BS_LORA");
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     setup_env_root();
@@ -5777,6 +7746,9 @@ int main(void) {
     test_headless_improvements();
     test_liveness_governor_and_dov_ps();
     test_v250_standalone_storage();
+    test_harnesses_suite();
+    test_harnesses_phase2_suite();
+    test_harness_lora_suite();
     {
         BsConfig c; config_init_defaults(&c);
         CHECK(c.max_total_agents == 20);

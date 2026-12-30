@@ -252,7 +252,7 @@ static bool model_always_reasons(const char *model) {
     if (!model || !*model) return false;
     if (strcasestr(model, "deepseek-reasoner") || strcasestr(model, "deepseek-r1")) return true;
     const char *b = strrchr(model, '/'); b = b ? b + 1 : model;
-    return (b[0] == 'o' || b[0] == 'O') && (b[1] == '1' || b[1] == '3' || b[1] == '4') && (b[2] == '\0' || b[2] == '-' || b[2] == ':');
+    return (b[0] == 'o' || b[0] == 'O') && (b[1] == '1' || b[1] == '3' || b[1] == '4') && (b[2] == '\0' || b[2] == '-' || b[2] == ':' || b[2] == '+');
 }
 static void build_openai_request(Buf *out, const char *wire_model, const char *system_prompt, char *const *history_json,
                                  size_t n_history, const char *tools_json, const char *effort, size_t max_tok, bool is_priv) {
@@ -288,7 +288,7 @@ static void write_anth_tools(Buf *out, Arena *a, const char *tools_json) {
 }
 
 static void write_anth_b64_part(Buf *b, bool *ufirst, const char *kind, const char *mt, const char *data) {
-    if (!*ufirst) buf_push_c(b, ','); *ufirst = false;
+    if (!*ufirst) { buf_push_c(b, ','); } *ufirst = false;
     buf_printf(b, "{\"type\":\"%s\",\"source\":{\"type\":\"base64\"", kind); bs_jkv_str(b, true, "media_type", mt); bs_jkv_str(b, true, "data", data); buf_puts(b, "}}");
 }
 static void write_anth_user_parts(Buf *msgs_buf, const Json *carr, bool *ufirst) {
@@ -320,7 +320,7 @@ static void build_anthropic_request(Buf *out, Arena *a, const char *wire_model, 
         if (!strcmp(role, "tool") || !strcmp(role, "user")) {
             if (!in_user) { if (has_msg) buf_push_c(&msgs_buf, ','); buf_puts(&msgs_buf, "{\"role\":\"user\",\"content\":["); in_user = true; ufirst = true; has_msg = true; }
             if (!strcmp(role, "tool")) {
-                if (!ufirst) buf_push_c(&msgs_buf, ','); ufirst = false; buf_puts(&msgs_buf, "{\"type\":\"tool_result\"");
+                if (!ufirst) { buf_push_c(&msgs_buf, ','); } ufirst = false; buf_puts(&msgs_buf, "{\"type\":\"tool_result\"");
                 bs_jkv_str(&msgs_buf, true, "tool_use_id", json_str(m, "tool_call_id", "call_0")); bs_jkv_str(&msgs_buf, true, "content", json_str(m, "content", "")); buf_push_c(&msgs_buf, '}');
             } else {
                 Json *cv = json_get(m, "content");
@@ -330,14 +330,14 @@ static void build_anthropic_request(Buf *out, Arena *a, const char *wire_model, 
             continue;
         }
         if (in_user) { if (ufirst) buf_puts(&msgs_buf, "{\"type\":\"text\",\"text\":\" \"}"); buf_puts(&msgs_buf, "]}"); in_user = false; }
-        if (has_msg) buf_push_c(&msgs_buf, ','); has_msg = true;
+        if (has_msg) { buf_push_c(&msgs_buf, ','); } has_msg = true;
         Json *tcs = json_get(m, "tool_calls");
         if (!strcmp(role, "assistant") && tcs && tcs->kind == J_ARR && tcs->u.arr.len > 0) {
             buf_puts(&msgs_buf, "{\"role\":\"assistant\",\"content\":["); bool first = true; const char *txt = json_str(m, "content", NULL);
             if (txt && txt[0]) { buf_puts(&msgs_buf, "{\"type\":\"text\""); bs_jkv_str(&msgs_buf, true, "text", txt); buf_push_c(&msgs_buf, '}'); first = false; }
             for (size_t j = 0; j < tcs->u.arr.len; j++) {
                 Json *tc = tcs->u.arr.items[j]; if (!tc || tc->kind != J_OBJ) continue;
-                if (!first) buf_push_c(&msgs_buf, ','); first = false;
+                if (!first) { buf_push_c(&msgs_buf, ','); } first = false;
                 Json *fn = json_get(tc, "function"); const char *ta = fn ? json_str(fn, "arguments", "{}") : json_str(tc, "arguments", "{}");
                 Json *pa = (ta && ta[0]) ? json_parse(a, ta, strlen(ta), NULL, 0) : NULL;
                 buf_puts(&msgs_buf, "{\"type\":\"tool_use\""); bs_jkv_str(&msgs_buf, true, "id", json_str(tc, "id", "call_0"));
@@ -392,7 +392,7 @@ static bool has_hdr_ci(const ProviderConfig *pc, const char *name) {
 static bool is_sun_local_endpoint(const char *prov, const char *wire_mod, const char *ep, bool is_priv, const ProviderConfig *pc) {
     if (!is_priv) return false;
     if (has_hdr_ci(pc, "X-Sun-Priority") || has_hdr_ci(pc, "X-Sun-Pin-Tier")) return true;
-    if (wire_mod && (strcasestr(wire_mod, "sun-") || strcasestr(wire_mod, "neutron") || strcasestr(wire_mod, "nanbeige"))) return true;
+    if (wire_mod && (strcasestr(wire_mod, "sun-") || ends_with_ci(wire_mod, strlen(wire_mod), ":sun") || ends_with_ci(wire_mod, strlen(wire_mod), "+sun") || strcasestr(wire_mod, "neutron") || strcasestr(wire_mod, "nanbeige"))) return true;
     if (prov && (strcasestr(prov, "neutron") || strcasestr(prov, "nanbeige") || strcasestr(prov, "sun-job"))) return true;
     return ep && (strstr(ep, ":8201") || strstr(ep, ":8202") || strstr(ep, ":8203") || strstr(ep, ":18201"));
 }
@@ -405,7 +405,7 @@ int llm_stream_chat_ex(const BsConfig *cfg, const char *provider, const char *mo
     memset(out, 0, sizeof(*out)); buf_init(&out->text); buf_init(&out->thinking);
     if (cancel_flag && *cancel_flag) { out->err_code = LLM_INTERRUPTED; snprintf(out->err_msg, sizeof(out->err_msg), "interrupted"); return -1; }
     bool is_anth = api_kind && !strcmp(api_kind, "anthropic-messages");
-    char base[512], endpoint[600], wire_mod[256], auth_val[512];
+    char base[512], endpoint[600], wire_mod[256], auth_val[1024];
     if (base_url && base_url[0]) snprintf(base, sizeof(base), "%s", base_url);
     else if (cfg && provider) base_url_for_provider(cfg, provider, base, sizeof(base));
     else snprintf(base, sizeof(base), "%s", BS_OPENROUTER_BASE);

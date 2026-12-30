@@ -1,11 +1,10 @@
 #include "bs_agent.h"
-static bool has_flag(int argc, char **argv, const char *a, const char *b) {
-    for (int i = 0; i < argc; i++) if ((a && !strcmp(argv[i], a)) || (b && !strcmp(argv[i], b))) return true;
-    return false;
-}
+#include <termios.h>
+static bool has_flag(int argc, char **argv, const char *a, const char *b) { for (int i = 0; i < argc; i++) { if (!strcmp(argv[i], "--")) break; if ((a && !strcmp(argv[i], a)) || (b && !strcmp(argv[i], b))) return true; } return false; }
 static void *cli_realloc(void *p, size_t sz) { void *np = realloc(p, sz); if (!np) abort(); return np; }
 static const char *flag_val(int argc, char **argv, const char *a, const char *b) {
     for (int i = 0; i < argc; i++) {
+        if (!strcmp(argv[i], "--")) break;
         if ((a && !strcmp(argv[i], a)) || (b && !strcmp(argv[i], b))) return (i + 1 < argc) ? argv[i + 1] : NULL;
         size_t al = a ? strlen(a) : 0, bl = b ? strlen(b) : 0;
         if (a && !strncmp(argv[i], a, al) && argv[i][al] == '=') return argv[i] + al + 1;
@@ -13,11 +12,15 @@ static const char *flag_val(int argc, char **argv, const char *a, const char *b)
     }
     return NULL;
 }
+static bool parse_u_strict(const char *s, unsigned long *out) {
+    char *ep = NULL; errno = 0; unsigned long v = (s && s[0] && s[0] != '-') ? strtoul(s, &ep, 10) : 0;
+    if (!s || !s[0] || s[0] == '-' || errno || !ep || *ep) return false;
+    *out = v; return true;
+}
 static int cmd_version(int argc, char **argv) {
     if (has_flag(argc, argv, "--credits", NULL)) {
         Buf b; buf_init(&b);
-        if (read_file_buf("CREDITS.md", 65536, &b) == 0) fwrite(b.data, 1, b.len, stdout);
-        else printf("%s %s (MIT)\n", BS_NAME, BS_VERSION);
+        if (read_file_buf("CREDITS.md", 65536, &b) == 0) fwrite(b.data, 1, b.len, stdout); else printf("%s %s (MIT)\n", BS_NAME, BS_VERSION);
         buf_free(&b); return 0;
     }
     if (has_flag(argc, argv, "--json", NULL)) printf("{\"name\":\"%s\",\"command\":\"%s\",\"version\":\"%s\"}\n", BS_NAME, BS_COMMAND, BS_VERSION);
@@ -26,7 +29,7 @@ static int cmd_version(int argc, char **argv) {
 }
 static int cmd_completions(int argc, char **argv) {
     const char *sh = argc > 0 ? argv[0] : "bash";
-    const char *cmds = "login logout config providers peers sync models sessions export usage du inspect doctor mcp worktree update completions version";
+    const char *cmds = "login logout config providers peers sync harness models sessions export usage du inspect doctor mcp worktree update completions version";
     if (!strcmp(sh, "bash")) printf("_bscode(){ COMPREPLY=($(compgen -W \"%s\" -- \"${COMP_WORDS[COMP_CWORD]}\")); }; complete -F _bscode bscode\n", cmds);
     else if (!strcmp(sh, "zsh")) printf("#compdef bscode\n_arguments '1:cmd:(%s)'\n", cmds);
     else if (!strcmp(sh, "fish")) printf("complete -c bscode -f -a '%s'\n", cmds);
@@ -38,9 +41,8 @@ static int sessions_cli(const char *sub, int argc, char **argv, const char *cwd)
     if (!strcmp(sub, "du")) { Buf out; buf_init(&out); bs_disk_usage_report(js, &out); if (out.len) fwrite(out.data, 1, out.len, stdout); buf_free(&out); return 0; }
     if (!strcmp(sub, "export") && argc >= 1 && argv[0][0] != '-') {
         Buf out; buf_init(&out); int rc = session_export(argv[0], cwd, js, &out) == 0 ? 0 : 1;
-        const char *of = flag_val(argc, argv, "-o", "--output");
-        if (!of && argc >= 2 && argv[1][0] != '-') of = argv[1];
-        if (rc == 0) { if (of) write_atomic(of, out.data, out.len, 0644); else fwrite(out.data, 1, out.len, stdout); }
+        const char *of = flag_val(argc, argv, "-o", "--output"); if (!of && argc >= 2 && argv[1][0] != '-') of = argv[1];
+        if (rc == 0) { if (of) { if (write_atomic(of, out.data, out.len, 0644) != 0) { perror("bscode: export"); rc = 1; } } else fwrite(out.data, 1, out.len, stdout); }
         buf_free(&out); return rc;
     }
     if (!strcmp(sub, "usage")) {
@@ -92,8 +94,10 @@ static int cmd_login(int argc, char **argv, const BsConfig *cfg, bool is_keys_al
         int rc = save_api_key(prov, k); free(k); return rc == 0 ? 0 : 1;
     }
     if (!key) {
-        if (isatty(STDIN_FILENO)) fprintf(stderr, "Enter %s API key: ", prov);
-        char buf[512]; if (!fgets(buf, sizeof(buf), stdin)) return 1;
+        struct termios oldt, newt; bool noecho = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &oldt) == 0;
+        if (noecho) { fprintf(stderr, "Enter %s API key: ", prov); newt = oldt; newt.c_lflag &= ~(tcflag_t)ECHO; (void)tcsetattr(STDIN_FILENO, TCSANOW, &newt); }
+        char buf[1024]; char *r = fgets(buf, sizeof(buf), stdin); if (noecho) { (void)tcsetattr(STDIN_FILENO, TCSANOW, &oldt); fputc('\n', stderr); }
+        if (!r) return 1;
         trim_ascii(buf); return buf[0] ? (save_api_key(prov, buf) == 0 ? 0 : 1) : 1;
     }
     return save_api_key(prov, key) == 0 ? 0 : 1;
@@ -101,24 +105,14 @@ static int cmd_login(int argc, char **argv, const BsConfig *cfg, bool is_keys_al
 static int cmd_config(int argc, char **argv, BsConfig *cfg, const char *cwd) {
     bool proj = has_flag(argc, argv, "--project", NULL);
     const char *sub = (argc > 0 && argv[0][0] != '-') ? argv[0] : "show";
-    if (!strcmp(sub, "path")) { BsPaths p; bs_paths_get(&p); printf("%s\n", (proj && cfg->project_file) ? cfg->project_file : p.config_file); return 0; }
+    if (!strcmp(sub, "path")) { BsPaths p; bs_paths_get(&p); char pp[PATH_MAX]; printf("%s\n", proj ? (cfg->project_file ? cfg->project_file : (bs_path_join2(pp, sizeof(pp), cwd, ".bs/config.json") ? pp : ".bs/config.json")) : p.config_file); return 0; }
     if (!strcmp(sub, "show")) { Buf out; buf_init(&out); setting_show_all(cfg, &out); fwrite(out.data, 1, out.len, stdout); buf_free(&out); return 0; }
     if (!strcmp(sub, "get") && argc >= 2) { Buf out; buf_init(&out); int rc = setting_get(cfg, argv[1], &out); if (rc == 0) printf("%s\n", out.data ? out.data : ""); buf_free(&out); return rc == 0 ? 0 : 1; }
-    if (!strcmp(sub, "set") && argc >= 3) {
-        Buf err; buf_init(&err);
-        if (setting_apply(cfg, argv[1], argv[2], proj, &err) != 0) { fprintf(stderr, "bscode: %s\n", err.data ? err.data : "invalid setting"); buf_free(&err); return 2; }
-        buf_free(&err); return (proj ? config_save_project(cfg, cwd) : config_save_user(cfg)) == 0 ? 0 : 1;
-    }
-    if (!strcmp(sub, "unset") && argc >= 2) {
-        if (proj) return config_unset_project_key(cwd, argv[1]) == 0 ? 0 : 2;
-        Buf err; buf_init(&err);
-        if (setting_unset(cfg, argv[1], &err) != 0) { fprintf(stderr, "bscode: %s\n", err.data ? err.data : "invalid setting"); buf_free(&err); return 2; }
-        buf_free(&err); return config_save_user(cfg) == 0 ? 0 : 1;
-    }
-    fprintf(stderr, "Usage: bscode config show|path|get <k>|set <k> <v>|unset <k> [--project]\n");
-    return 2;
+    if (!strcmp(sub, "set") && argc >= 3) { Buf err; buf_init(&err); if (setting_apply(cfg, argv[1], argv[2], proj, &err) != 0) { fprintf(stderr, "bscode: %s\n", err.data ? err.data : "invalid setting"); buf_free(&err); return 2; } buf_free(&err); return (proj ? config_save_project(cfg, cwd) : config_save_user(cfg)) == 0 ? 0 : 1; }
+    if (!strcmp(sub, "unset") && argc >= 2) { if (proj) return config_unset_project_key(cwd, argv[1]) == 0 ? 0 : 2; Buf err; buf_init(&err); if (setting_unset(cfg, argv[1], &err) != 0) { fprintf(stderr, "bscode: %s\n", err.data ? err.data : "invalid setting"); buf_free(&err); return 2; } buf_free(&err); return config_save_user(cfg) == 0 ? 0 : 1; }
+    fprintf(stderr, "Usage: bscode config show|path|get <k>|set <k> <v>|unset <k> [--project]\n"); return 2;
 }
-static void free_provider_fields(ProviderConfig *p) { free(p->name); free(p->base_url); str_list_free(p->models, p->n_models); free(p->tunnel_host); free(p->tunnel_remote_host); }
+static void free_provider_fields(ProviderConfig *p) { free(p->name); free(p->base_url); free(p->preset); free(p->key_env); free(p->api); free(p->raw_json); str_list_free(p->models, p->n_models); free(p->tunnel_host); free(p->tunnel_remote_host); for (size_t i = 0; i < p->n_headers; i++) { free((char *)p->headers[i].name); free((char *)p->headers[i].value); } free(p->headers); }
 static int cmd_providers(int argc, char **argv, BsConfig *cfg) {
     const char *sub = (argc > 0 && argv[0][0] != '-') ? argv[0] : "list";
     if (!strcmp(sub, "list")) {
@@ -138,24 +132,11 @@ static int cmd_providers(int argc, char **argv, BsConfig *cfg) {
     }
     if (!strcmp(sub, "detect")) {
         static const uint16_t ports[] = { 8098, 8766, 8097, 8199, 8080, 11434, 1234 };
-        for (size_t i = 0; i < 7; i++) {
-            char u[64]; snprintf(u, sizeof(u), "http://127.0.0.1:%u/v1/models", ports[i]);
-            HttpResponse r; if (http_request("GET", u, NULL, 0, NULL, 0, NULL, 300, &r) == 0 && r.status == 200)
-                printf("detected http://127.0.0.1:%u/v1\n", ports[i]);
-            http_response_free(&r);
-        }
+        for (size_t i = 0; i < 7; i++) { char u[64]; snprintf(u, sizeof(u), "http://127.0.0.1:%u/v1/models", ports[i]); HttpResponse r; if (http_request("GET", u, NULL, 0, NULL, 0, NULL, 300, &r) == 0 && r.status == 200) printf("detected http://127.0.0.1:%u/v1\n", ports[i]); http_response_free(&r); }
         return 0;
     }
-    if (!strcmp(sub, "vision") && argc >= 3) {
-        char spec[256]; snprintf(spec, sizeof(spec), "%s:%s", argv[1], argv[2]);
-        free(cfg->vision_model); cfg->vision_model = bs_strdup(spec);
-        return config_save_user(cfg) == 0 ? 0 : 1;
-    }
-    if (!strcmp(sub, "reasoning") && argc >= 3) {
-        const char *lv = flag_val(argc, argv, "--levels", NULL);
-        if (lv) { char eb[32]; if (resolve_effort(lv, eb, sizeof(eb))) { free(cfg->effort); cfg->effort = bs_strdup(eb); } }
-        return config_save_user(cfg) == 0 ? 0 : 1;
-    }
+    if (!strcmp(sub, "vision") && argc >= 3) { char spec[256]; snprintf(spec, sizeof(spec), "%s:%s", argv[1], argv[2]); free(cfg->vision_model); cfg->vision_model = bs_strdup(spec); return config_save_user(cfg) == 0 ? 0 : 1; }
+    if (!strcmp(sub, "reasoning")) { fprintf(stderr, "bscode: per-provider reasoning levels are not supported; use `bscode config set effort <lvl>`\n"); return 2; }
     if ((!strcmp(sub, "remove") || !strcmp(sub, "rm")) && argc >= 2) {
         for (size_t i = 0; i < cfg->n_providers; i++) if (!strcmp(cfg->providers[i].name, argv[1])) {
             free_provider_fields(&cfg->providers[i]);
@@ -218,7 +199,7 @@ static void cmd_models(int argc, char **argv) {
 }
 static bool try_subcmd(int argc, char **argv, const char *cwd, const char *cwd_opt, bool cwd_ok, int *out_rc) {
     static const char *const SUBS[] = {
-        "login","logout","keys","config","providers","provider","peers","sync","peerd","peerd-cred",
+        "login","logout","keys","config","providers","provider","peers","sync","peerd","peerd-cred","harness","harnesses",
         "models","sessions","export","usage","du","inspect","doctor","mcp","worktree","update","skills", NULL
     };
     if (argc < 2) return false;
@@ -228,13 +209,14 @@ static bool try_subcmd(int argc, char **argv, const char *cwd, const char *cwd_o
     if (!cwd_ok && chdir(cwd_opt) != 0) { perror("bscode: chdir"); *out_rc = 2; return true; }
     int sargc = argc - 2; char **sargv = argv + 2;
     if (!strcmp(sub, "peerd")) { const char *b = flag_val(sargc, sargv, "--bind", NULL); *out_rc = peerd_run(b ? b : "0.0.0.0:7473") == 0 ? 0 : 1; return true; }
-    if (!strcmp(sub, "peerd-cred")) { const char *ps = flag_val(sargc, sargv, "--port", NULL); *out_rc = peerd_print_cred(ps ? (uint16_t)atoi(ps) : BS_PEERD_DEFAULT_PORT) == 0 ? 0 : 1; return true; }
+    if (!strcmp(sub, "peerd-cred")) { const char *ps = flag_val(sargc, sargv, "--port", NULL); unsigned long pv = BS_PEERD_DEFAULT_PORT; if (ps && (!parse_u_strict(ps, &pv) || pv == 0 || pv > 65535UL)) { fprintf(stderr, "bscode: invalid --port %s\n", ps); *out_rc = 2; return true; } *out_rc = peerd_print_cred((uint16_t)pv) == 0 ? 0 : 1; return true; }
     if (!strcmp(sub, "sessions") || !strcmp(sub, "du") || !strcmp(sub, "export") || !strcmp(sub, "usage")) {
         *out_rc = sessions_cli(sub, sargc, sargv, cwd); return true;
     }
     if (!strcmp(sub, "worktree")) { *out_rc = worktree_cli(sargc, sargv); return true; }
     if (!strcmp(sub, "mcp")) { *out_rc = mcp_cli(sargc, sargv); return true; }
     if (!strcmp(sub, "peers")) { *out_rc = peers_cli(sargc, sargv); return true; }
+    if (!strcmp(sub, "harness") || !strcmp(sub, "harnesses")) { *out_rc = harness_cli(sargc, sargv, cwd); return true; }
     BsConfig cfg; config_init_defaults(&cfg); config_load(&cfg, cwd, true); int rc = 0;
     if (!strcmp(sub, "config")) rc = cmd_config(sargc, sargv, &cfg, cwd);
     else if (!strcmp(sub, "login") || !strcmp(sub, "keys")) rc = cmd_login(sargc, sargv, &cfg, !strcmp(sub, "keys"));
@@ -260,10 +242,10 @@ static bool try_subcmd(int argc, char **argv, const char *cwd, const char *cwd_o
 }
 static void print_help(void) {
     printf("BS (%s) %s - terminal coding agent\n\nUsage:\n  %s [options] [prompt]\n  %s <subcommand> [args]\n\n"
-           "Subcommands: login|logout|config|providers|peers|sync|peerd|models|sessions|export|usage|du|inspect|doctor|mcp|worktree|update|completions|version\n\n"
+           "Subcommands: login|logout|config|providers|peers|sync|peerd|harness|models|sessions|export|usage|du|inspect|doctor|mcp|worktree|update|completions|version\n\n"
            "Options:\n"
            "  -p, --print              Run headless (--output-format plain|json|streaming-json|stream-json, --timeout <s>, --no-mcp, --allow-declines)\n"
-           "  -m, --model <spec>       Model ([provider:]model)  --provider <name>  -e, --effort <lvl>  --variant <v>\n"
+           "  -m, --model <spec>       Model ([provider:]model)  --provider <name>  --harness <name>  --lora <a>  --reasoning <mode>  -e, --effort <lvl>  --variant <v>\n"
            "  --permission-mode <m>    plan|ask|auto|dont-ask|always-approve  (--yolo / --always-approve)\n"
            "  --sandbox <p>            workspace|read-only|strict|off  (--tool-network, --allow/--deny <rule>)\n"
            "  -H, --remote <host>      Run on SSH remote host  --local  --max-agents <n>  --max-total-agents <n>\n"
@@ -273,7 +255,7 @@ static void print_help(void) {
 }
 static volatile sig_atomic_t g_headless_cancel = 0, g_headless_sig = 0, g_headless_timed_out = 0;
 static void on_headless_sig(int sig) { if (sig == SIGALRM) { g_headless_timed_out = 1; } else { g_headless_sig = sig; } g_headless_cancel = 1; }
-typedef struct { bool allow_declines, streaming_json, plain_mode; FILE *trace_fp; } HeadlessCtx;
+typedef struct { bool allow_declines, streaming_json, plain_mode; FILE *trace_fp; pthread_mutex_t mu; } HeadlessCtx;
 static ApprovalDecision headless_approve(const ApprovalRequest *req, void *vctx) { (void)req; (void)vctx; return APPROVE_DENY; }
 static void headless_event(const AgentUiEvent *ev, void *vctx) {
     HeadlessCtx *hc = (HeadlessCtx *)vctx;
@@ -284,17 +266,16 @@ static void headless_event(const AgentUiEvent *ev, void *vctx) {
         if (ev->text) { buf_puts(&line, ",\"text\":\""); json_escape_append(&line, ev->text, strlen(ev->text)); buf_push_c(&line, '"'); }
         if (ev->stats && ev->stats->has_stats) {
             const LiveStats *st = ev->stats;
-            buf_printf(&line, ",\"stats\":{\"prompt_tokens\":%llu,\"cached_tokens\":%llu,\"completion_tokens\":%llu,"
-                       "\"cache_hit_pct\":%.1f,\"decode_tok_s\":%.1f,\"ttft_ms\":%.1f",
+            buf_printf(&line, ",\"stats\":{\"prompt_tokens\":%llu,\"cached_tokens\":%llu,\"completion_tokens\":%llu,\"cache_hit_pct\":%.1f,\"decode_tok_s\":%.1f,\"ttft_ms\":%.1f",
                        (unsigned long long)st->prompt_tokens, (unsigned long long)st->cached_tokens,
                        (unsigned long long)st->completion_tokens, st->cache_hit_pct, st->decode_tok_s, st->ttft_ms);
-            if (st->dory_routed_loops > 0) { buf_printf(&line, ",\"dory_routed_loops\":%llu", (unsigned long long)st->dory_routed_loops); }
+            if (st->dory_routed_loops > 0) buf_printf(&line, ",\"dory_routed_loops\":%llu", (unsigned long long)st->dory_routed_loops);
             buf_push_c(&line, '}');
         }
-        buf_puts(&line, "}\n");
+        buf_puts(&line, "}\n"); pthread_mutex_lock(&hc->mu);
         if (hc->streaming_json) { fwrite(line.data, 1, line.len, stdout); fflush(stdout); }
         if (hc->trace_fp) fwrite(line.data, 1, line.len, hc->trace_fp);
-        buf_free(&line);
+        pthread_mutex_unlock(&hc->mu); buf_free(&line);
     }
     if (hc->plain_mode) {
         if (!strcmp(ev->kind, "tool_start") && ev->tool) fprintf(stderr, "\xe2\x86\x92 %s\n", ev->tool);
@@ -370,14 +351,16 @@ int main(int argc, char **argv) {
     const char *rules_extra = NULL, *tools_csv = NULL, *dis_tools_csv = NULL, *wt_name = NULL, *wt_ref = NULL, *img_paths[64];
     ImageAttachment imgs[64]; size_t n_imgs = 0, n_img_paths = 0; Buf prompt; buf_init(&prompt);
 
+    bool end_opts = false;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i], *eq = strchr(a, '='); char opt_buf[64]; const char *opt = a, *eq_val = NULL;
+        if (!end_opts && !strcmp(a, "--")) { end_opts = true; continue; }
+        if (end_opts) { if (prompt.len) buf_push_c(&prompt, ' '); buf_puts(&prompt, a); continue; }
         if (eq && a[0] == '-' && (size_t)(eq - a) < sizeof(opt_buf)) { memcpy(opt_buf, a, (size_t)(eq - a)); opt_buf[eq - a] = '\0'; opt = opt_buf; eq_val = eq + 1; }
         if (!strcmp(a, "-p") || !strcmp(a, "--print") || !strcmp(a, "--single")) headless = true;
         else if (!strcmp(a, "--allow-declines")) allow_declines = true;
-        else if (!strcmp(a, "--no-session")) { no_session = true; } else if (!strcmp(a, "--no-mcp")) { cfg.no_mcp = true; }
-        else if (!strcmp(a, "--no-alt-screen")) no_alt = true;
-        else if (!strcmp(a, "--no-mouse")) no_mouse = true;
+        else if (!strcmp(a, "--no-session")) no_session = true; else if (!strcmp(a, "--no-mcp")) cfg.no_mcp = true;
+        else if (!strcmp(a, "--no-alt-screen")) no_alt = true; else if (!strcmp(a, "--no-mouse")) no_mouse = true;
         else if (!strcmp(a, "--ascii")) ascii = true;
         else if (!strcmp(a, "--no-plan")) cfg.plan_mode = false;
         else if (!strcmp(a, "--no-auto-update")) cfg.update_check = false;
@@ -401,17 +384,18 @@ int main(int argc, char **argv) {
             else if (!strcmp(opt, "-e") || !strcmp(opt, "--effort") || !strcmp(opt, "--reasoning-effort")) {
                 char eb[32]; if (!resolve_effort(v, eb, sizeof(eb))) { fprintf(stderr, "bscode: unknown effort %s\n", v); buf_free(&prompt); free_cfg_exit(&cfg, 2); }
                 free(cfg.effort); cfg.effort = bs_strdup(eb);
-            } else if (!strcmp(opt, "--variant")) { free(cfg.model_variant); cfg.model_variant = bs_strdup(v); }
-            else if (!strcmp(opt, "--harness-mode")) { free(cfg.harness_mode); cfg.harness_mode = bs_strdup(v); }
+            } else if (!strcmp(opt, "--variant")) { if (v[0] && strcmp(v, "off") && strcmp(v, "none") && strcmp(v, "nitro") && strcmp(v, "floor") && strcmp(v, "exacto")) { fprintf(stderr, "bscode: unknown variant %s\n", v); buf_free(&prompt); free_cfg_exit(&cfg, 2); } free(cfg.model_variant); cfg.model_variant = bs_strdup(v); }
+            else if (!strcmp(opt, "--harness")) { const char *cn = harness_canonical_name(&cfg, v); if (!cn) { fprintf(stderr, "bscode: unknown harness %s\n", v); buf_free(&prompt); free_cfg_exit(&cfg, 2); } free(cfg.harness); cfg.harness = bs_strdup(cn); cfg.harness_explicit = true; } else if (!strcmp(opt, "--lora")) { if (!bs_lora_valid(v)) { fprintf(stderr, "bscode: invalid lora adapter %s\n", v); buf_free(&prompt); free_cfg_exit(&cfg, 2); } free(cfg.lora_override); cfg.lora_override = (!v[0] || !strcasecmp(v, "inherit")) ? NULL : bs_strdup(v); } else if (!strcmp(opt, "--harness-mode")) { if (strcmp(v, "ptc") && strcmp(v, "ptc-only") && strcmp(v, "standard")) { fprintf(stderr, "bscode: unknown --harness-mode %s\n", v); buf_free(&prompt); free_cfg_exit(&cfg, 2); } free(cfg.harness_mode); cfg.harness_mode = bs_strdup(v); }
+            else if (!strcmp(opt, "--reasoning") || !strcmp(opt, "--reasoning-display")) { bool ok = false; uint8_t rm = harness_parse_reasoning(v, false, &ok); if (!ok) { fprintf(stderr, "bscode: unknown reasoning mode %s\n", v); buf_free(&prompt); free_cfg_exit(&cfg, 2); } free(cfg.reasoning_display); cfg.reasoning_display = bs_strdup(harness_reasoning_name(rm)); cfg.show_thinking = strcmp(cfg.reasoning_display, "hidden") != 0; }
             else if (!strcmp(opt, "--team")) cfg.team = strcmp(v, "off") != 0;
-            else if (!strcmp(opt, "--max-agents")) cfg.max_agents = !strcmp(v, "off") ? 0 : (size_t)strtoul(v, NULL, 10);
-            else if (!strcmp(opt, "--max-total-agents")) cfg.max_total_agents = (!strcmp(v, "off") || !strcmp(v, "unlimited")) ? 0 : (size_t)strtoul(v, NULL, 10);
+            else if (!strcmp(opt, "--max-agents")) { unsigned long mv = 0; if (!strcmp(v, "off")) cfg.max_agents = 0; else if (!parse_u_strict(v, &mv)) { fprintf(stderr, "bscode: invalid --max-agents %s\n", v); buf_free(&prompt); free_cfg_exit(&cfg, 2); } else cfg.max_agents = (size_t)mv; }
+            else if (!strcmp(opt, "--max-total-agents")) { unsigned long mv = 0; if (!strcmp(v, "off") || !strcmp(v, "unlimited")) cfg.max_total_agents = 0; else if (!parse_u_strict(v, &mv)) { fprintf(stderr, "bscode: invalid --max-total-agents %s\n", v); buf_free(&prompt); free_cfg_exit(&cfg, 2); } else cfg.max_total_agents = (size_t)mv; }
             else if (!strcmp(opt, "--remote") || !strcmp(opt, "-H")) { free(cfg.remote_host); cfg.remote_host = (!v[0] || !strcmp(v, "off") || !strcmp(v, "none")) ? NULL : bs_strdup(v); }
             else if (!strcmp(opt, "--permission-mode")) {
                 bool ok = false; ModeId m = parse_mode_id(v, &ok);
                 if (!ok) { fprintf(stderr, "bscode: unknown permission mode %s\n", v); buf_free(&prompt); free_cfg_exit(&cfg, 2); }
                 explicit_yolo = explicit_yolo || (m == MODE_ALWAYS_APPROVE); free(cfg.mode); cfg.mode = bs_strdup(mode_id_name(m));
-            } else if (!strcmp(opt, "--sandbox")) { free(cfg.sandbox); cfg.sandbox = bs_strdup(v); }
+            } else if (!strcmp(opt, "--sandbox")) { Buf eb; buf_init(&eb); if (setting_apply(&cfg, "sandbox", v, false, &eb) != 0) { fprintf(stderr, "bscode: %s\n", eb.data ? eb.data : "invalid --sandbox"); buf_free(&eb); buf_free(&prompt); free_cfg_exit(&cfg, 2); } buf_free(&eb); }
             else if (!strcmp(opt, "--allow")) { cfg.allow_rules = (char **)cli_realloc(cfg.allow_rules, (cfg.n_allow_rules + 1) * sizeof(char *)); cfg.allow_rules[cfg.n_allow_rules++] = bs_strdup(v); }
             else if (!strcmp(opt, "--deny")) { cfg.deny_rules = (char **)cli_realloc(cfg.deny_rules, (cfg.n_deny_rules + 1) * sizeof(char *)); cfg.deny_rules[cfg.n_deny_rules++] = bs_strdup(v); }
             else if (!strcmp(opt, "--tools")) tools_csv = v;
@@ -452,23 +436,28 @@ int main(int argc, char **argv) {
     if (dis_tools_csv) sess.disallowed_tools_csv = bs_strdup(dis_tools_csv);
     int exit_code = 0;
     if (headless) {
-        if (!prompt.len && !isatty(STDIN_FILENO)) { char tmp[4096]; size_t r; while ((r = fread(tmp, 1, sizeof(tmp), stdin)) > 0) buf_push(&prompt, tmp, r); }
-        if (!prompt.len) { if (g_headless_cancel) { exit_code = g_headless_sig ? (128 + (int)g_headless_sig) : 130; } else { fprintf(stderr, "bscode: -p requires a prompt\n"); exit_code = 2; } }
+        if (!prompt.len && !isatty(STDIN_FILENO)) {
+            char tmp[4096]; size_t r;
+            while ((r = fread(tmp, 1, sizeof(tmp), stdin)) > 0) { if (prompt.len + r > (16U << 20)) { fprintf(stderr, "bscode: stdin exceeded 16 MiB\n"); exit_code = 2; buf_clear(&prompt); break; } buf_push(&prompt, tmp, r); }
+        }
+        if (exit_code != 0) {}
+        else if (!prompt.len) { if (g_headless_cancel) { exit_code = g_headless_sig ? (128 + (int)g_headless_sig) : 130; } else { fprintf(stderr, "bscode: -p requires a prompt\n"); exit_code = 2; } }
         else {
-            HeadlessCtx hc = { allow_declines, !strcmp(fmt, "streaming-json"), !strcmp(fmt, "plain"), trace_out ? fopen(trace_out, "w") : NULL };
+            HeadlessCtx hc = { allow_declines, !strcmp(fmt, "streaming-json"), !strcmp(fmt, "plain"), trace_out ? fopen(trace_out, "w") : NULL, PTHREAD_MUTEX_INITIALIZER };
+            if (trace_out && !hc.trace_fp) { perror("bscode: --trace-out"); exit_code = 2; }
+            else {
             sess.tctx.approve_cb = headless_approve; sess.tctx.cancel_flag = &g_headless_cancel; sess.ev_cb = headless_event; sess.ev_ctx = &hc;
             Buf final; buf_init(&final); LlmErrorCode ec = LLM_OK;
             if (timeout_sec > 0) { alarm(timeout_sec); } int rc = agent_run_turn(&sess, prompt.data, imgs, n_imgs, &final, &ec); if (timeout_sec > 0) { alarm(0); } if (rc != 0 && g_headless_timed_out) { snprintf(sess.last_err, sizeof(sess.last_err), "timed out after %us", timeout_sec); }
             if (hc.streaming_json || hc.trace_fp) {
                 Buf td; buf_init(&td); buf_printf(&td, "{\"type\":\"turn_done\",\"ok\":%s,\"sessionId\":\"%s\"}\n", rc == 0 ? "true" : "false", sess.session_id);
-                if (hc.streaming_json) { fwrite(td.data, 1, td.len, stdout); fflush(stdout); }
-                if (hc.trace_fp) fwrite(td.data, 1, td.len, hc.trace_fp);
-                buf_free(&td);
+                pthread_mutex_lock(&hc.mu); if (hc.streaming_json) { fwrite(td.data, 1, td.len, stdout); fflush(stdout); } if (hc.trace_fp) fwrite(td.data, 1, td.len, hc.trace_fp); pthread_mutex_unlock(&hc.mu); buf_free(&td);
             }
             if (!strcmp(fmt, "json")) {
                 Arena a; arena_init(&a, 4096); Json *o = json_new_obj(&a);
                 json_obj_set(&a, o, "ok", json_new_bool(&a, rc == 0)); json_obj_set(&a, o, "text", json_new_str(&a, final.data ? final.data : ""));
-                json_obj_set(&a, o, "sessionId", json_new_str(&a, sess.session_id)); json_obj_set(&a, o, "model", json_new_str(&a, sess.model));
+                const char *em = sess.effective_model[0] ? sess.effective_model : sess.model;
+                json_obj_set(&a, o, "sessionId", json_new_str(&a, sess.session_id)); json_obj_set(&a, o, "model", json_new_str(&a, em)); json_obj_set(&a, o, "baseModel", json_new_str(&a, sess.model)); json_obj_set(&a, o, "lora", json_new_str(&a, sess.active_lora)); json_obj_set(&a, o, "harness", json_new_str(&a, sess.harness));
                 if (sess.last_stats.has_stats) {
                     Json *js = json_new_obj(&a);
                     json_obj_set(&a, js, "prompt_tokens", json_new_num(&a, (double)sess.last_stats.prompt_tokens)); json_obj_set(&a, js, "cached_tokens", json_new_num(&a, (double)sess.last_stats.cached_tokens));
@@ -480,12 +469,12 @@ int main(int argc, char **argv) {
                 Buf jb; buf_init(&jb); json_write(&jb, o); printf("%s\n", jb.data); buf_free(&jb); arena_free(&a);
             } else if (!strcmp(fmt, "plain") && final.len) {
                 printf("%s%s", final.data, final.data[final.len - 1] == '\n' ? "" : "\n");
-                fprintf(stderr, "[BS] end_turn · model %s · via %s · session %s\n", sess.model, sess.transport, sess.session_id);
+                fprintf(stderr, "[BS] end_turn · model %s · harness %s · via %s · session %s\n", sess.effective_model[0] ? sess.effective_model : sess.model, sess.harness, sess.transport[0] ? sess.transport : "direct", sess.session_id);
             } else if (!strcmp(fmt, "plain") && rc != 0 && g_headless_timed_out && sess.last_err[0]) { fprintf(stderr, "bscode: %s\n", sess.last_err); }
             if (hc.trace_fp) fclose(hc.trace_fp);
+            pthread_mutex_destroy(&hc.mu);
             exit_code = (rc != 0 && g_headless_timed_out) ? 124 : (rc != 0 && g_headless_sig) ? (128 + (int)g_headless_sig) : (ec == LLM_NO_IMAGE_INPUT) ? 4 : (sess.any_declined && !allow_declines) ? 3 : (rc != 0) ? 1 : 0;
-            buf_free(&final);
-        }
+            buf_free(&final); } }
     } else {
         const char *asc_env = getenv("BS_ASCII"), *nom_env = getenv("BS_NO_MOUSE");
         exit_code = tui_run(&sess, prompt.len ? prompt.data : NULL, imgs, n_imgs, no_alt,

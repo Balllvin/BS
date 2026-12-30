@@ -5,14 +5,14 @@ const char *tui_canonical_cmd(const char *raw) {
         {"/?","/help"},{"/m","/model"},{"-m","/model"},{"/models","/model"},{"/clear","/new"},{"/home","/new"},{"/welcome","/new"},{"/fork","/new"},
         {"/exit","/quit"},{"/q","/quit"},{"/config","/settings"},{"/prefs","/settings"},{"/preferences","/settings"},{"/keys","/settings"},{"/cost","/usage"},
         {"/title","/rename"},{"/summarize","/recap"},{"/memory","/recap"},{"/remember","/recap"},{"/changelog","/release-notes"},{"/credits","/about"},
-        {"/providers","/provider"},{"/img","/image"},{"/pdf","/image"},{"/attach","/image"},{"/yolo","/always-approve"},{"/default","/ask"},{"/normal","/ask"},
+        {"/providers","/provider"},{"/harnesses","/harness"},{"/adapter","/lora"},{"/img","/image"},{"/pdf","/image"},{"/attach","/image"},{"/yolo","/always-approve"},{"/default","/ask"},{"/normal","/ask"},
         {"/dontask","/dont-ask"},{"/mcp","/mcps"},{"/info","/session-info"},{"/status","/session-info"},{"/log","/transcript"},{"/howto","/docs"},{"/guides","/docs"},
         {"/tour","/tutorial"},{"/onboarding","/tutorial"},{"/show-plan","/view-plan"},{"/plan-view","/view-plan"},{"/terminal-setup","/doctor"},
         {"/terminal-check","/doctor"},{"/terminal-info","/doctor"},{"/hooks","/doctor"},{"/fallbacks","/fallback"},{"/subagent","/subagents"},
         {"/subagent-model","/subagents"},{"/subeffort","/subagent-effort"},{"/maxagents","/max-agents"},{"/concurrency","/max-agents"},
         {"/parallel","/max-agents"},{"/parallel-agents","/max-agents"},{"/agents-dashboard","/dashboard"},{"/sessions","/dashboard"},{"/host","/remote"},{"/remote-host","/remote"},{"/total-agents","/max-total-agents"},
         {"/keys-help","/shortcuts"},{"/keybindings","/shortcuts"},{"/undo","/rewind"},{"/plugins","/skills"},{"/marketplace","/skills"},
-        {"/jobs","/bg"},{"/bg-jobs","/bg"},
+        {"/jobs","/bg"},{"/bg-jobs","/bg"},{"/think-place","/reasoning"},{"/thinking-display","/reasoning"},
     };
     for (size_t i = 0; i < sizeof(ALIAS) / sizeof(ALIAS[0]); i++) if (!strcmp(raw, ALIAS[i].a)) return ALIAS[i].c;
     return raw;
@@ -58,7 +58,7 @@ static void sync_session_cfg(TuiState *t, bool su, bool sp) {
     s->tctx.allow_net = s->cfg.tool_network && !strict;
     s->tctx.web_enabled = (s->cfg.web_tools < 0) ? (!strcmp(s->provider, "openrouter")) : (s->cfg.web_tools > 0);
     if (strcmp(prev_prov, s->provider) != 0) agent_refresh_route(s);
-    if (su) { config_save_user(&s->cfg); } if (sp) { config_save_project(&s->cfg, s->tctx.cwd); }
+    bs_harness_cache_ui(s); harness_on_config_change(s); if (su) { config_save_user(&s->cfg); } if (sp) { config_save_project(&s->cfg, s->tctx.cwd); }
 }
 static const char *scope_arg(char *arg, bool allow_proj, bool *out_so, bool *out_pr) {
     bool so = tui_strip_flag(arg, "--session"), pr = allow_proj && tui_strip_flag(arg, "--project");
@@ -67,15 +67,8 @@ static const char *scope_arg(char *arg, bool allow_proj, bool *out_so, bool *out
 }
 static bool reject_busy(TuiState *t) { if (!t->busy) return false; tui_add_notice(t, "agent is busy \xe2\x80\x94 cancel turn first", 1); return true; }
 static const char *fmt_max_agents(size_t n, char *buf, size_t cap) { if (n == 0) return "off (0)"; if (n == 1) return "1 (solo)"; snprintf(buf, cap, "%zu", n); return buf; }
-void tui_cycle_mode(TuiState *t) {
-    ModeId nxt = next_mode_id(t->s->tctx.mode);
-    if (!t->s->cfg.plan_mode && nxt == MODE_PLAN) nxt = next_mode_id(nxt);
-    tui_set_cfg(t, "permission_mode", mode_id_name(nxt), true, false, NULL);
-}
-void tui_queue_start_idx(TuiState *t, size_t idx) {
-    char *nxt = tui_queue_take(t, idx); if (!nxt) return;
-    if (!tui_start_turn(t, nxt, NULL, 0)) { tui_queue_insert(t, idx, nxt); } free(nxt);
-}
+void tui_cycle_mode(TuiState *t) { ModeId nxt = next_mode_id(t->s->tctx.mode); if (!t->s->cfg.plan_mode && nxt == MODE_PLAN) nxt = next_mode_id(nxt); tui_set_cfg(t, "permission_mode", mode_id_name(nxt), true, false, NULL); }
+void tui_queue_start_idx(TuiState *t, size_t idx) { char *nxt = tui_queue_take(t, idx); if (!nxt) return; if (!tui_start_turn(t, nxt, NULL, 0)) tui_queue_insert(t, idx, nxt); free(nxt); }
 static void add_session_item(Modal *m, const SessionMeta *sm, bool with_cwd) {
     char cdisp[PATH_MAX], h[PATH_MAX + 64];
     if (with_cwd) { tui_tildify_path(sm->cwd, cdisp, sizeof(cdisp)); snprintf(h, sizeof(h), "%s \xc2\xb7 %zut", cdisp[0] ? cdisp : ".", sm->turns); }
@@ -83,9 +76,12 @@ static void add_session_item(Modal *m, const SessionMeta *sm, bool with_cwd) {
     tui_modal_add_item(m, sm->title[0] ? sm->title : (sm->first_prompt[0] ? sm->first_prompt : sm->id), sm->id, h, false);
 }
 void tui_set_cfg(TuiState *t, const char *k, const char *v, bool su, bool sp, const char *okm) {
+    if ((!strcmp(k, "harness") || !strcmp(k, "provider") || !strcmp(k, "default_model") || !strcmp(k, "reasoning_effort") || !strcmp(k, "model_variant")) && reject_busy(t)) return;
     if (!strcmp(k, "permission_mode")) { bool ok = false; if (parse_mode_id(v, &ok) == MODE_PLAN && ok && !t->s->cfg.plan_mode) { tui_add_notice(t, "plan mode is disabled in settings", 1); return; } }
     Buf err; buf_init(&err);
     if (setting_apply(&t->s->cfg, k, v, sp, &err) != 0) { tui_add_notice(t, err.data ? err.data : "invalid value", 2); buf_free(&err); return; }
+    if (!strcmp(k, "harness") && agent_set_harness(t->s, t->s->cfg.harness) != 0) { tui_add_notice(t, "failed to switch harness", 2); buf_free(&err); return; }
+    if (!strcmp(k, "reasoning_display") || !strcmp(k, "show_thinking_blocks")) { t->reasoning_override = REASONING_INHERIT; t->expand_thinking = false; }
     sync_session_cfg(t, su, sp);
     if (okm && *okm) { tui_add_notice(t, okm, 0); buf_free(&err); return; }
     AgentSession *s = t->s; const char *sc = sp ? " [project]" : (!su ? " (this session)" : ""); char msg[512];
@@ -218,9 +214,9 @@ static void exec_info_cmd(TuiState *t, const char *cmd, char *arg) {
                    s->cfg.tool_network ? "allowed" : "blocked", s->tctx.hidden.n_paths);
     } else if (!strcmp(cmd, "/history")) { ttl = "Prompt history"; if (!t->n_history) buf_puts(&b, "no prompts yet\n"); for (size_t i = 0; i < t->n_history; i++) buf_printf(&b, "%3zu  %s\n", i + 1, t->history[i]); }
     else if (!strcmp(cmd, "/session-info")) {
-        char mlbl[260]; tui_format_model_label(&s->cfg, s->provider, s->model, s->variant, mlbl, sizeof(mlbl)); ttl = "Session info";
-        buf_printf(&b, "id: %s\nfolder: %s\nfile: %s\nmodel: %s\ntransport: %s\nmode: %s\nturns: %zu\ntokens: %llu in \xc2\xb7 %llu out\n",
-                   s->session_id, s->tctx.cwd, s->session_file, mlbl, s->transport[0] ? s->transport : "direct", mode_id_name(s->tctx.mode),
+        char mlbl[260], blbl[260]; tui_format_model_label(&s->cfg, s->provider, s->effective_model[0] ? s->effective_model : s->model, s->variant, mlbl, sizeof(mlbl)); tui_format_model_label(&s->cfg, s->provider, s->model, s->variant, blbl, sizeof(blbl)); ttl = "Session info";
+        buf_printf(&b, "id: %s\nfolder: %s\nfile: %s\nmodel: %s\nbase_model: %s\nlora: %s\nharness: %s\ntransport: %s\nmode: %s\nturns: %zu\ntokens: %llu in \xc2\xb7 %llu out\n",
+                   s->session_id, s->tctx.cwd, s->session_file, mlbl, blbl, s->active_lora[0] ? s->active_lora : "none", s->harness[0] ? s->harness : "native", s->transport[0] ? s->transport : "direct", mode_id_name(s->tctx.mode),
                    s->turns, (unsigned long long)s->total_in, (unsigned long long)s->total_out);
     } else if (!strcmp(cmd, "/usage")) { ttl = "Usage"; if (session_usage_report(s->session_id, s->tctx.cwd, -1, false, &b) != 0) buf_printf(&b, "totals: %llu prompt \xc2\xb7 %llu completion\n", (unsigned long long)s->total_in, (unsigned long long)s->total_out); }
     else if (!strcmp(cmd, "/mcps")) { ttl = "MCP servers"; if (!s->cfg.n_mcp_servers) buf_puts(&b, "none\n"); for (size_t i = 0; i < s->cfg.n_mcp_servers; i++) buf_printf(&b, "%s %-18s %s\n", s->cfg.mcp_servers[i].enabled ? "*" : "o", s->cfg.mcp_servers[i].name, s->cfg.mcp_servers[i].url ? s->cfg.mcp_servers[i].url : (s->cfg.mcp_servers[i].command ? s->cfg.mcp_servers[i].command : "")); }
@@ -228,7 +224,7 @@ static void exec_info_cmd(TuiState *t, const char *cmd, char *arg) {
     else if (!strcmp(cmd, "/sync")) { ttl = "Sync"; bool pl = tui_strip_flag(arg, "--pull"), ps = tui_strip_flag(arg, "--push"), cw = tui_strip_flag(arg, "--cwd"); if (!pl && !ps) pl = ps = true; peers_sync(&s->cfg, *arg ? arg : NULL, pl, ps, cw ? s->tctx.cwd : NULL, !cw, 30, false, false, false, &b); if (!b.len) buf_puts(&b, "done\n"); }
     else if (!strcmp(cmd, "/doctor")) {
         ttl = "Doctor"; char *k = get_api_key(&s->cfg, s->provider);
-        buf_printf(&b, "[%c] sandbox: %s\n[%c] tool_network: %s\n[%c] %s key: %s\nfull: %s doctor\n", s->tctx.sandbox != SANDBOX_DANGER_FULL_ACCESS ? 'x' : '!', sandbox_preset_name(s->tctx.sandbox), !s->cfg.tool_network ? 'x' : '!', s->cfg.tool_network ? "ALLOWED" : "blocked", k ? 'x' : '!', s->provider, k ? "configured" : "missing", BS_COMMAND);
+        buf_printf(&b, "[%c] sandbox: %s\n[%c] tool_network: %s\n[%c] %s key: %s\n[x] harness: %s\nfull: %s doctor\n", s->tctx.sandbox != SANDBOX_DANGER_FULL_ACCESS ? 'x' : '!', sandbox_preset_name(s->tctx.sandbox), !s->cfg.tool_network ? 'x' : '!', s->cfg.tool_network ? "ALLOWED" : "blocked", k ? 'x' : '!', s->provider, k ? "configured" : "missing", s->harness[0] ? s->harness : "native", BS_COMMAND);
         free(k);
     } else if (!strcmp(cmd, "/skills")) { ttl = "Skills"; SkillInfo *sk = NULL; size_t ns = 0; discover_skills(s->tctx.cwd, s->cfg.agents_skills, &sk, &ns); buf_printf(&b, "%zu skills:\n", ns); for (size_t i = 0; i < ns; i++) buf_printf(&b, "%s  %s\n", sk[i].name, sk[i].description ? sk[i].description : ""); free_skills(sk, ns); }
     else if (!strcmp(cmd, "/transcript")) { ttl = "Transcript"; for (size_t i = 0; i < t->n_entries; i++) buf_printf(&b, "%s\n\n", t->entries[i].text.data ? t->entries[i].text.data : ""); }
@@ -379,7 +375,7 @@ void tui_exec_slash_command(TuiState *t, const char *raw_line) {
         if (!n) tui_modal_add_item(&t->modal, "(no saved sessions)", "", "", false);
         else for (size_t i = 0; i < n; i++) add_session_item(&t->modal, &it[i], fb);
         free(it);
-    } else if (!strcmp(cmd, "/dashboard")) tui_toggle_dashboard(t);
+    } else if (!strcmp(cmd, "/harness")) tui_exec_harness_cmd(t, arg); else if (!strcmp(cmd, "/lora")) tui_exec_lora_cmd(t, arg); else if (!strcmp(cmd, "/reasoning")) tui_exec_reasoning_cmd(t, arg); else if (!strcmp(cmd, "/dashboard")) tui_toggle_dashboard(t);
     else if (!strcmp(cmd, "/new")) tui_park_and_new_session(t, "new session");
     else if (!strcmp(cmd, "/rewind")) { if (!reject_busy(t)) tui_reset_fresh_session(t, "rewound to fresh chat (saved log preserved)"); }
     else if (!strcmp(cmd, "/compact")) { if (!reject_busy(t)) tui_add_notice(t, agent_compact(s) == 0 ? "compacted conversation" : "compact failed", 0); }
@@ -436,29 +432,24 @@ void tui_exec_slash_command(TuiState *t, const char *raw_line) {
         snprintf(ma_h, sizeof(ma_h), "%s (per-chat)", fmt_max_agents(s->cfg.max_agents, ma_b, sizeof(ma_b)));
         snprintf(mt_h, sizeof(mt_h), "%s (mac/local \xc2\xb7 %zu active)", fmt_max_agents(s->cfg.max_total_agents, mt_b, sizeof(mt_b)), bs_agent_slot_active_count(s->cfg.max_total_agents));
         tui_modal_add_item(&t->modal, "model", "__cmd:/model", mdisp, false);
-        tui_modal_add_item(&t->modal, "provider", "__cmd:/provider", s->provider, false);
+        tui_modal_add_item(&t->modal, "provider", "__cmd:/provider", s->provider, false); tui_modal_add_item(&t->modal, "harness", "__cmd:/harness", s->harness[0] ? s->harness : "native", false); tui_modal_add_item(&t->modal, "lora", "__cmd:/lora", s->active_lora[0] ? s->active_lora : "none", false);
         tui_modal_add_item(&t->modal, "effort", "__cmd:/effort", s->effort[0] ? s->effort : "default", false);
         tui_modal_add_item(&t->modal, "variant", "__cmd:/variant", s->variant[0] ? s->variant : "off", false);
         tui_modal_add_item(&t->modal, "max_agents", "__max_agents_input", ma_h, false);
         tui_modal_add_item(&t->modal, "max_total_agents", "__max_total_agents_input", mt_h, false);
         tui_modal_add_item(&t->modal, "remote_host", "__cmd:/remote", (s->cfg.remote_host && *s->cfg.remote_host) ? s->cfg.remote_host : "local", false);
         tui_modal_add_item(&t->modal, "network", s->cfg.tool_network ? "tool_network=false" : "tool_network=true", s->cfg.tool_network ? "allowed (toggle)" : "blocked (toggle)", false);
-        tui_modal_add_item(&t->modal, "thinking", s->cfg.show_thinking ? "show_thinking_blocks=false" : "show_thinking_blocks=true", s->cfg.show_thinking ? "shown (toggle)" : "hidden (toggle)", false);
+        tui_modal_add_item(&t->modal, "reasoning", "__cmd:/reasoning", harness_reasoning_name((uint8_t)tui_effective_reasoning(t)), false);
         tui_modal_add_item(&t->modal, "show full JSON", "__settings_json", "inspect all settings", false);
     } else if (!strcmp(cmd, "/release-notes") || !strcmp(cmd, "/docs") || !strcmp(cmd, "/about")) {
         const char *fn = !strcmp(cmd, "/release-notes") ? "CHANGELOG.md" : !strcmp(cmd, "/about") ? "CREDITS.md" :
             !strcasecmp(arg, "commands") ? "COMMANDS.md" : !strcasecmp(arg, "security") ? "SECURITY.md" :
-            !strcasecmp(arg, "changelog") ? "CHANGELOG.md" : !strcasecmp(arg, "credits") ? "CREDITS.md" : !strcasecmp(arg, "readme") ? "README.md" : NULL;
-        if (!strcmp(cmd, "/docs") && !*arg) tui_open_text_modal(t, "Bundled docs", "/docs readme\n/docs commands\n/docs security\n/docs changelog\n/docs credits\n");
-        else if (!fn) tui_add_notice(t, "unknown doc (readme, commands, security, changelog, credits)", 1);
+            !strcasecmp(arg, "changelog") ? "CHANGELOG.md" : !strcasecmp(arg, "credits") ? "CREDITS.md" : !strcasecmp(arg, "harnesses") ? "HARNESSES.md" : !strcasecmp(arg, "readme") ? "README.md" : NULL;
+        if (!strcmp(cmd, "/docs") && !*arg) tui_open_text_modal(t, "Bundled docs", "/docs readme\n/docs commands\n/docs harnesses\n/docs security\n/docs changelog\n/docs credits\n");
+        else if (!fn) tui_add_notice(t, "unknown doc (readme, commands, harnesses, security, changelog, credits)", 1);
         else open_bundled_doc(t, fn);
     } else exec_info_cmd(t, cmd, arg);
     free(copy);
-}
-void tui_toggle_thinking(TuiState *t) {
-    t->expand_thinking = !t->expand_thinking;
-    for (size_t i = 0; i < t->n_entries; i++) if (t->entries[i].kind == ENT_THOUGHT) t->entries[i].expanded = false;
-    tui_set_toast(t, t->expand_thinking ? "thinking expanded" : "thinking collapsed");
 }
 size_t tui_picker_filtered_indices(const Modal *m, size_t *out, size_t cap) {
     if (!m || !out || cap == 0) return 0;
@@ -478,7 +469,7 @@ void tui_exec_picker_selection(TuiState *t, ModalAct act, const char *act_arg, c
     } else if (act == ACT_MODEL) {
         if (!strcmp(val, "__custom_model")) tui_open_input_modal(t, ACT_MODEL_CUSTOM, "Custom model id", NULL, "provider:model or model id \xc2\xb7 Enter saves \xc2\xb7 Esc cancels", false, act_arg);
         else tui_set_cfg(t, "default_model", val, !so, false, NULL);
-    } else if (act == ACT_PROVIDER) tui_set_cfg(t, "provider", val, true, false, NULL);
+    } else if (act == ACT_PROVIDER) tui_set_cfg(t, "provider", val, true, false, NULL); else if (act == ACT_HARNESS) tui_exec_harness_picker(t, act_arg, val); else if (act == ACT_LORA) tui_exec_lora_picker(t, act_arg, val); else if (act == ACT_REASONING) tui_exec_reasoning_picker(t, act_arg, val);
     else if (act == ACT_REMOTE) { if (!strcmp(val, "__remote_custom")) tui_open_input_modal(t, ACT_REMOTE_CUSTOM, "Remote execution host", "SSH host alias (e.g. serv1).", "host \xc2\xb7 Enter saves \xc2\xb7 Esc cancels", false, ""); else tui_set_cfg(t, "remote_host", val, true, false, NULL); }
     else if (act == ACT_RESUME) tui_park_and_resume_session(t, val);
     else if (act == ACT_DASH && strcmp(val, "__dash_cur") != 0) {

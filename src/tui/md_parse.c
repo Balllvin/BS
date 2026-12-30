@@ -64,7 +64,8 @@ static bool find_link_end(const char *s, size_t len, size_t i, size_t *lbl_end_o
     return true;
 }
 
-void md_parse_inline(const char *s, size_t len, MdStyle st, MdSpanVec *out) {
+static void md_parse_inline_d(const char *s, size_t len, MdStyle st, MdSpanVec *out, int depth) {
+    if (depth >= 32) { md_spanvec_push(out, s, len, st); return; }
     static const uint8_t MD_SP[256] = { ['\\']=1, ['`']=1, ['*']=1, ['_']=1, ['~']=1, ['[']=1 };
     size_t i = 0, lit_start = 0;
     while (i < len) {
@@ -106,7 +107,7 @@ void md_parse_inline(const char *s, size_t len, MdStyle st, MdSpanVec *out) {
                     if (dl == 3) { nst.bold = true; nst.italic = true; }
                     else if (dl == 2) nst.bold = true;
                     else nst.italic = true;
-                    md_parse_inline(s + i + dl, close_pos - (i + dl), nst, out);
+                    md_parse_inline_d(s + i + dl, close_pos - (i + dl), nst, out, depth + 1);
                     i = close_pos + dl; lit_start = i; matched = true; break;
                 }
             }
@@ -119,7 +120,7 @@ void md_parse_inline(const char *s, size_t len, MdStyle st, MdSpanVec *out) {
                 find_closing_delim(s, len, i + 2, '~', 2, &close_pos)) {
                 md_spanvec_push(out, s + lit_start, i - lit_start, st);
                 MdStyle nst = st; nst.strike = true;
-                md_parse_inline(s + i + 2, close_pos - (i + 2), nst, out);
+                md_parse_inline_d(s + i + 2, close_pos - (i + 2), nst, out, depth + 1);
                 i = close_pos + 2; lit_start = i; continue;
             }
             i += run; continue;
@@ -131,7 +132,7 @@ void md_parse_inline(const char *s, size_t len, MdStyle st, MdSpanVec *out) {
                 const char *lbl = s + i + 1, *url = s + lbl_end + 2;
                 size_t lbl_len = lbl_end - (i + 1), url_len = url_end - (lbl_end + 2);
                 MdStyle lst = st; lst.fg = C_TEAL; lst.underline = true;
-                md_parse_inline(lbl, lbl_len, lst, out);
+                md_parse_inline_d(lbl, lbl_len, lst, out, depth + 1);
                 if (url_len > 0 && !(url_len == lbl_len && memcmp(lbl, url, lbl_len) == 0)) {
                     MdStyle ust = st; ust.fg = C_COMMENT; ust.underline = false;
                     md_spanvec_puts(out, " (", ust); md_spanvec_push(out, url, url_len, ust); md_spanvec_puts(out, ")", ust);
@@ -143,6 +144,7 @@ void md_parse_inline(const char *s, size_t len, MdStyle st, MdSpanVec *out) {
     }
     md_spanvec_push(out, s + lit_start, len - lit_start, st);
 }
+void md_parse_inline(const char *s, size_t len, MdStyle st, MdSpanVec *out) { md_parse_inline_d(s, len, st, out, 0); }
 
 /* ---------- Block Detection ---------- */
 

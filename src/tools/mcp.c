@@ -86,7 +86,7 @@ static int mcp_rpc_locked(McpClient *c, const char *method, const char *params_j
         int rc = http_request("POST", c->url, hdrs, nh, req.data, req.len - 1, NULL, tmo, &resp);
         free(hdrs); buf_free(&req);
         if (rc != 0 || resp.status < 200 || resp.status >= 300) {
-            if (rc == 0 && out_expired && (resp.status == 404 ||
+            if (rc == 0 && out_expired && c->session_id && c->session_id[0] && (resp.status == 404 ||
                 (resp.status == 400 && resp.body.data && resp.body.len && bs_fast_memmem_ci(resp.body.data, resp.body.len, "session", 7))))
                 *out_expired = true;
             if (err) { if (rc != 0) snprintf(err, err_cap, "MCP HTTP transport error"); else snprintf(err, err_cap, "MCP HTTP %d", resp.status); }
@@ -97,15 +97,31 @@ static int mcp_rpc_locked(McpClient *c, const char *method, const char *params_j
         Json *msg = parse_http_rpc_body(a, &resp, rid); http_response_free(&resp);
         return extract_rpc_result(msg, out_res, err, err_cap);
     }
-    int wrc = bs_write_all_fd(c->in_fd, req.data, req.len); buf_free(&req);
-    if (wrc != 0) { if (err) snprintf(err, err_cap, "MCP stdin write failed"); return -1; }
-    if (is_notify) return 0;
     uint64_t deadline = now_mono_ms() + (uint64_t)tmo;
+    for (size_t off = 0; off < req.len;) {
+        uint64_t cur = now_mono_ms();
+        if (cur >= deadline) { buf_free(&req); if (err) snprintf(err, err_cap, "MCP stdin write timed out"); return -1; }
+        ssize_t nw = write(c->in_fd, req.data + off, req.len - off);
+        if (nw > 0) { off += (size_t)nw; continue; }
+        if (nw < 0 && errno == EINTR) continue;
+        if (nw < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            uint64_t rem = deadline - cur;
+            struct pollfd pf = { c->in_fd, POLLOUT, 0 };
+            int pr = poll(&pf, 1, rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem);
+            if (pr > 0) continue;
+            if (pr < 0 && errno == EINTR) continue;
+        }
+        buf_free(&req); if (err) snprintf(err, err_cap, "MCP stdin write failed"); return -1;
+    }
+    buf_free(&req);
+    if (is_notify) return 0;
     for (;;) {
         char *nl = c->rx.data ? (char *)memchr(c->rx.data, '\n', c->rx.len) : NULL;
         if (!nl) {
+            if (c->rx.len >= (16U * 1024U * 1024U)) { if (err) snprintf(err, err_cap, "MCP response exceeded 16 MiB"); return -1; }
             uint64_t cur = now_mono_ms(); if (cur >= deadline) { if (err) snprintf(err, err_cap, "MCP %s timed out", method); return -1; }
-            struct pollfd pfd = {c->out_fd, POLLIN, 0}; int pr = poll(&pfd, 1, (int)(deadline - cur));
+            uint64_t rem = deadline - cur;
+            struct pollfd pfd = {c->out_fd, POLLIN, 0}; int pr = poll(&pfd, 1, rem > (uint64_t)INT_MAX ? INT_MAX : (int)rem);
             if (pr < 0) { if (errno == EINTR) continue; if (err) snprintf(err, err_cap, "MCP %s poll failed: %s", method, strerror(errno)); return -1; }
             if (pr == 0) continue;
             char tmp[4096]; ssize_t nr = read(c->out_fd, tmp, sizeof(tmp));
@@ -158,16 +174,21 @@ McpClient *mcp_connect(const McpServerConfig *cfg, int timeout_ms) {
         else if (!find_in_path(cfg->command, prog, sizeof(prog))) { mcp_disconnect(c); return NULL; }
         int ip[2], op[2]; if (pipe(ip) != 0) { mcp_disconnect(c); return NULL; }
         if (pipe(op) != 0) { close(ip[0]); close(ip[1]); mcp_disconnect(c); return NULL; }
+        (void)fcntl(ip[0], F_SETFD, FD_CLOEXEC); (void)fcntl(ip[1], F_SETFD, FD_CLOEXEC);
+        (void)fcntl(op[0], F_SETFD, FD_CLOEXEC); (void)fcntl(op[1], F_SETFD, FD_CLOEXEC);
         char **envp = merge_env(cfg->env, cfg->n_env), **av = (char **)calloc(cfg->n_args + 2, sizeof(char *)); if (!av) abort();
         av[0] = prog; for (size_t i = 0; i < cfg->n_args; i++) av[i + 1] = cfg->args[i];
         pid_t pid = fork();
         if (pid < 0) { close(ip[0]); close(ip[1]); close(op[0]); close(op[1]); free(av); free_env_list(envp); mcp_disconnect(c); return NULL; }
         if (pid == 0) {
+            (void)setpgid(0, 0);
             dup2(ip[0], STDIN_FILENO); dup2(op[1], STDOUT_FILENO);
             int dn = open("/dev/null", O_WRONLY); if (dn >= 0) { dup2(dn, STDERR_FILENO); if (dn > STDERR_FILENO) close(dn); }
             close(ip[0]); close(ip[1]); close(op[0]); close(op[1]); execve(prog, av, envp); _exit(127);
         }
-        free(av); free_env_list(envp); close(ip[0]); close(op[1]); fcntl(ip[1], F_SETFD, FD_CLOEXEC); fcntl(op[0], F_SETFD, FD_CLOEXEC);
+        (void)setpgid(pid, pid);
+        free(av); free_env_list(envp); close(ip[0]); close(op[1]);
+        int ifl = fcntl(ip[1], F_GETFL, 0); if (ifl >= 0) fcntl(ip[1], F_SETFL, ifl | O_NONBLOCK);
         int fl = fcntl(op[0], F_GETFL, 0); if (fl >= 0) fcntl(op[0], F_SETFL, fl | O_NONBLOCK);
         c->pid = pid; c->in_fd = ip[1]; c->out_fd = op[0];
     } else { mcp_disconnect(c); return NULL; }
@@ -182,10 +203,7 @@ void mcp_disconnect(McpClient *c) {
     if (!c) return;
     if (c->in_fd >= 0) close(c->in_fd);
     if (c->out_fd >= 0) close(c->out_fd);
-    if (c->pid > 0) {
-        kill(c->pid, SIGTERM); int st = 0;
-        if (waitpid(c->pid, &st, WNOHANG) == 0) { struct pollfd p = {-1, 0, 0}; (void)poll(&p, 0, 50); if (waitpid(c->pid, &st, WNOHANG) == 0) { kill(c->pid, SIGKILL); while (waitpid(c->pid, &st, 0) < 0 && errno == EINTR) {} } }
-    }
+    if (c->pid > 0) bs_kill_pid(c->pid, true);
     buf_free(&c->rx); free(c->url); free(c->session_id);
     for (size_t i = 0; i < c->n_headers; i++) { free((char *)c->headers[i].name); free((char *)c->headers[i].value); }
     free(c->headers); pthread_mutex_destroy(&c->mu); free(c);
@@ -304,12 +322,20 @@ int mcp_cli(int argc, char **argv) {
             const char *a = argv[i];
             if ((!strcmp(a, "-t") || !strcmp(a, "--transport")) && i + 1 < argc) tr = argv[++i];
             else if ((!strcmp(a, "-s") || !strcmp(a, "--scope")) && i + 1 < argc) scope = argv[++i];
-            else if ((!strcmp(a, "-e") || !strcmp(a, "--env")) && i + 1 < argc && n_env < 32) { if (parse_kv_pair(argv[++i], '=', &envs[n_env++]) != 0) { rc = 1; break; } }
-            else if ((!strcmp(a, "-H") || !strcmp(a, "--header")) && i + 1 < argc && n_hdr < 32) { if (parse_kv_pair(argv[++i], ':', &hdrs[n_hdr++]) != 0) { rc = 1; break; } }
+            else if ((!strcmp(a, "-e") || !strcmp(a, "--env")) && i + 1 < argc) { if (n_env >= 32 || parse_kv_pair(argv[++i], '=', &envs[n_env++]) != 0) { rc = 1; break; } }
+            else if ((!strcmp(a, "-H") || !strcmp(a, "--header")) && i + 1 < argc) { if (n_hdr >= 32 || parse_kv_pair(argv[++i], ':', &hdrs[n_hdr++]) != 0) { rc = 1; break; } }
             else if (n_pos < 64) pos[n_pos++] = a;
         }
-        if (rc != 0 || n_pos < 2 || !valid_mcp_name(pos[0]) || (strcmp(scope, "user") && strcmp(scope, "project"))) {
-            fprintf(stderr, "usage: %s mcp add [-t stdio|http] [-s user|project] [-e K=V] [-H K:V] <name> <cmd|url> [args...]\n", BS_COMMAND);
+        if (rc == 0 && strcmp(scope, "project") == 0) {
+            fprintf(stderr, "%s mcp add: -s project is not supported yet; use -s user\n", BS_COMMAND);
+            free_hdr_arr(envs, n_env); free_hdr_arr(hdrs, n_hdr); config_free(&cfg); return 2;
+        }
+        if (rc == 0 && tr && strcmp(tr, "stdio") != 0 && strcmp(tr, "http") != 0) {
+            fprintf(stderr, "%s mcp add: invalid transport %s (expected stdio or http)\n", BS_COMMAND, tr);
+            free_hdr_arr(envs, n_env); free_hdr_arr(hdrs, n_hdr); config_free(&cfg); return 2;
+        }
+        if (rc != 0 || n_pos < 2 || !valid_mcp_name(pos[0]) || strcmp(scope, "user") != 0) {
+            fprintf(stderr, "usage: %s mcp add [-t stdio|http] [-s user] [-e K=V] [-H K:V] <name> <cmd|url> [args...]\n", BS_COMMAND);
             free_hdr_arr(envs, n_env); free_hdr_arr(hdrs, n_hdr); config_free(&cfg); return 1;
         }
         const char *kind = tr ? tr : ((!strncmp(pos[1], "http://", 7) || !strncmp(pos[1], "https://", 8)) ? "http" : "stdio");

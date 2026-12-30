@@ -38,12 +38,13 @@ int tools_read(ToolContext *ctx, const Json *args, Buf *out) {
     int64_t off = json_i64(args, "offset", 1), lim = json_i64(args, "limit", READ_DEF_LIMIT);
     if (off < 1) off = 1;
     if (lim < 1) lim = READ_DEF_LIMIT;
+    struct stat st;
+    if (stat(abs, &st) != 0 || !S_ISREG(st.st_mode)) { buf_printf(out, "read %s: not a regular file", abs); return -1; }
     FILE *fp = fopen(abs, "rb");
     if (!fp) { buf_printf(out, "read %s: %s", abs, strerror(errno)); return -1; }
     unsigned char peek[4096];
     size_t pn = fread(peek, 1, sizeof(peek), fp);
-    struct stat st;
-    long long fsz = (stat(abs, &st) == 0) ? (long long)st.st_size : (long long)pn;
+    long long fsz = (long long)st.st_size;
     const char *mime = bs_sniff_media_mime(peek, pn);
     if (mime && !strncmp(mime, "image/", 6)) {
         fclose(fp); snprintf(ctx->last_screenshot, sizeof(ctx->last_screenshot), "%s", abs);
@@ -92,7 +93,8 @@ int tools_write(ToolContext *ctx, const Json *args, Buf *out, bool *out_declined
                         false, true, false, false, out, out_declined) != 0) return -1;
     struct stat st;
     bool existed = (stat(abs, &st) == 0);
-    if (parent_dir_ensure(abs) != 0 || write_atomic(abs, content, strlen(content), 0644) != 0) {
+    mode_t mode = existed ? (st.st_mode & 0777) : 0644;
+    if (parent_dir_ensure(abs) != 0 || write_atomic(abs, content, strlen(content), mode) != 0) {
         buf_printf(out, "write %s: %s", abs, strerror(errno));
         return -1;
     }
@@ -123,6 +125,8 @@ int tools_edit(ToolContext *ctx, const Json *args, Buf *out, bool *out_declined)
     if (tools_resolve_and_check(ctx, raw, abs, sizeof(abs), out) != 0) return -1;
     Buf before, after, preview; buf_init(&before); buf_init(&after); buf_init(&preview);
     if (read_file_buf(abs, 8U * 1024U * 1024U, &before) != 0) { buf_free(&before); buf_printf(out, "edit %s: %s", abs, strerror(errno)); return -1; }
+    if (before.len && memchr(before.data, '\0', before.len)) { buf_free(&before); buf_printf(out, "edit %s: binary file contains embedded NUL", abs); return -1; }
+    struct stat st; mode_t mode = (stat(abs, &st) == 0) ? (st.st_mode & 0777) : 0644;
     const char *src = before.data ? before.data : "";
     const char *hit = old_s[0] ? strstr(src, old_s) : NULL;
     if (!hit) { buf_free(&before); buf_printf(out, "old_string not found in %s", abs); return -1; }
@@ -141,7 +145,7 @@ int tools_edit(ToolContext *ctx, const Json *args, Buf *out, bool *out_declined)
         hit = rep_all ? strstr(cur, old_s) : NULL;
     }
     buf_puts(&after, cur);
-    int wrc = write_atomic(abs, after.data ? after.data : "", after.len, 0644);
+    int wrc = write_atomic(abs, after.data ? after.data : "", after.len, mode);
     buf_free(&before); buf_free(&after);
     if (wrc != 0) { buf_printf(out, "write %s: %s", abs, strerror(errno)); return -1; }
     size_t dn = count_lines(old_s) * reps, an = count_lines(new_s) * reps;
@@ -152,73 +156,64 @@ int tools_edit(ToolContext *ctx, const Json *args, Buf *out, bool *out_declined)
     return 0;
 }
 
-static const char *next_line(const char *p, char *buf, size_t cap) {
+static const char *next_line_buf(const char *p, Buf *line) {
     if (!p || !*p) return NULL;
     const char *nl = strchr(p, '\n');
     size_t len = nl ? (size_t)(nl - p) : strlen(p);
     while (len > 0 && p[len - 1] == '\r') len--;
-    if (len >= cap) len = cap - 1;
-    memcpy(buf, p, len);
-    buf[len] = '\0';
+    buf_clear(line); buf_push(line, p, len);
     return nl ? nl + 1 : p + strlen(p);
 }
 
 static int patch_update_file(const char *abs, const char **cursor, Buf *out) {
-    Buf text; buf_init(&text);
-    if (read_file_buf(abs, 8U * 1024U * 1024U, &text) != 0) { buf_free(&text); buf_printf(out, "read %s: %s", abs, strerror(errno)); return -1; }
-    char line[8192];
+    Buf text, line; buf_init(&text); buf_init(&line);
+    if (read_file_buf(abs, 8U * 1024U * 1024U, &text) != 0) { buf_free(&text); buf_free(&line); buf_printf(out, "read %s: %s", abs, strerror(errno)); return -1; }
+    if (text.len && memchr(text.data, '\0', text.len)) { buf_free(&text); buf_free(&line); buf_printf(out, "patch %s: binary file contains embedded NUL", abs); return -1; }
+    struct stat st; mode_t mode = (stat(abs, &st) == 0) ? (st.st_mode & 0777) : 0644;
     size_t hunks = 0;
     while (**cursor && strncmp(*cursor, "*** ", 4) != 0) {
-        const char *nxt = next_line(*cursor, line, sizeof(line));
+        const char *nxt = next_line_buf(*cursor, &line);
         if (!nxt) break;
         *cursor = nxt;
-        if (strncmp(line, "@@", 2) != 0) continue;
-        Buf ob, nb;
-        buf_init(&ob); buf_init(&nb);
+        if (!line.data || strncmp(line.data, "@@", 2) != 0) continue;
+        Buf ob, nb; buf_init(&ob); buf_init(&nb);
         while (**cursor && strncmp(*cursor, "@@", 2) && strncmp(*cursor, "*** ", 4)) {
-            nxt = next_line(*cursor, line, sizeof(line));
+            nxt = next_line_buf(*cursor, &line);
             if (!nxt) break;
             *cursor = nxt;
-            if (line[0] == ' ') {
+            const char *ld = line.data ? line.data : "";
+            if (ld[0] == ' ') {
                 if (ob.len) buf_push_c(&ob, '\n');
                 if (nb.len) buf_push_c(&nb, '\n');
-                buf_puts(&ob, line + 1);
-                buf_puts(&nb, line + 1);
-            } else if (line[0] == '-') {
+                buf_puts(&ob, ld + 1); buf_puts(&nb, ld + 1);
+            } else if (ld[0] == '-') {
                 if (ob.len) buf_push_c(&ob, '\n');
-                buf_puts(&ob, line + 1);
-            } else if (line[0] == '+') {
+                buf_puts(&ob, ld + 1);
+            } else if (ld[0] == '+') {
                 if (nb.len) buf_push_c(&nb, '\n');
-                buf_puts(&nb, line + 1);
+                buf_puts(&nb, ld + 1);
             }
         }
         const char *os = ob.data ? ob.data : "", *ns = nb.data ? nb.data : "";
         const char *pos = (os[0] && text.data) ? strstr(text.data, os) : NULL;
         if (os[0] && !pos) {
-            buf_free(&ob); buf_free(&nb); buf_free(&text);
+            buf_free(&ob); buf_free(&nb); buf_free(&text); buf_free(&line);
             buf_printf(out, "patch hunk not found in %s", abs);
             return -1;
         }
         if (pos) {
             Buf nx; buf_init(&nx);
             buf_push(&nx, text.data, (size_t)(pos - text.data));
-            buf_puts(&nx, ns);
-            buf_puts(&nx, pos + ob.len);
-            buf_free(&text);
-            text = nx;
-            hunks++;
-        } else if (ns[0]) {
-            buf_puts(&text, ns);
-            hunks++;
-        }
+            buf_puts(&nx, ns); buf_puts(&nx, pos + ob.len);
+            buf_free(&text); text = nx; hunks++;
+        } else if (ns[0]) { buf_puts(&text, ns); hunks++; }
         buf_free(&ob); buf_free(&nb);
     }
+    buf_free(&line);
     if (hunks == 0) {
-        buf_free(&text);
-        buf_printf(out, "patch for %s contained no valid @@ hunks", abs);
-        return -1;
+        buf_free(&text); buf_printf(out, "patch for %s contained no valid @@ hunks", abs); return -1;
     }
-    int rc = write_atomic(abs, text.data ? text.data : "", text.len, 0644);
+    int rc = write_atomic(abs, text.data ? text.data : "", text.len, mode);
     buf_free(&text);
     if (rc != 0) buf_printf(out, "write %s: %s", abs, strerror(errno));
     return rc == 0 ? 0 : -1;
@@ -227,38 +222,31 @@ static int patch_update_file(const char *abs, const char **cursor, Buf *out) {
 int tools_apply_patch(ToolContext *ctx, const Json *args, Buf *out, bool *out_declined) {
     const char *p = json_str(args, "patch", NULL);
     if (!p) { buf_puts(out, "apply_patch requires patch"); return -1; }
-    Buf summary;
-    buf_init(&summary);
-    char line[8192], abs[PATH_MAX];
-    int rc = 0;
-    size_t applied_ops = 0;
-    while (rc == 0 && (p = next_line(p, line, sizeof(line))) != NULL) {
-        int kind = !strncmp(line, "*** Add File: ", 14) ? 1
-                 : !strncmp(line, "*** Delete File: ", 17) ? 2
-                 : !strncmp(line, "*** Update File: ", 17) ? 3 : 0;
+    Buf summary, line, l2; buf_init(&summary); buf_init(&line); buf_init(&l2);
+    char abs[PATH_MAX]; int rc = 0; size_t applied_ops = 0;
+    while (rc == 0 && (p = next_line_buf(p, &line)) != NULL) {
+        const char *ld = line.data ? line.data : "";
+        int kind = !strncmp(ld, "*** Add File: ", 14) ? 1
+                 : !strncmp(ld, "*** Delete File: ", 17) ? 2
+                 : !strncmp(ld, "*** Update File: ", 17) ? 3 : 0;
         if (!kind) continue;
-        const char *raw = line + (kind == 1 ? 14 : 17);
+        const char *raw = ld + (kind == 1 ? 14 : 17);
         const char *desc = kind == 1 ? "creates file" : kind == 2 ? "deletes file" : "patches file";
         if (tools_resolve_and_check(ctx, raw, abs, sizeof(abs), out) != 0 ||
             tools_authorize(ctx, "apply_patch", raw, raw, desc,
                             false, true, false, false, out, out_declined) != 0) {
-            rc = -1;
-            break;
+            rc = -1; break;
         }
         if (kind == 1) {
             Buf c; buf_init(&c);
             while (*p && strncmp(p, "*** ", 4) != 0) {
-                char l2[8192];
-                p = next_line(p, l2, sizeof(l2));
-                if (l2[0] == '+') { buf_puts(&c, l2 + 1); buf_push_c(&c, '\n'); }
+                p = next_line_buf(p, &l2);
+                if (l2.data && l2.data[0] == '+') { buf_puts(&c, l2.data + 1); buf_push_c(&c, '\n'); }
             }
-            if (parent_dir_ensure(abs) != 0 || write_atomic(abs, c.data ? c.data : "", c.len, 0644) != 0) {
-                buf_printf(out, "add %s failed", raw);
-                rc = -1;
-            } else {
-                buf_printf(&summary, "Created %s\n", raw);
-                applied_ops++;
-            }
+            struct stat st; mode_t mode = (stat(abs, &st) == 0) ? (st.st_mode & 0777) : 0644;
+            if (parent_dir_ensure(abs) != 0 || write_atomic(abs, c.data ? c.data : "", c.len, mode) != 0) {
+                buf_printf(out, "add %s failed", raw); rc = -1;
+            } else { buf_printf(&summary, "Created %s\n", raw); applied_ops++; }
             buf_free(&c);
         } else if (kind == 2) {
             if (unlink(abs) != 0) { buf_printf(out, "delete %s: %s", raw, strerror(errno)); rc = -1; }
@@ -268,13 +256,12 @@ int tools_apply_patch(ToolContext *ctx, const Json *args, Buf *out, bool *out_de
             else { buf_printf(&summary, "Updated %s\n", raw); applied_ops++; }
         }
     }
+    buf_free(&line); buf_free(&l2);
     if (rc == 0) {
         if (applied_ops == 0) {
             buf_puts(out, "apply_patch applied 0 edits: expected *** Begin Patch format (*** Add File: / *** Update File: / *** Delete File: with @@ hunks)");
             rc = -1;
-        } else {
-            buf_push(out, summary.data, summary.len);
-        }
+        } else buf_push(out, summary.data, summary.len);
     }
     buf_free(&summary);
     return rc;

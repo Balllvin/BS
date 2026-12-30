@@ -45,6 +45,7 @@ rejected.
 | `bscode logout [provider \| --all]` | Remove stored API key(s) |
 | `bscode config show\|get\|set\|unset\|path [--project]` | Inspect or edit `~/.bs/config.json` (or `<repo>/.bs/config.json` with `--project`) |
 | `bscode providers list\|add\|detect\|use\|vision\|reasoning\|remove` | Manage OpenAI-compatible, local, and SSH-tunneled (`--ssh-tunnel <host:port>`) providers |
+| `bscode harness list\|doctor\|use\|lora\|init\|test\|add\|remove` | List, probe, pin (`--project`), assign per-harness LoRA adapters, scaffold, smoke-test, or define agent harnesses (`native`, `pi`, `oppi`, `omp`, `codex`, `bs-jsonl`, custom) |
 | `bscode peers list\|add\|remove\|status\|import\|sync` | Manage remote SSH peers for tunneled inference, provider/key import, and session sync |
 | `bscode sync [peer] [--pull\|--push] [--cwd] [--all] [--dry-run]` | Sync DSH/BS sessions with configured peers (alias for `peers sync`) |
 | `bscode models [--live] [--vision] [--check]` | List curated models, live OpenRouter free models, or verify built-in IDs |
@@ -87,7 +88,10 @@ completions): `keys`, `credits`, `about`, `skills`, `provider`.
 | `--provider <name>` | Select configured provider |
 | `--reasoning-effort`, `--effort <level>` | `default\|off\|minimal\|low\|medium\|high\|xhigh\|max` |
 | `--variant nitro\|floor\|exacto\|off` | OpenRouter routing variant for non-`:free` models |
-| `--harness-mode ptc\|standard` | Execution mode (`ptc` default with fork delegation, or `standard`) |
+| `--reasoning`, `--reasoning-display <mode>` | Reasoning placement: `collapsed\|expanded\|status\|drawer\|hidden` |
+| `--harness <name>` | Select agent harness (`native`, `pi`, `oppi`, `omp`, `codex`, or custom) |
+| `--lora <adapter>` | Override active harness LoRA adapter for this run (`none`/`off` forces base model, `inherit` clears override) |
+| `--harness-mode ptc\|ptc-only\|standard` | Execution mode (`ptc` default with fork delegation, `ptc-only`, or `standard`) |
 | `--team on\|off` | Enable or disable agent teamwork for new sessions (default `on`) |
 | `--permission-mode <mode>` | `plan`, `ask` (`default`), `auto` (`acceptEdits`), `dont-ask`, `always-approve` (`bypassPermissions`) |
 | `--always-approve`, `--yolo`, `--dangerously-skip-permissions`, `--permission-mode always-approve` | Unsandboxed, no approvals |
@@ -125,6 +129,8 @@ Headless JSON errors carry structured `code` values (`PAYMENT_REQUIRED`,
 - `/mode [name]` — pick or set permission mode
 - `/model` (`-m`, `/m`, `/models`) `[provider:model] [--session]` — pick or set model
 - `/provider` (alias `/providers`) — switch or add a provider
+- `/harness [name|list|doctor] [--session|--project|--user]` (alias `/harnesses`) — open harness picker (clickable from the top status bar), probe status, or switch/pin harness
+- `/lora [adapter|none|inherit] [--session|--project|--user]` (alias `/adapter`) - open searchable per-harness LoRA picker or set adapter override
 - `/effort [level] [--session]` — set reasoning effort for the active model
 - `/variant [nitro|floor|exacto|off] [--project]` — set OpenRouter routing variant
 - `/fallback [a,b|none|default] [--project]` — configure fallback chain
@@ -157,10 +163,11 @@ Headless JSON errors carry structured `code` values (`PAYMENT_REQUIRED`,
 - `/transcript` (alias `/log`) — open full conversation viewer
 - `/find <text>` — search the transcript (also available to the model/subagents/`run_code` via the built-in `chat_search` tool across active, unsaved, and prior sessions)
 - `/bg` (aliases `/jobs`, `/bg-jobs`) — inspect running or finished background commands and timers
+- `/reasoning [collapsed|expanded|status|drawer|hidden|inherit] [--session|--project|--user]` (aliases `/think-place`, `/thinking-display`): set where reasoning displays (precedence: session override, harness `ui.reasoning`, config `reasoningDisplay`)
 - `/thinking` — toggle thinking block expansion (`Ctrl+E`)
 - `/queue [send|edit <N>|cancel <N>|clear]` — inspect, edit, cancel, clear, or manually resume queued prompts
 - `/privacy` — show data egress and storage summary
-- `/docs [readme|commands|security|changelog|credits]` — view bundled documentation
+- `/docs [readme|commands|harnesses|security|changelog|credits]` — view bundled documentation
 - `/tutorial` — show quick tips
 - `/shortcuts` (aliases `/keybindings`, `/keys-help`) — open shortcuts overlay
 - `/dashboard` (alias `/agents-dashboard`) — open session & subagent dashboard
@@ -185,6 +192,7 @@ or `--project` to write project-scoped overrides to `.bs/config.json`.
 | `approval_key_window_ms` | Single-key `y`/`a`/`n` hold window in ms (default `250`) |
 | `plan_mode` | Enable plan mode (`true`/`false`) |
 | `provider` | Active provider (`openrouter` or configured BYO name) |
+| `harness` | Active agent harness (`native`, `pi`, `oppi`, `omp`, `codex`, or custom; `--project`) |
 | `default_model` | Default model ID (supports `provider:model`) |
 | `reasoning_effort` | Default reasoning effort |
 | `model_variant` | OpenRouter variant (`nitro`\|`floor`\|`exacto`\|`off`, `--project`) |
@@ -200,10 +208,11 @@ or `--project` to write project-scoped overrides to `.bs/config.json`.
 | `max_steps` | Max tool calls per turn (default `0` = unlimited; positive values auto-extend on active recovery) |
 | `max_repeat_tool_calls` | Loop guard on identical tool calls (default `5`, `0` = off) |
 | `compact_threshold` | Token count (`250000` default) or context percent (`<= 100`) triggering compaction |
-| `kv_cache_ttl` | Hours before expiring saved KV-cache slot files in `~/.bs/kv-cache` (default `12`, `0` = keep) |
+| `kv_cache_ttl` | Hours before expiring saved KV-cache slot files in `~/.bs/kv-cache` (default `24`, `0` = keep) |
 | `agents_skills` | Load `~/.agents/skills` and `.agents/skills` (default `false`) |
 | `rules` | Extra system-prompt instructions |
-| `show_thinking_blocks` | Show thinking blocks in the TUI (default `true`) |
+| `show_thinking_blocks` | Show thinking blocks in the TUI (default `true`; `false` sets `reasoning_display` to `hidden`) |
+| `reasoning_display` | Where reasoning shows up: `collapsed` (default), `expanded`, `status`, `drawer`, or `hidden` (JSON key `reasoningDisplay`) |
 | `show_tips` | Show tip lines under the welcome card (default `false`) |
 | `auto_update` | Daily update notice (default `true`) |
 | `update_channel` | `stable` or `beta` |
@@ -212,8 +221,53 @@ or `--project` to write project-scoped overrides to `.bs/config.json`.
 
 - `BS_HOME` — state directory (default `~/.bs`)
 - `OPENROUTER_API_KEY`, `BS_OPENROUTER_API_KEY` — OpenRouter API key
-- `BS_PROVIDER`, `BS_MODEL`, `BS_VISION_MODEL`, `BS_MODEL_VARIANT`, `BS_EFFORT`
+- `BS_PROVIDER`, `BS_MODEL`, `BS_VISION_MODEL`, `BS_MODEL_VARIANT`, `BS_EFFORT`, `BS_HARNESS`, `BS_LORA`, `BS_REASONING_DISPLAY`
 - `BS_PERMISSION_MODE`, `BS_SANDBOX`, `BS_TOOL_NETWORK`
 - `BS_MAX_AGENTS`, `BS_KV_CACHE_TTL`, `BS_COMPACT_THRESHOLD`
 - `BS_AGENTS_SKILLS`, `BS_NO_MOUSE`, `BS_ASCII`
 - `BSCODE_NO_UPDATE_CHECK`, `BSCODE_UPDATE_CHANNEL`, `BSCODE_UPDATE_REPO`
+
+### Harnesses
+
+Switch between the built-in loop and external RPC coding harnesses from the CLI,
+top status bar pill, `/harness`, or `~/.bs/config.json`:
+
+- Built-ins: `native` (built-in C11 loop), `pi` (`pi-rpc`), `oppi` (`pi-rpc`,
+  auto-falls back to `pi -e`), `omp` (`pi-rpc`), and `codex` (`codex-rpc`).
+- Commands: `bscode harness list [--json] [--probe]`, `bscode harness doctor`,
+  `bscode harness use <name> [--project]`,
+  `bscode harness lora [harness] [adapter|none|clear|inherit] [--project] [--json]`,
+  `bscode harness init <name> [--protocol bs-jsonl|pi-rpc|codex-rpc] [--cmd <bin>] [--lora <adapter>] [--badge <lbl>] [--color <c>] [--reasoning <mode>] [--force]`,
+  `bscode harness test <name> [--json]`,
+  `bscode harness add <name> --protocol bs-jsonl|pi-rpc|codex-rpc|native --cmd <bin> [--lora <adapter>] [--arg x] [--env K=V] [--desc s] [--badge <lbl>] [--color <c>] [--reasoning <mode>]`,
+  `bscode harness remove <name>`.
+- Drop-in plugins: `~/.bs/harnesses/<name>/harness.json` auto-discovers user
+  harnesses (explicit `~/.bs/config.json` entries override plugin dirs;
+  relative `./command` paths resolve inside the plugin dir; project
+  `.bs/config.json` blocks `harnesses` for security, while `"harnessLoras"` is
+  allowed in both user and project config). See
+  [HARNESSES.md](HARNESSES.md) (or `/docs harnesses`) for the `bs-jsonl` wire
+  protocol, LoRA composition rules, supported `ui.color` names, and porting
+  recipes.
+- TUI: click the harness pill in the top bar or run `/harness` to open the
+  picker and toggle between session-only and pinned scope, or pass
+  `--session`/`--project` directly.
+- Custom `"harnesses"` schema in `~/.bs/config.json`:
+
+```json
+{
+  "harness": "native",
+  "harnesses": {
+    "my-pi": {
+      "protocol": "pi-rpc",
+      "command": "pi",
+      "args": ["--mode", "rpc"],
+      "env": { "FOO": "bar" },
+      "description": "Custom Pi wrapper"
+    }
+  }
+}
+```
+
+When `bscode`'s active provider is `openrouter`, `codex` uses its own configured
+default model instead of forwarding the OpenRouter model ID.

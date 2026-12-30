@@ -97,7 +97,7 @@ static int flush_push_batch(bool use_peerd, const PeerCred *cred, const char *co
         }
         http_response_free(&hr);
     } else {
-        static const char *k_push_py = "python3 -c 'import base64,json,os,sys\nreq=json.loads(sys.stdin.read());root=os.path.expanduser(\"~/.bs/sessions\")\nfor e in req.get(\"entries\",[]):\n f=os.path.join(root,e[\"fileRel\"]);os.makedirs(os.path.dirname(f),0o700,True);t=f\"{f}.{os.getpid()}.tmp\"\n open(t,\"wb\").write(base64.b64decode(e[\"dataB64\"]));os.chmod(t,0o600);os.replace(t,f)\n if e.get(\"mtimeMs\"): os.utime(f,(e[\"mtimeMs\"]/1000.0,e[\"mtimeMs\"]/1000.0))\nts=req.get(\"titles\") or {}\nif ts:\n tp=os.path.expanduser(\"~/.bs/session-titles.json\");os.makedirs(os.path.dirname(tp),exist_ok=True);cur=json.load(open(tp)) if os.path.exists(tp) else {};ch=False\n for k,v in ts.items():\n  if v and not cur.get(k): cur[k]=v;ch=True\n if ch: json.dump(cur,open(tp,\"w\"),indent=2)'";
+        static const char *k_push_py = "python3 -c 'import base64,json,os,sys\nreq=json.loads(sys.stdin.read());root=os.path.realpath(os.path.expanduser(\"~/.bs/sessions\"))\nfor e in req.get(\"entries\",[]):\n rel=e.get(\"fileRel\") or \"\"\n if not isinstance(rel,str) or not rel or os.path.isabs(rel) or \"\\\\\" in rel or \"..\" in rel.split(\"/\"): continue\n f=os.path.normpath(os.path.join(root,rel))\n if not f.startswith(root+os.sep): continue\n os.makedirs(os.path.dirname(f),0o700,True);t=f\"{f}.{os.getpid()}.tmp\"\n with open(t,\"wb\") as wf: wf.write(base64.b64decode(e[\"dataB64\"]))\n os.chmod(t,0o600);os.replace(t,f)\n if e.get(\"mtimeMs\") and e[\"mtimeMs\"]>0: os.utime(f,(e[\"mtimeMs\"]/1000.0,e[\"mtimeMs\"]/1000.0))\nts=req.get(\"titles\") or {}\nif ts:\n tp=os.path.expanduser(\"~/.bs/session-titles.json\");os.makedirs(os.path.dirname(tp),0o700,True)\n cur=json.load(open(tp)) if os.path.exists(tp) else {};ch=False\n for k,v in ts.items():\n  if v and not cur.get(k): cur[k]=v;ch=True\n if ch:\n  tt=f\"{tp}.{os.getpid()}.tmp\"\n  with open(tt,\"w\") as wf: json.dump(cur,wf,indent=2)\n  os.chmod(tt,0o600);os.replace(tt,tp)'";
         Buf o, e; buf_init(&o); buf_init(&e); rc = peers_run_ssh(targets, nt, k_push_py, body.data, body.len, 25000, NULL, &o, &e);
         if (rc && err_out && !err_out->len) { if (e.len) trim_ascii(e.data); buf_printf(err_out, "ssh push failed: %s", e.len ? e.data : "remote error"); }
         buf_free(&o); buf_free(&e);
@@ -139,10 +139,12 @@ static int sync_one_peer(const BsConfig *cfg, const char *pname, const PeerConfi
     SyncItem *rem = calloc(nr_raw ? nr_raw : 1, sizeof(SyncItem));
     for (size_t i = 0; i < nr_raw; i++) {
         Json *it = ritems_j->u.arr.items[i]; const char *id = json_str(it, "id", ""), *pj = json_str(it, "proj", ""), *fn = json_str(it, "fileName", ""), *cw = json_str(it, "cwd", ""), *rl = json_str(it, "fileRel", "");
-        if (!is_safe_seg(pj) || !is_safe_seg(id) || !is_safe_seg(fn)) continue;
+        char exp_rel[PATH_MAX]; snprintf(exp_rel, sizeof(exp_rel), "%s/%s/%s", pj, id, fn);
+        if (!is_safe_seg(pj) || !is_safe_seg(id) || !is_safe_seg(fn) || strcmp(rl, exp_rel) != 0) continue;
         if (cwd_only && *cwd_only) { char mc[PATH_MAX]; map_peer_path(cw, r_home, bp.home, pm, false, mc, sizeof(mc)); if (!*cw || strcmp(mc, cwd_only)) continue; }
+        int64_t mm = json_i64(it, "mtimeMs", 0), sz = json_i64(it, "size", 0);
         SyncItem *r = &rem[nr++]; snprintf(r->id, sizeof(r->id), "%s", id); snprintf(r->proj, sizeof(r->proj), "%s", pj); snprintf(r->fname, sizeof(r->fname), "%s", fn);
-        snprintf(r->rel, sizeof(r->rel), "%s", rl); snprintf(r->cwd, sizeof(r->cwd), "%s", cw); r->mtime_ms = (uint64_t)json_i64(it, "mtimeMs", 0); r->size = (uint64_t)json_i64(it, "size", 0);
+        snprintf(r->rel, sizeof(r->rel), "%s", rl); snprintf(r->cwd, sizeof(r->cwd), "%s", cw); r->mtime_ms = mm > 0 ? (uint64_t)mm : 0; r->size = sz > 0 ? (uint64_t)sz : 0;
     }
     SyncItem *loc = NULL; size_t nl = scan_local_sessions(inc_tmp, since_ms, limit, cwd_only, &loc);
     Buf sstate_p; buf_init(&sstate_p); buf_printf(&sstate_p, "%s/peer-sync-state.json", bp.bs_home);
@@ -177,7 +179,7 @@ static int sync_one_peer(const BsConfig *cfg, const char *pname, const PeerConfi
             }
             http_response_free(&hr);
         } else {
-            buf_clear(&serr); ok = !peers_run_ssh(targets, nt, "python3 -c 'import json,os,struct,sys\nroot=os.path.expanduser(\"~/.bs/sessions\")\nfor rel in json.loads(sys.stdin.read() or \"[]\"):\n fp=os.path.join(root,rel)\n if os.path.isfile(fp):\n  d=open(fp,\"rb\").read();ms=int(os.stat(fp).st_mtime*1000);rb=rel.encode();sys.stdout.buffer.write(struct.pack(\"<I\",len(rb))+rb+struct.pack(\"<QQ\",len(d),ms)+d)\nsys.stdout.buffer.flush()'", req_b.data, req_b.len, 25000, NULL, &bin, &serr);
+            buf_clear(&serr); ok = !peers_run_ssh(targets, nt, "python3 -c 'import json,os,struct,sys\nroot=os.path.realpath(os.path.expanduser(\"~/.bs/sessions\"))\nfor rel in json.loads(sys.stdin.read() or \"[]\"):\n if not isinstance(rel,str) or not rel or os.path.isabs(rel) or \"\\\\\" in rel or \"..\" in rel.split(\"/\"): continue\n fp=os.path.normpath(os.path.join(root,rel))\n if fp.startswith(root+os.sep) and os.path.isfile(fp):\n  d=open(fp,\"rb\").read();ms=int(os.stat(fp).st_mtime*1000);rb=rel.encode();sys.stdout.buffer.write(struct.pack(\"<I\",len(rb))+rb+struct.pack(\"<QQ\",len(d),ms)+d)\nsys.stdout.buffer.flush()'", req_b.data, req_b.len, 25000, NULL, &bin, &serr);
             if (!ok) { sync_rc = -1; if (serr.len) trim_ascii(serr.data); buf_printf(&sync_err, "ssh pull failed: %s", serr.len ? serr.data : "remote error"); }
         }
         buf_free(&req_b);
@@ -268,6 +270,16 @@ int peers_sync(const BsConfig *cfg_in, const char *peer_name, bool pull, bool pu
     buf_free(&lout); config_free(&loaded); return rc;
 }
 
+static void reset_prov_fields(ProviderConfig *np, const char *url, size_t nm) {
+    char *nm_keep = np->name;
+    free(np->base_url); free(np->preset); free(np->key_env); free(np->api);
+    free(np->tunnel_host); free(np->tunnel_remote_host); free(np->raw_json);
+    str_list_free(np->models, np->n_models);
+    for (size_t h = 0; h < np->n_headers; h++) { free((char *)np->headers[h].name); free((char *)np->headers[h].value); }
+    free(np->headers);
+    memset(np, 0, sizeof(*np));
+    np->name = nm_keep; np->base_url = bs_strdup(url); np->models = calloc(nm ? nm : 1, sizeof(char *));
+}
 static ProviderConfig *add_prov_slot(BsConfig *cfg, const char *name, const char *url, size_t nm) {
     cfg->providers = realloc(cfg->providers, (cfg->n_providers + 1) * sizeof(ProviderConfig));
     ProviderConfig *np = &cfg->providers[cfg->n_providers++]; memset(np, 0, sizeof(*np));
@@ -294,11 +306,7 @@ static int import_from_peer(BsConfig *cfg, const char *pname, bool want_local, b
         if (existing && !force) continue;
         snprintf(ub, sizeof(ub), "http://127.0.0.1:%u/v1", (unsigned)port);
         ProviderConfig *np = existing ? existing : add_prov_slot(cfg, pnm, ub, pr.srvs[i].n_models);
-        if (existing) {
-            free(np->base_url); free(np->tunnel_host); free(np->tunnel_remote_host); free(np->raw_json);
-            str_list_free(np->models, np->n_models); np->base_url = bs_strdup(ub);
-            np->models = calloc(pr.srvs[i].n_models ? pr.srvs[i].n_models : 1, sizeof(char *)); np->raw_json = NULL;
-        }
+        if (existing) reset_prov_fields(np, ub, pr.srvs[i].n_models);
         np->n_models = pr.srvs[i].n_models;
         for (size_t m = 0; m < np->n_models; m++) np->models[m] = bs_strdup(pr.srvs[i].models[m]);
         np->no_key = true; np->has_tunnel = true; np->tunnel_host = bs_strdup(pname); np->tunnel_remote_host = bs_strdup("127.0.0.1"); np->tunnel_remote_port = port; n_loc++;
@@ -307,9 +315,14 @@ static int import_from_peer(BsConfig *cfg, const char *pname, bool want_local, b
         Json *ps = json_get(exp, "providers"), *orm = json_get(exp, "openrouterModels");
         if (ps && ps->kind == J_OBJ) for (size_t i = 0; i < ps->u.obj.len; i++) {
             const char *pn = ps->u.obj.items[i].key; Json *pv = ps->u.obj.items[i].val; const char *bu = pv ? json_str(pv, "baseURL", "") : "";
-            if (!*bu || is_loopback_url(bu) || json_bool(pv, "native", false) || (config_find_provider(cfg, pn) && !force)) continue;
+            if (!*bu || is_loopback_url(bu) || json_bool(pv, "native", false)) continue;
+            ProviderConfig *ex_p = NULL;
+            for (size_t j = 0; j < cfg->n_providers; j++) if (!strcmp(cfg->providers[j].name, pn)) { ex_p = &cfg->providers[j]; break; }
+            if (ex_p && !force) continue;
             Json *ma = json_get(pv, "models"); size_t mlen = (ma && ma->kind == J_ARR) ? ma->u.arr.len : 0;
-            ProviderConfig *np = add_prov_slot(cfg, pn, bu, mlen); np->no_key = json_bool(pv, "noKey", false);
+            ProviderConfig *np = ex_p ? ex_p : add_prov_slot(cfg, pn, bu, mlen);
+            if (ex_p) reset_prov_fields(np, bu, mlen);
+            np->no_key = json_bool(pv, "noKey", false);
             const char *pr_s = json_str(pv, "preset", ""), *ke = json_str(pv, "keyEnv", ""), *ap = json_str(pv, "api", "");
             if (*pr_s) np->preset = bs_strdup(pr_s);
             if (*ke) np->key_env = bs_strdup(ke);
@@ -340,7 +353,11 @@ int peers_cli(int argc, char **argv) {
         if (!strcmp(a, "--ssh") && i + 1 < argc) f_ssh = argv[++i];
         else if (!strcmp(a, "--fallback") && i + 1 < argc) f_fb = argv[++i];
         else if (!strcmp(a, "--since") && i + 1 < argc) f_since = strtoull(argv[++i], NULL, 10);
-        else if (!strcmp(a, "--port") && i + 1 < argc) f_port = (uint16_t)strtoul(argv[++i], NULL, 10);
+        else if (!strcmp(a, "--port") && i + 1 < argc) {
+            char *ep = NULL; errno = 0; unsigned long pv = strtoul(argv[++i], &ep, 10);
+            if (errno || !ep || *ep || pv == 0 || pv > 65535UL) { fprintf(stderr, "%s peers: invalid --port\n", BS_COMMAND); return 1; }
+            f_port = (uint16_t)pv;
+        }
         else if (a[0] != '-' && npos < 8) pos[npos++] = a;
     }
     const char *sub = npos ? pos[0] : "list"; BsConfig cfg; config_init_defaults(&cfg); (void)config_load(&cfg, NULL, false); int rc = 0;
@@ -368,10 +385,14 @@ int peers_cli(int argc, char **argv) {
         if (pr.reachable) { if (*pr.home) { free(np->remote_home); np->remote_home = bs_strdup(pr.home); (void)config_save_user(&cfg); } printf("added peer %s (%s, %llums)\n", pos[1], pr.target, (unsigned long long)pr.latency_ms); }
         else printf("saved peer %s (offline: %s)\n", pos[1], pr.err);
         peers_free_probe(&pr);
-        if (f_imp || f_loc || f_api || f_wk) { Buf ib; buf_init(&ib); if (!import_from_peer(&cfg, pos[1], f_loc || f_imp || !f_api, f_api || f_imp || !f_loc, f_wk, f_force, &ib)) fputs(ib.data, stdout); buf_free(&ib); }
+        if (f_imp || f_loc || f_api || f_wk) { bool ex = f_loc || f_api; Buf ib; buf_init(&ib); if (!import_from_peer(&cfg, pos[1], ex ? f_loc : true, ex ? f_api : true, f_wk, f_force, &ib)) fputs(ib.data, stdout); buf_free(&ib); }
     } else if ((!strcmp(sub, "remove") || !strcmp(sub, "rm")) && npos >= 2) {
         for (size_t i = 0; i < cfg.n_peers; i++) if (!strcmp(cfg.peers[i].name, pos[1])) { free(cfg.peers[i].name); free(cfg.peers[i].ssh); free(cfg.peers[i].fallback_ssh); free(cfg.peers[i].remote_home); free(cfg.peers[i].peerd_url); free(cfg.peers[i].peerd_fingerprint); cfg.peers[i] = cfg.peers[--cfg.n_peers]; break; }
-        (void)config_save_user(&cfg); printf("removed peer %s\n", pos[1]);
+        (void)config_save_user(&cfg);
+        BsPaths bp; bs_paths_get(&bp); Arena ta; arena_init(&ta, 4096);
+        Json *st = json_parse_file_obj(&ta, bp.peer_tokens_file, 1024 * 1024), *ps = st ? json_get(st, "peers") : NULL;
+        if (ps && ps->kind == J_OBJ && json_get(ps, pos[1])) { json_obj_del(ps, pos[1]); Buf tb; buf_init(&tb); json_write(&tb, st); buf_push_c(&tb, '\n'); (void)write_atomic(bp.peer_tokens_file, tb.data, tb.len, 0600); buf_free(&tb); }
+        arena_free(&ta); printf("removed peer %s\n", pos[1]);
     } else if (!strcmp(sub, "status")) {
         if (!cfg.n_peers && !f_json) printf("no peers configured\n");
         Buf jb; buf_init(&jb); if (f_json) buf_push_c(&jb, '[');

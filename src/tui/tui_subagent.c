@@ -14,13 +14,22 @@ static void sanitize_oneline(const char *src, char *out, size_t cap) {
     out[o] = '\0';
 }
 
+#define SUB_LOG_CAP (MAX_TOOL_OUTPUT * 2)
+static void sub_log_append_safe(SubagentView *sv, const char *s, size_t n) {
+    if (!sv || !s || !n || sv->log.len >= SUB_LOG_CAP) return;
+    size_t rem = SUB_LOG_CAP - sv->log.len;
+    if (n <= rem) { tui_append_cell_safe(&sv->log, s, n); return; }
+    size_t cut = bs_utf8_trunc_len(s, rem > 32 ? rem - 32 : 0);
+    if (cut) tui_append_cell_safe(&sv->log, s, cut);
+    buf_puts(&sv->log, "\n... [log truncated]\n");
+}
 static void log_ensure_nl(SubagentView *sv) {
-    if (sv->log.len > 0 && sv->log.data[sv->log.len - 1] != '\n') buf_push_c(&sv->log, '\n');
+    if (sv->log.len > 0 && sv->log.len < SUB_LOG_CAP && sv->log.data[sv->log.len - 1] != '\n') buf_push_c(&sv->log, '\n');
 }
 
 static void log_append_output_line(SubagentView *sv, const char *src) {
-    if (!src || !*src) return;
-    tui_append_trunc(&sv->log, src, strlen(src));
+    if (!src || !*src || sv->log.len >= SUB_LOG_CAP) return;
+    sub_log_append_safe(sv, src, strlen(src));
     log_ensure_nl(sv);
 }
 
@@ -118,7 +127,7 @@ static void handle_subagent_start(TuiState *t, const UiEv *ev) {
     snprintf(sv->current_action, sizeof(sv->current_action), "starting...");
     if (sv->log.len == 0) {
         buf_puts(&sv->log, "### Task\n");
-        if (task && *task) { tui_append_cell_safe(&sv->log, task, strlen(task)); log_ensure_nl(sv); }
+        if (task && *task) { sub_log_append_safe(sv, task, strlen(task)); log_ensure_nl(sv); }
     }
     arena_free(&a);
 }
@@ -128,13 +137,14 @@ static void append_stream_section(TuiState *t, const UiEv *ev, int sec, const ch
     int sv_idx = -1;
     SubagentView *sv = ensure_subagent(t, ev->tool, &sv_idx);
     snprintf(sv->current_action, sizeof(sv->current_action), "%s", act);
+    if (sv->log.len >= SUB_LOG_CAP) return;
     if (sv->stream_section != sec) {
         log_ensure_nl(sv);
         if (sv->log.len) buf_push_c(&sv->log, '\n');
         buf_printf(&sv->log, "### %s\n", hdr);
         sv->stream_section = sec;
     }
-    tui_append_cell_safe(&sv->log, ev->text, strlen(ev->text));
+    sub_log_append_safe(sv, ev->text, strlen(ev->text));
 }
 
 static void handle_subagent_tool_start(TuiState *t, const UiEv *ev) {
@@ -191,10 +201,7 @@ bool tui_subagent_handle_event(TuiState *t, const UiEv *ev) {
         SubagentView *sv = ensure_subagent(t, ev->tool, &sv_idx);
         if (ev->text && *ev->text) {
             sanitize_oneline(ev->text, sv->current_action, sizeof(sv->current_action));
-            log_ensure_nl(sv); sv->stream_section = 0;
-            buf_puts(&sv->log, "[status] ");
-            tui_append_cell_safe(&sv->log, ev->text, strlen(ev->text));
-            buf_push_c(&sv->log, '\n');
+            if (sv->log.len < SUB_LOG_CAP) { log_ensure_nl(sv); sv->stream_section = 0; buf_puts(&sv->log, "[status] "); sub_log_append_safe(sv, ev->text, strlen(ev->text)); log_ensure_nl(sv); }
         }
     } else if (!strcmp(ev->kind, "subagent_end")) {
         int sv_idx = -1;

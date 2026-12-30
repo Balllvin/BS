@@ -186,16 +186,26 @@ typedef struct { uint32_t compact_epoch, last_progress_epoch, consec_compactions
 typedef struct { const char *kind, *text, *tool; const LiveStats *stats; bool ok; } AgentUiEvent;
 typedef void (*agent_event_cb)(const AgentUiEvent *ev, void *ctx);
 typedef struct { char *path, *mime, *b64; } ImageAttachment;
+typedef struct AgentSession AgentSession;
+typedef enum { HARNESS_PROTO_NATIVE = 0, HARNESS_PROTO_PI_RPC, HARNESS_PROTO_CODEX_RPC, HARNESS_PROTO_JSONL } HarnessProto;
+typedef enum { REASONING_INHERIT = 0, REASONING_COLLAPSED, REASONING_EXPANDED, REASONING_STATUS, REASONING_DRAWER, REASONING_HIDDEN } ReasoningMode;
 typedef struct {
+    const char *name; HarnessProto proto;
+    int (*run_turn)(AgentSession *s, const char *prompt, const ImageAttachment *imgs, size_t n_imgs, Buf *out_final, LlmErrorCode *out_code);
+    int (*compact)(AgentSession *s); void (*on_config_change)(AgentSession *s); void (*shutdown)(AgentSession *s);
+} BsHarnessOps;
+typedef struct { pid_t pid; int stdin_fd, stdout_fd, stderr_fd; char *rbuf; size_t rcap, rpos, rlen; char stderr_tail[4096]; size_t stderr_len; } BsProc;
+struct AgentSession {
     BsConfig cfg; ToolContext tctx;
-    char provider[64], model[160], effort[32], variant[16], session_id[80], session_file[PATH_MAX], transport[64];
+    char provider[64], model[160], effort[32], variant[16], harness[64], session_id[80], session_file[PATH_MAX], transport[64];
     char active_base_url[512], active_pin[65], active_token[128], last_err[512];
+    char active_lora[64], effective_model[192], lora_override[64];
     char **history, *cached_key_prov, *cached_key_val, *extra_rules, *allowed_tools_csv, *disallowed_tools_csv;
     size_t n_history, cap_history, history_bytes, sanitized_up_to, turns;
     uint64_t seq, total_in, total_out, total_cached; double total_decode_tok, total_decode_s, avg_tok_s, total_ttft_ms, avg_ttft_ms; size_t n_ttft;
-    bool no_session, disable_web_search, any_declined, resumed_interrupted; size_t steps_since_todo, prompt_floor_tokens;
-    LivenessGov liveness; void *tunnel_mgr, *sub_pool, *ev_ctx; agent_event_cb ev_cb; LiveStats last_stats;
-} AgentSession;
+    bool no_session, disable_web_search, any_declined, resumed_interrupted; char harness_badge[32]; uint8_t harness_proto, harness_color, harness_reasoning; size_t steps_since_todo, prompt_floor_tokens;
+    LivenessGov liveness; void *tunnel_mgr, *sub_pool, *harness_rt, *ev_ctx; agent_event_cb ev_cb; LiveStats last_stats;
+};
 
 int load_image_attachment(const char *path, ImageAttachment *out, char *err, size_t err_cap);
 void image_attachment_free(ImageAttachment *img);
@@ -203,6 +213,21 @@ int agent_start(AgentSession *s, const BsConfig *cfg, const char *cwd, const cha
 void agent_refresh_route(AgentSession *s); void agent_shutdown(AgentSession *s);
 int agent_run_turn(AgentSession *s, const char *prompt, const ImageAttachment *imgs, size_t n_imgs, Buf *out_final, LlmErrorCode *out_code);
 int agent_compact(AgentSession *s);
+int bs_native_run_turn(AgentSession *s, const char *prompt, const ImageAttachment *imgs, size_t n_imgs, Buf *out_final, LlmErrorCode *out_code);
+int bs_native_compact(AgentSession *s);
+extern const BsHarnessOps bs_harness_native_ops, bs_harness_pi_ops, bs_harness_codex_ops, bs_harness_plugin_ops;
+const BsHarnessOps *harness_ops_for(const BsConfig *cfg, const char *name);
+int agent_set_harness(AgentSession *s, const char *name); void bs_harness_cache_ui(AgentSession *s);
+const char *bs_harness_resolve_lora(const AgentSession *s);
+void harness_on_config_change(AgentSession *s); void harness_shutdown(AgentSession *s);
+char **bs_harness_build_env(const AgentSession *s, const HarnessConfig *hc, const char *ek, const char *ev);
+size_t bs_harness_begin_turn(AgentSession *s, const char *prompt);
+void bs_harness_end_turn(AgentSession *s, size_t turn_num, const char *model, const char *text, const char *think, int rc, LlmErrorCode code, const char *err);
+void bs_harness_apply_usage(AgentSession *s, uint64_t in_tok, uint64_t out_tok, uint64_t cch_tok, double ttft_ms, double tot_ms, bool commit);
+int bs_proc_spawn(char *const argv[], char *const envp[], const char *cwd, BsProc *out);
+int bs_proc_write_line(BsProc *p, const char *data, size_t len);
+int bs_proc_read_line(BsProc *p, int timeout_ms, volatile sig_atomic_t *cancel, Buf *out_line);
+void bs_proc_close(BsProc *p, int grace_ms); void bs_proc_format_err(const BsProc *p, const char *pfx, char *out, size_t cap);
 static inline bool bs_agent_is_cancelled(const AgentSession *s) { return s && s->tctx.cancel_flag && __atomic_load_n(s->tctx.cancel_flag, __ATOMIC_ACQUIRE); }
 static inline bool bs_route_uses_local_slot(const BsConfig *cfg, const char *prov, const char *base) {
     if (base && *base && (is_loopback_url(base) || is_private_peer_url(base))) return true;
@@ -214,25 +239,16 @@ void bs_agent_history_push(AgentSession *s, const char *json_msg); void bs_agent
 static inline void bs_agent_write_user_msg(Buf *b, const char *s, size_t n) { buf_puts(b, "{\"role\":\"user\",\"content\":"); bs_jstr_n(b, s, n); buf_push_c(b, '}'); }
 static inline void bs_agent_push_user_msg(AgentSession *s, const char *t, size_t n) { Buf b; buf_init(&b); bs_agent_write_user_msg(&b, t, n); bs_agent_history_push_take(s, &b); }
 void bs_agent_append_session_str(AgentSession *s, const char *type, const char *data_json);
-int bs_agent_start_inner(AgentSession *s, const BsConfig *cfg, const char *cwd, const char *resume_query,
-                         bool continue_latest, bool no_session, int depth, const char *parent_sid,
-                         const HiddenPaths *shared_hp, McpClient **shared_mcp_c, size_t n_mcp_c,
-                         McpTool *shared_mcp_t, size_t n_mcp_t);
-bool bs_agent_tool_allowed(const AgentSession *s, const char *name);
-void bs_agent_build_tools_array(const AgentSession *s, bool inc_ptc, bool inc_sub, Buf *out);
-size_t bs_agent_estimate_history_tokens(const AgentSession *s);
-size_t bs_agent_compact_trigger_tokens(const AgentSession *s, size_t cw);
-size_t bs_agent_current_tokens(const AgentSession *s);
+int bs_agent_start_inner(AgentSession *s, const BsConfig *cfg, const char *cwd, const char *resume_query, bool continue_latest, bool no_session, int depth, const char *parent_sid, const HiddenPaths *shared_hp, McpClient **shared_mcp_c, size_t n_mcp_c, McpTool *shared_mcp_t, size_t n_mcp_t);
+bool bs_agent_tool_allowed(const AgentSession *s, const char *name); void bs_agent_build_tools_array(const AgentSession *s, bool inc_ptc, bool inc_sub, Buf *out);
+size_t bs_agent_estimate_history_tokens(const AgentSession *s); size_t bs_agent_compact_trigger_tokens(const AgentSession *s, size_t cw); size_t bs_agent_current_tokens(const AgentSession *s);
 void bs_agent_liveness_free(AgentSession *s); void bs_agent_liveness_on_step(AgentSession *s);
 bool bs_agent_liveness_record_tool(AgentSession *s, const char *cid, const char *name, const char *args, const char *out, size_t out_len, int rc);
 int bs_agent_liveness_on_compact(AgentSession *s); const char *bs_agent_subagent_dov_rules(void);
-void bs_agent_evict_turn_blobs(AgentSession *s, const char *prompt, char *user_msg_ptr, size_t n_imgs,
-                               char **transient_imgs, size_t n_transient_imgs);
-void bs_agent_sanitize_history(AgentSession *s, bool aggressive_trunc);
-void bs_agent_push_recovery_msg(AgentSession *s, const char *err_summary);
+void bs_agent_evict_turn_blobs(AgentSession *s, const char *prompt, char *user_msg_ptr, size_t n_imgs, char **transient_imgs, size_t n_transient_imgs);
+void bs_agent_sanitize_history(AgentSession *s, bool aggressive_trunc); void bs_agent_push_recovery_msg(AgentSession *s, const char *err_summary);
 bool bs_agent_sleep_interruptible(int ms, volatile sig_atomic_t *cancel_flag);
-bool bs_agent_recover_llm_error(AgentSession *s, LlmErrorCode *final_code, char *final_err, size_t err_cap,
-                                int consec_errs, int retry_after_ms, bool *compacted_retry);
+bool bs_agent_recover_llm_error(AgentSession *s, LlmErrorCode *final_code, char *final_err, size_t err_cap, int consec_errs, int retry_after_ms, bool *compacted_retry);
 char *bs_agent_push_user_turn_msg(AgentSession *s, size_t turn_num, const char *prompt, const ImageAttachment *imgs, size_t n_imgs);
 typedef struct { const char *tc_id, *args_json; Buf out; int rc; } SubagentCallReq;
 void bs_agent_run_subagent_batch(AgentSession *s, SubagentCallReq *reqs, size_t n);
@@ -278,27 +294,20 @@ typedef struct { MdRawSpan *items; size_t len, cap; } MdSpanVec;
 typedef struct { const char *outer_first, *outer_cont; int prefix_fg, base_fg, base_bg, width; bool has_base_bg, base_bold; } MdRenderCfg;
 typedef enum { MD_ALIGN_LEFT = 0, MD_ALIGN_CENTER, MD_ALIGN_RIGHT } MdColAlign;
 
-void md_lines_free(MdLines *ml);
-int md_prefix_cols(const MdLines *out, const MdRenderCfg *cfg, const MdSpanVec *inner_pfx);
+void md_lines_free(MdLines *ml); int md_prefix_cols(const MdLines *out, const MdRenderCfg *cfg, const MdSpanVec *inner_pfx);
 void md_extract_lines_sel(const MdLines *ml, int l0, int c0, int l1, int c1, Buf *out);
-void md_render(const char *text, int width, const char *first_prefix, const char *cont_prefix,
-               int prefix_fg, int base_fg, int base_bg, bool has_base_bg, bool base_bold, MdLines *out);
+void md_render(const char *text, int width, const char *first_prefix, const char *cont_prefix, int prefix_fg, int base_fg, int base_bg, bool has_base_bg, bool base_bold, MdLines *out);
 size_t md_utf8_next(const char *s, size_t len, size_t i); size_t md_utf8_cols(const char *s, size_t len);
-char *md_xstrndup(const char *s, size_t len); size_t md_skip_spaces(const char *s, size_t len, size_t pos);
-size_t md_count_char_run(const char *s, size_t len, size_t pos, char ch);
+char *md_xstrndup(const char *s, size_t len); size_t md_skip_spaces(const char *s, size_t len, size_t pos); size_t md_count_char_run(const char *s, size_t len, size_t pos, char ch);
 void md_spanvec_init(MdSpanVec *sv); void md_spanvec_free(MdSpanVec *sv);
 void md_spanvec_push(MdSpanVec *sv, const char *s, size_t len, MdStyle st); void md_spanvec_puts(MdSpanVec *sv, const char *s, MdStyle st);
 int md_spanvec_cols(const MdSpanVec *sv); void md_line_push_span(MdLine *ln, const char *s, size_t len, MdStyle st);
 MdLine *md_lines_add(MdLines *ml, int line_bg, bool has_line_bg);
-void md_emit_wrapped(MdLines *out, const MdRenderCfg *cfg, const MdSpanVec *inner_first, const MdSpanVec *inner_cont,
-                     const MdSpanVec *content, int line_bg, bool has_line_bg);
-void md_wrap_cell_to_lines(const MdSpanVec *sv, int col_w, MdLines *cell_lines);
-void md_table_fit_widths(const int *nat_w, size_t n_cols, int avail, int *col_w);
+void md_emit_wrapped(MdLines *out, const MdRenderCfg *cfg, const MdSpanVec *inner_first, const MdSpanVec *inner_cont, const MdSpanVec *content, int line_bg, bool has_line_bg);
+void md_wrap_cell_to_lines(const MdSpanVec *sv, int col_w, MdLines *cell_lines); void md_table_fit_widths(const int *nat_w, size_t n_cols, int avail, int *col_w);
 void md_table_emit_sep(MdLines *out, const MdRenderCfg *cfg, const int *col_w, size_t n_cols, MdStyle sep_st);
-void md_table_emit_row(MdLines *out, const MdRenderCfg *cfg, const MdSpanVec *row_cells, const MdColAlign *aligns,
-                       const int *col_w, size_t n_cols, MdStyle sep_st, MdStyle pad_st);
-size_t md_find_code_span_end(const char *s, size_t len, size_t pos, size_t n, size_t *inner_end_out);
-void md_parse_inline(const char *s, size_t len, MdStyle st, MdSpanVec *out);
+void md_table_emit_row(MdLines *out, const MdRenderCfg *cfg, const MdSpanVec *row_cells, const MdColAlign *aligns, const int *col_w, size_t n_cols, MdStyle sep_st, MdStyle pad_st);
+size_t md_find_code_span_end(const char *s, size_t len, size_t pos, size_t n, size_t *inner_end_out); void md_parse_inline(const char *s, size_t len, MdStyle st, MdSpanVec *out);
 
 extern const Rgb TUI_PAL[23]; extern const char *const TUI_LOGO[6]; extern const char *const TUI_LOGO_ASCII[5]; extern const char *const TUI_SPIN[10];
 typedef struct { const char *name, *desc; bool has_opts; } TuiCmdDef; typedef struct { const char *keys, *act; } TuiKeyDef;
@@ -320,7 +329,7 @@ typedef enum { DROP_NONE = 0, DROP_CMD, DROP_ARG } DropKind;
 typedef enum { MODAL_NONE, MODAL_APPROVAL, MODAL_PICKER, MODAL_TEXT, MODAL_INPUT, MODAL_SUBAGENT } ModalType;
 enum { FA_PREV_ENT = 1, FA_TOGGLE_ENT, FA_EXPAND_ALL, FA_PROMPT, FA_MODE, FA_HELP, FA_SUBMIT, FA_CMD, FA_CHAT, FA_DASH, FA_SUBAGENT };
 typedef enum { ACT_NONE, ACT_MODE, ACT_MODEL, ACT_MODEL_CUSTOM, ACT_PROVIDER, ACT_RESUME, ACT_DELETE, ACT_LOGOUT,
-               ACT_DASH, ACT_SETTINGS, ACT_CYCLE_ALWAYS, ACT_LOGIN, ACT_RENAME, ACT_MAX_AGENTS, ACT_MAX_TOTAL_AGENTS, ACT_REMOTE, ACT_REMOTE_CUSTOM } ModalAct;
+               ACT_DASH, ACT_SETTINGS, ACT_CYCLE_ALWAYS, ACT_LOGIN, ACT_RENAME, ACT_MAX_AGENTS, ACT_MAX_TOTAL_AGENTS, ACT_REMOTE, ACT_REMOTE_CUSTOM, ACT_HARNESS, ACT_REASONING, ACT_LORA } ModalAct;
 typedef struct {
     ModalType type; ModalAct act; char title[128], body[512], hint[160], err[160], act_arg[160];
     char app_tool[64], app_summary[256], app_detail[1024], app_note[128], app_hot_ch;
@@ -342,12 +351,12 @@ typedef struct {
 struct TuiState {
     AgentSession *s; bool alt_screen, mouse_on, ascii_only, screen_minimal, running, busy, expand_all, expand_thinking, tio_saved, worker_active, app_waiting, app_resolved, drop_wide;
     int cols, rows, focus, sel_entry, ev_pipe[2], desired_col, active_subagent; int64_t send_on_idle;
-    int chat_y0, chat_y1, bar_model_x0, bar_model_x1, bar_mode_x0, bar_mode_x1, bar_dash_x0, bar_dash_x1, prompt_y0, prompt_y1, attach_y, attach_clr_x0, attach_clr_x1, drop_y0, drop_y1;
+    int chat_y0, chat_y1, bar_harness_x0, bar_harness_x1, bar_model_x0, bar_model_x1, bar_mode_x0, bar_mode_x1, bar_dash_x0, bar_dash_x1, prompt_y0, prompt_y1, attach_y, attach_clr_x0, attach_clr_x1, drop_y0, drop_y1;
     int queue_y0, queue_y1, queue_send_x0[MAX_QUEUE_VIS], queue_send_x1[MAX_QUEUE_VIS], queue_edit_x0[MAX_QUEUE_VIS], queue_edit_x1[MAX_QUEUE_VIS], queue_cancel_x0[MAX_QUEUE_VIS], queue_cancel_x1[MAX_QUEUE_VIS];
     int welcome_x0, welcome_x1, welcome_y_sc[4], footer_x0[10], footer_x1[10], footer_act[10], modal_x0, modal_y0, modal_x1, modal_y1, modal_list_y0, modal_list_y1;
     int sub_back_x0, sub_back_x1, sub_back_y, sub_prev_x0, sub_prev_x1, sub_next_x0, sub_next_x1, sub_nav_y;
     size_t drop_vis_start, drop_vis_count, queue_vis_idx[MAX_QUEUE_VIS], n_queue_vis, n_footer_hints, modal_vis_start, modal_vis_count;
-    int modal_filter_y, hb_end_; size_t n_subagents, cap_subagents, sub_scroll, sub_max_scroll;
+    int modal_filter_y, hb_end_; uint8_t reasoning_override; size_t n_subagents, cap_subagents, sub_scroll, sub_max_scroll;
     int64_t editing_queue_idx; bool sub_follow; SubagentView *subagents; DropKind drop_kind; struct termios orig_tio;
     volatile sig_atomic_t cancel_local, *cancel_ptr, bg_local, *bg_ptr;
     Entry *entries; size_t n_entries, cap_entries, scroll_from_bottom, total_chat_lines, cursor, prompt_scroll, n_history, n_queue, n_pending_imgs, n_drop, drop_idx, tick, n_spans, cap_spans, n_evq, cap_evq;
@@ -448,6 +457,12 @@ size_t tui_word_left_pos(const char *s, size_t cur); void tui_submit_prompt(TuiS
 void tui_handle_paste(TuiState *t, const char *data, size_t len); bool tui_parse_next_key(const unsigned char *buf, size_t *pos, size_t len, KeyEv *ev);
 void tui_handle_key(TuiState *t, const KeyEv *k); bool tui_start_turn(TuiState *t, const char *text, ImageAttachment *imgs, size_t n_imgs); void tui_cancel_turn(TuiState *t); void tui_drain_worker_events(TuiState *t, bool *out_urgent, bool *out_stream);
 void tui_apply_approval(TuiState *t, ApprovalDecision dec);
+int tui_render_harness_pill(TuiState *t, Buf *b, int *used, int max_x); void tui_open_harness_picker(TuiState *t, bool session_only);
+void tui_exec_harness_cmd(TuiState *t, char *arg); void tui_exec_harness_picker(TuiState *t, const char *act_arg, const char *val);
+ReasoningMode tui_effective_reasoning(const TuiState *t); int tui_reasoning_drawer_height(const TuiState *t, int rem);
+void tui_render_reasoning_drawer(TuiState *t, Buf *b, int y, int h); void tui_append_reasoning_status(const TuiState *t, char *ptitle, size_t cap);
+void tui_exec_reasoning_cmd(TuiState *t, char *arg); void tui_exec_reasoning_picker(TuiState *t, const char *act_arg, const char *val);
+void tui_exec_lora_cmd(TuiState *t, char *arg); void tui_exec_lora_picker(TuiState *t, const char *act_arg, const char *val);
 
 static inline void tui_host_names(const BsConfig *cfg, char exec_h[128], char client_h[128]) {
     exec_h[0] = client_h[0] = '\0';

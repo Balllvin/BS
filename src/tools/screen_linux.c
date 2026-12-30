@@ -14,14 +14,20 @@ static void linux_record_child(ScreenMgr *mgr, ScreenSession *s, pid_t pid) {
     pthread_mutex_unlock(&mgr->mu);
 }
 
+static char **linux_sanitized_env_ov(const BsEnvOverride *ov, size_t n_ov) {
+    char **envp = bs_build_env_ov(ov, n_ov); if (!envp) return NULL;
+    size_t w = 0;
+    for (size_t r = 0; envp[r]; r++) {
+        const char *eq = strchr(envp[r], '='); size_t kl = eq ? (size_t)(eq - envp[r]) : strlen(envp[r]);
+        char kn[256]; snprintf(kn, sizeof(kn), "%.*s", (int)(kl < 255 ? kl : 255), envp[r]);
+        if (is_sensitive_env_name(kn)) free(envp[r]); else envp[w++] = envp[r];
+    }
+    envp[w] = NULL; return envp;
+}
 static int linux_run_sway_env(const char *key, const char *val, bool clr_disp,
                               char *const argv[], Buf *out_buf, int *out_exit) {
-    const BsEnvOverride ov[3] = {
-        { key, val },
-        { "HYPRLAND_INSTANCE_SIGNATURE", NULL },
-        { "DISPLAY", NULL },
-    };
-    char **envp = bs_build_env_ov(ov, clr_disp ? 3 : 2);
+    const BsEnvOverride ov[3] = { { key, val }, { "HYPRLAND_INSTANCE_SIGNATURE", NULL }, { "DISPLAY", NULL } };
+    char **envp = linux_sanitized_env_ov(ov, clr_disp ? 3 : 2);
     if (!envp) return -1;
     int rc = bs_run_argv(argv, envp, NULL, SCREEN_CMD_TIMEOUT_MS, 4U * 1024U * 1024U, out_buf, out_exit);
     bs_free_env(envp);
@@ -121,9 +127,10 @@ int screen_linux_create(ScreenSession *s, Buf *out) {
     }
 
     char conf_path[PATH_MAX], ready_path[PATH_MAX], log_path[PATH_MAX];
-    snprintf(conf_path, sizeof(conf_path), "%s/sway.conf", s->state_dir);
-    snprintf(ready_path, sizeof(ready_path), "%s/ready", s->state_dir);
-    snprintf(log_path, sizeof(log_path), "%s/sway.log", s->state_dir);
+    if (!bs_path_join2(conf_path, sizeof(conf_path), s->state_dir, "sway.conf") ||
+        !bs_path_join2(ready_path, sizeof(ready_path), s->state_dir, "ready") ||
+        !bs_path_join2(log_path, sizeof(log_path), s->state_dir, "sway.log"))
+        return screen_json_err(out, "state_dir path too long");
 
     Buf conf; buf_init(&conf);
     buf_printf(&conf,
@@ -139,7 +146,7 @@ int screen_linux_create(ScreenSession *s, Buf *out) {
         { "WAYLAND_DISPLAY", NULL }, { "DISPLAY", NULL }, { "HYPRLAND_INSTANCE_SIGNATURE", NULL },
         { "WLR_BACKENDS", "headless" }, { "WLR_LIBINPUT_NO_DEVICES", "1" },
     };
-    char **envp = bs_build_env_ov(ov, 5);
+    char **envp = linux_sanitized_env_ov(ov, 5);
     if (!envp) return screen_json_err(out, "oom building sway env");
 
     pid_t pid = fork();
@@ -232,10 +239,10 @@ int screen_linux_action(ScreenMgr *mgr, ScreenSession *s, const char *action,
             { "WAYLAND_DISPLAY", wayland }, { "SWAYSOCK", swaysock },
             { "XDG_CURRENT_DESKTOP", "sway" }, { "HYPRLAND_INSTANCE_SIGNATURE", NULL }, { "DISPLAY", NULL },
         };
-        char **envp = bs_build_env_ov(ov, 5);
+        char **envp = linux_sanitized_env_ov(ov, 5);
         if (!envp) return screen_json_err(out, "oom");
         char app_log[PATH_MAX];
-        snprintf(app_log, sizeof(app_log), "%s/app.log", state_dir);
+        if (!bs_path_join2(app_log, sizeof(app_log), state_dir, "app.log")) { bs_free_env(envp); return screen_json_err(out, "state_dir path too long"); }
 
         pid_t pid = fork();
         if (pid < 0) { bs_free_env(envp); return screen_json_err(out, "fork failed"); }
@@ -253,6 +260,9 @@ int screen_linux_action(ScreenMgr *mgr, ScreenSession *s, const char *action,
         bs_free_env(envp);
         linux_record_child(mgr, s, pid);
         bs_sleep_ms(120);
+        int lst = 0; pid_t lwr = waitpid(pid, &lst, WNOHANG);
+        if (lwr == pid && (!WIFEXITED(lst) || WEXITSTATUS(lst) != 0))
+            return screen_json_err(out, "launched command exited early (status %d)", WIFEXITED(lst) ? WEXITSTATUS(lst) : 128 + WTERMSIG(lst));
 
         Arena a; arena_init(&a, 1024);
         Json *res = json_new_obj(&a);
@@ -268,8 +278,8 @@ int screen_linux_action(ScreenMgr *mgr, ScreenSession *s, const char *action,
     if (!strcmp(action, "screenshot")) {
         char grim_bin[PATH_MAX];
         if (!find_in_path("grim", grim_bin, sizeof(grim_bin))) return screen_json_err(out, "grim not found in PATH");
-        char spath[PATH_MAX];
-        snprintf(spath, sizeof(spath), "%s/shot-%llu.png", state_dir, (unsigned long long)shot_n);
+        char spath[PATH_MAX], sfn[64]; snprintf(sfn, sizeof(sfn), "shot-%llu.png", (unsigned long long)shot_n);
+        if (!bs_path_join2(spath, sizeof(spath), state_dir, sfn)) return screen_json_err(out, "state_dir path too long");
         Buf cmd_out; buf_init(&cmd_out);
         char *argv[] = { grim_bin, spath, NULL };
         int code = -1;
@@ -398,8 +408,8 @@ int screen_linux_action(ScreenMgr *mgr, ScreenSession *s, const char *action,
         }
         buf_free(&cmd_out);
         buf_clear(out);
-        buf_printf(out, "{\"ok\":true,\"screen_id\":\"%s\",\"action\":\"scroll\",\"direction\":\"%s\",\"amount\":%d}",
-                   sid, dir, amount);
+        buf_printf(out, "{\"ok\":true,\"screen_id\":\"%s\",\"action\":\"scroll\",\"direction\":", sid);
+        bs_jstr(out, dir); buf_printf(out, ",\"amount\":%d}", amount);
         return 0;
     }
 

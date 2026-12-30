@@ -1,5 +1,16 @@
 # Changelog
 
+## v3.0.0
+
+Modular harnesses, per-harness LoRA adapters, reasoning placement modes, and a full security/reliability hardening pass:
+
+- **Modular harness architecture & drop-in plugins**: Built-in `pi`, `oppi`, `omp`, and `codex` harness adapters plus drop-in `bs-jsonl` plugin harnesses discovered from disk, with `bscode harness init`, `bscode harness test`, and a porting guide in `HARNESSES.md`.
+- **Base model + per-harness LoRA adapters**: Added first-class adapter routing (`/lora`, `bscode harness lora`, `--lora`, `harnessLoras` in user/project config) with slashless local adapter suffix preservation and `base:adapter` / `base+adapter` model resolution.
+- **5 reasoning placement modes**: Added `/reasoning` and `ui.reasoning` to control where reasoning blocks render across harnesses and sessions.
+- **Core, network & `peerd` hardening**: Fixed URL/header CRLF injection and redirect downgrade checks, strict duplicate-free `Content-Length` handling, non-blocking `bs_tls_write(..., timeout_ms=0)`, IPv6 loopback parsing in `peerd`, bounded zstd decompression (`64 MiB`) and download caps (`128 MiB`), `getentropy`/`arc4random_buf` RNG without weak fallback, path-traversal validation in `peers sync` (peerd and SSH), XML/systemd escaping for daemon install, `FD_CLOEXEC` + process-group timeouts, atomic `session-titles.json` writes, and secret masking for MCP `env`/`headers` in serialized config.
+- **Sandbox, tool & CLI hardening**: Extended `bs_sandbox_wrap_argv` (`bwrap`/`sandbox-exec`) to `bg_spawn_cmd` and `run_code` PTC workers with fail-closed behavior and `mkstemp` background logs; expanded sensitive env stripping (`PASSWORD`, `PASSWD`, `CREDENTIAL`, `AUTH`, `COOKIE`, `DATABASE_URL`, `REDIS_URL`, preserving `XAUTHORITY`); tightened shell guard (`$(( ))` nested substitutions, `git push :branch`, `perl -E`, attached `su -c`), `APPROVE_ALWAYS` Bash rules, symlink-aware deny rules, and SSRF protection in `web_fetch`; preserved file modes and rejected FIFOs/embedded-NUL files in `tools_fs`; added CLI validation, `termios` no-echo API key prompts, stdin cap, mutex-guarded streaming JSON/trace writes, and clean `ProviderConfig` teardown.
+- **Release, install & warning cleanup**: Packaged `HARNESSES.md` in `scripts/release.mjs` and `install.sh` (docs installed to `~/.local/share/bscode`), added `darwin-arm64` ad-hoc codesigning, strict `SHA256SUMS` suffix matching, symlink rejection, atomic `mv -f` installs, `COPYFILE_DISABLE`/no-xattrs tarballs, pre-release checks (`--skip-checks` to bypass), binary-safe `scripts/brand-check.mjs` using `fileURLToPath`, and resolved GCC `-Werror` warnings (`-Wstringop-overflow`, `-Wformat-truncation`, `-Wmisleading-indentation`).
+
 ## v2.5.0
 
 Standalone `~/.bs` storage and full decoupling from `~/.dsh`:

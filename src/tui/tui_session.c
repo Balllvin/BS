@@ -104,7 +104,7 @@ static int run_clip_proc(char *const argv[], const char *out_path, Buf *out_buf,
         if (dn >= 0) { if (!in_d && dn != 0) dup2(dn, 0); if (dn != 2) dup2(dn, 2); if (!out_path && !out_buf && dn != 1) dup2(dn, 1); if (dn > 2) close(dn); }
         if (in_d) { close(ipfd[1]); if (ipfd[0] != 0) { dup2(ipfd[0], 0); close(ipfd[0]); } }
         if (out_buf) { close(pfd[0]); if (pfd[1] != 1) { dup2(pfd[1], 1); close(pfd[1]); } }
-        else if (out_path) { int fd = open(out_path, O_WRONLY | O_CREAT | O_TRUNC, 0600); if (fd < 0) _exit(127); if (fd != 1) { dup2(fd, 1); close(fd); } }
+        else if (out_path) { int fd = open(out_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600); if (fd < 0) _exit(127); if (fd != 1) { dup2(fd, 1); close(fd); } }
         for (int fd = 3; fd < 256; fd++) close(fd);
         execvp(argv[0], argv); _exit(127);
     }
@@ -142,43 +142,44 @@ static int run_clip_proc(char *const argv[], const char *out_path, Buf *out_buf,
 void tui_copy_to_clipboard(const char *data, size_t len) {
     if (!data || !len) return;
     if (len <= 74994) { Buf b64, osc; buf_init(&b64); buf_init(&osc); b64_encode((const uint8_t *)data, len, &b64); buf_printf(&osc, "\x1b]52;c;%s\x07", b64.data ? b64.data : ""); tui_write_all(STDOUT_FILENO, osc.data, osc.len); buf_free(&osc); buf_free(&b64); }
-    void (*old_sp)(int) = signal(SIGPIPE, SIG_IGN);
 #ifdef __APPLE__
     char *pb[] = {"pbcopy", NULL}; (void)run_clip_proc(pb, NULL, NULL, data, len, 350);
 #else
-    if (getenv("WAYLAND_DISPLAY")) { char *wl[] = {"wl-copy", NULL}; if (run_clip_proc(wl, NULL, NULL, data, len, 350) == 0) { signal(SIGPIPE, old_sp); return; } }
+    if (getenv("WAYLAND_DISPLAY")) { char *wl[] = {"wl-copy", NULL}; if (run_clip_proc(wl, NULL, NULL, data, len, 350) == 0) return; }
     if (getenv("DISPLAY")) { char *xc[] = {"xclip","-selection","clipboard","-i",NULL}, *xs[] = {"xsel","--clipboard","--input",NULL}; if (run_clip_proc(xc, NULL, NULL, data, len, 350) != 0) (void)run_clip_proc(xs, NULL, NULL, data, len, 350); }
 #endif
-    signal(SIGPIPE, old_sp);
 }
 static bool try_paste_text_cmd(TuiState *t, char *const argv[]) {
     Buf txt; buf_init(&txt); bool ok = (run_clip_proc(argv, NULL, &txt, NULL, 0, 2000) == 0 && txt.len > 0 && bs_is_valid_utf8(txt.data, txt.len));
     if (ok) { tui_handle_paste(t, txt.data, txt.len); } buf_free(&txt); return ok;
 }
 void tui_attach_clipboard_or_text(TuiState *t) {
-    char tmp[128]; snprintf(tmp, sizeof(tmp), "/tmp/bscode-clip-%d-%llu.img", (int)getpid(), (unsigned long long)now_ms()); unlink(tmp);
+    char dir[] = "/tmp/bscode-clip-XXXXXX", tmp[64];
+    if (!mkdtemp(dir)) { tui_add_notice(t, "clipboard temp dir failed", 1); return; }
+    snprintf(tmp, sizeof(tmp), "%s/clip.img", dir);
 #ifdef __APPLE__
     char script[512];
     snprintf(script, sizeof(script), "try\nset d to the clipboard as \xc2\xab" "class PNGf\xc2\xbb\nset f to open for access POSIX file \"%s\" with write permission\nwrite d to f\nclose access f\non error\ntry\nset d to the clipboard as \xc2\xab" "class JPEG\xc2\xbb\nset f to open for access POSIX file \"%s\" with write permission\nwrite d to f\nclose access f\non error\nerror \"no_img\"\nend try\nend try", tmp, tmp);
     char *osa[] = {"osascript","-e",script,NULL}, *pb[] = {"pbpaste",NULL}; struct stat fst;
     if (run_clip_proc(osa, NULL, NULL, NULL, 0, 2000) == 0 && stat(tmp, &fst) == 0 && fst.st_size > 0) {
-        ImageAttachment att; char err[128] = ""; int lrc = load_image_attachment(tmp, &att, err, sizeof(err)); unlink(tmp);
+        ImageAttachment att; char err[128] = ""; int lrc = load_image_attachment(tmp, &att, err, sizeof(err)); unlink(tmp); rmdir(dir);
         if (lrc == 0 && attach_loaded_image(t, &att)) tui_add_notice(t, "attached image", 0);
         else { if (lrc == 0) image_attachment_free(&att); tui_add_notice(t, err[0] ? err : "image load failed", 1); }
         return;
     }
-    unlink(tmp); if (try_paste_text_cmd(t, pb)) return;
+    unlink(tmp); rmdir(dir); if (try_paste_text_cmd(t, pb)) return;
 #else
     char *const cmds[][8] = {{"wl-paste","--type","image/png",NULL},{"wl-paste","--type","image/jpeg",NULL},{"wl-paste","--type","image/webp",NULL},{"wl-paste","--type","image/gif",NULL},{"xclip","-selection","clipboard","-t","image/png","-o",NULL},{"xclip","-selection","clipboard","-t","image/jpeg","-o",NULL}};
     for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
         unlink(tmp); struct stat fst;
         if (run_clip_proc(cmds[i], tmp, NULL, NULL, 0, 2000) == 0 && stat(tmp, &fst) == 0 && fst.st_size > 0) {
             ImageAttachment att; char err[128] = ""; int lrc = load_image_attachment(tmp, &att, err, sizeof(err));
-            if (lrc == 0 && attach_loaded_image(t, &att)) { unlink(tmp); tui_add_notice(t, "attached image", 0); return; }
+            if (lrc == 0 && attach_loaded_image(t, &att)) { unlink(tmp); rmdir(dir); tui_add_notice(t, "attached image", 0); return; }
             if (lrc == 0) image_attachment_free(&att);
         }
         unlink(tmp);
     }
+    rmdir(dir);
     char *wl[] = {"wl-paste","--no-newline",NULL}, *xc[] = {"xclip","-selection","clipboard","-o",NULL};
     if (try_paste_text_cmd(t, wl) || try_paste_text_cmd(t, xc)) return;
 #endif
@@ -303,12 +304,14 @@ void tui_resume_session_id(TuiState *t, const char *sid) {
     if (bs_agent_active_sub_count(s) > 0) { tui_set_toast(t, "background subagents running (wait or Ctrl+C)"); return; }
     snprintf(target_cwd, sizeof(target_cwd), "%s", s->tctx.cwd);
     if (session_find(sid, s->tctx.cwd, &meta) == 0 && meta.cwd[0]) { struct stat st; if (stat(meta.cwd, &st) == 0 && S_ISDIR(st.st_mode)) snprintf(target_cwd, sizeof(target_cwd), "%s", meta.cwd); }
-    BsConfig cfg; config_init_defaults(&cfg); config_load(&cfg, target_cwd, true); config_apply_env(&cfg);
+    BsConfig cfg; config_load(&cfg, target_cwd, true);
+    if (s->cfg.harness_explicit && s->cfg.harness) { free(cfg.harness); cfg.harness = bs_strdup(s->cfg.harness); cfg.harness_explicit = true; }
+    if (s->cfg.lora_override && s->cfg.lora_override[0]) { free(cfg.lora_override); cfg.lora_override = bs_strdup(s->cfg.lora_override); }
     AgentSession tmp; int rc = agent_start(&tmp, &cfg, target_cwd, sid, false, false); config_free(&cfg);
     if (rc != 0) { tui_add_notice(t, "resume failed", 2); return; }
     char *ex = s->extra_rules ? bs_strdup(s->extra_rules) : NULL, *ac = s->allowed_tools_csv ? bs_strdup(s->allowed_tools_csv) : NULL, *dc = s->disallowed_tools_csv ? bs_strdup(s->disallowed_tools_csv) : NULL;
     bool dws = s->disable_web_search; agent_event_cb ev_cb = s->ev_cb; approval_fn app_cb = s->tctx.approve_cb; void *app_ctx = s->tctx.approve_ctx;
-    agent_shutdown(s); *s = tmp; t->s = s; s->tctx.cfg = &s->cfg; s->tctx.session_file = s->session_file;
+    agent_shutdown(s); *s = tmp; t->s = s; s->tctx.cfg = &s->cfg; s->tctx.session_file = s->session_file; s->tctx.sub_wake_ctx = s;
     s->extra_rules = ex; s->allowed_tools_csv = ac; s->disallowed_tools_csv = dc; s->disable_web_search = dws;
     s->ev_cb = ev_cb; s->tctx.approve_cb = app_cb; s->tctx.approve_ctx = app_ctx ? app_ctx : t; tui_bind_active_ev(t);
     tui_tildify_path(s->tctx.cwd, t->cwd_disp, sizeof(t->cwd_disp)); tui_refresh_git_branch(t);
@@ -395,7 +398,8 @@ bool tui_park_and_new_session(TuiState *t, const char *notice) {
     if (!ns || agent_start(ns, &old->cfg, cwd, NULL, false, nos) != 0) { free(ns); free(ex); free(ac); free(dc); tui_add_notice(t, "failed to create new session", 2); return false; }
     snprintf(ns->provider, sizeof(ns->provider), "%s", old->provider); snprintf(ns->model, sizeof(ns->model), "%s", old->model);
     snprintf(ns->effort, sizeof(ns->effort), "%s", old->effort); snprintf(ns->variant, sizeof(ns->variant), "%s", old->variant);
-    ns->tctx.mode = old->tctx.mode; agent_refresh_route(ns);
+    snprintf(ns->harness, sizeof(ns->harness), "%s", old->harness);
+    snprintf(ns->lora_override, sizeof(ns->lora_override), "%s", old->lora_override); ns->tctx.mode = old->tctx.mode; bs_harness_cache_ui(ns); agent_refresh_route(ns);
     if (!park_active_chat_locked(t)) { agent_shutdown(ns); free(ns); free(ex); free(ac); free(dc); tui_add_notice(t, "failed to park active session", 2); return false; }
     ns->ev_cb = evcb; ns->tctx.approve_cb = apcb;
     ns->extra_rules = ex; ns->allowed_tools_csv = ac; ns->disallowed_tools_csv = dc; ns->disable_web_search = dws;

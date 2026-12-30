@@ -1,17 +1,11 @@
 #include "bs_agent.h"
 
+extern int bs_sandbox_wrap_argv(char *const inner_argv[], const char *work_cwd, SandboxPreset sandbox,
+                                bool allow_net, const HiddenPaths *hp, char ***out_argv, Buf *out);
 typedef struct {
-    pid_t pid;
-    int in_fd;
-    int out_fd;
-    int err_fd;
-    uint64_t next_id;
-    char cwd[PATH_MAX];
-    ptc_tool_dispatch_fn cb;
-    void *cb_ctx;
-    Buf rx;
-    Buf err_rx;
-    bool has_state, state_lost;
+    pid_t pid; int in_fd, out_fd, err_fd; uint64_t next_id; char cwd[PATH_MAX];
+    ptc_tool_dispatch_fn cb; void *cb_ctx; Buf rx, err_rx;
+    SandboxPreset sandbox; bool allow_net, has_state, state_lost;
 } PtcRunner;
 
 static const char PTC_WORKER_PY[] =
@@ -100,22 +94,25 @@ static int ptc_ensure_started(PtcRunner *r) {
     if (pipe(ip) != 0) return -1;
     if (pipe(op) != 0) { close(ip[0]); close(ip[1]); return -1; }
     if (pipe(ep) != 0) { close(ip[0]); close(ip[1]); close(op[0]); close(op[1]); return -1; }
+    int pf_all[6] = { ip[0], ip[1], op[0], op[1], ep[0], ep[1] };
+    for (int i = 0; i < 6; i++) (void)fcntl(pf_all[i], F_SETFD, FD_CLOEXEC);
+    char *const inner[] = { py, (char *)"-u", (char *)"-c", (char *)PTC_WORKER_PY, NULL }, **wargv = NULL;
+    HiddenPaths hp = { 0 }; if (r->sandbox != SANDBOX_DANGER_FULL_ACCESS) hidden_paths_build(r->cwd[0] ? r->cwd : ".", &hp);
+    int wrc = bs_sandbox_wrap_argv(inner, r->cwd[0] ? r->cwd : ".", r->sandbox, r->allow_net, &hp, &wargv, NULL);
+    hidden_paths_free(&hp);
+    if (wrc != 0) { for (int i = 0; i < 6; i++) close(pf_all[i]); return -1; }
     char **envp = build_sanitized_env();
     pid_t pid = fork();
-    if (pid < 0) { close(ip[0]); close(ip[1]); close(op[0]); close(op[1]); close(ep[0]); close(ep[1]); free_env_list(envp); return -1; }
+    if (pid < 0) { for (int i = 0; i < 6; i++) close(pf_all[i]); bs_free_env(wargv); free_env_list(envp); return -1; }
     if (pid == 0) {
         (void)setpgid(0, 0); signal(SIGPIPE, SIG_DFL);
         dup2(ip[0], STDIN_FILENO); dup2(op[1], STDOUT_FILENO); dup2(ep[1], STDERR_FILENO);
-        close(ip[0]); close(ip[1]); close(op[0]); close(op[1]); close(ep[0]); close(ep[1]);
+        for (int i = 0; i < 6; i++) close(pf_all[i]);
         if (r->cwd[0] && chdir(r->cwd) != 0) {}
-        char *av[] = { py, (char *)"-u", (char *)"-c", (char *)PTC_WORKER_PY, NULL };
-        execve(py, av, envp);
-        _exit(127);
+        execve(wargv[0], wargv, envp); _exit(127);
     }
-    (void)setpgid(pid, pid);
-    free_env_list(envp);
+    (void)setpgid(pid, pid); bs_free_env(wargv); free_env_list(envp);
     close(ip[0]); close(op[1]); close(ep[1]);
-    fcntl(ip[1], F_SETFD, FD_CLOEXEC); fcntl(op[0], F_SETFD, FD_CLOEXEC); fcntl(ep[0], F_SETFD, FD_CLOEXEC);
     int fl = fcntl(op[0], F_GETFL, 0); if (fl >= 0) fcntl(op[0], F_SETFL, fl | O_NONBLOCK);
     fl = fcntl(ep[0], F_GETFL, 0); if (fl >= 0) fcntl(ep[0], F_SETFL, fl | O_NONBLOCK);
     r->pid = pid; r->in_fd = ip[1]; r->out_fd = op[0]; r->err_fd = ep[0];
@@ -199,10 +196,11 @@ int ptc_run_ex(void *runner, const char *code, int timeout_ms, int max_calls, vo
             if (!pr) continue;
             if (nf == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) ptc_drain_err(r);
             if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
-                char tmp[4096];
-                ssize_t nr = read(r->out_fd, tmp, sizeof(tmp));
-                if (nr > 0) buf_push(&r->rx, tmp, (size_t)nr);
-                else if (!nr || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                char tmp[4096]; ssize_t nr = read(r->out_fd, tmp, sizeof(tmp));
+                if (nr > 0) {
+                    if (r->rx.len + (size_t)nr > (16U * 1024U * 1024U)) { ptc_fail_kill(r); buf_puts(out, "PTC response exceeded 16 MiB"); return -1; }
+                    buf_push(&r->rx, tmp, (size_t)nr);
+                } else if (!nr || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
                     ptc_drain_err(r);
                     if (r->err_rx.len > 0) {
                         trim_ascii(r->err_rx.data);
@@ -229,7 +227,7 @@ int ptc_run_ex(void *runner, const char *code, int timeout_ms, int max_calls, vo
             if (ta) json_write(&ab, ta);
             else buf_puts(&ab, "{}");
             Json *prid = json_get(prm, "run_id");
-            int trc = (prid && json_i64(prm, "run_id", -1) != (int64_t)rid) ? (buf_puts(&tb, "evaluation ended"), -1)
+            int trc = (!prid || json_i64(prm, "run_id", -1) != (int64_t)rid) ? (buf_puts(&tb, "evaluation ended"), -1)
                     : (r->cb ? r->cb(json_str(prm, "name", ""), ab.data, &tb, r->cb_ctx) : -1);
             buf_puts(&resp, "{\"jsonrpc\":\"2.0\",\"id\":");
             if (cid) json_write(&resp, cid);
@@ -289,11 +287,18 @@ static int ptc_builtin_dispatch(const char *name, const char *args_json, Buf *ou
 
 int ptc_run_c(void *runner, const char *code, int timeout_ms, volatile sig_atomic_t *cancel_flag, Buf *out) { return ptc_run_ex(runner, code, timeout_ms, 0, cancel_flag, out); }
 int ptc_run_for_ctx(ToolContext *ctx, const char *code, int timeout_ms, ptc_tool_dispatch_fn cb, void *cb_ctx, Buf *out) {
+    bool eff_net = ctx->allow_net && ctx->sandbox != SANDBOX_READ_ONLY;
     if (ctx->ptc_runner) {
-        const char *rcwd = ptc_runner_cwd(ctx->ptc_runner);
-        if (!rcwd || strcmp(rcwd, ctx->cwd) != 0) { if (ptc_runner_has_state(ctx->ptc_runner)) ctx->ptc_state_lost = true; ptc_stop(ctx->ptc_runner); ctx->ptc_runner = NULL; }
+        PtcRunner *cur = (PtcRunner *)ctx->ptc_runner;
+        if (!cur->cwd[0] || strcmp(cur->cwd, ctx->cwd) != 0 || cur->sandbox != ctx->sandbox || cur->allow_net != eff_net) {
+            if (cur->has_state) ctx->ptc_state_lost = true;
+            ptc_stop(ctx->ptc_runner); ctx->ptc_runner = NULL;
+        }
     }
-    if (!ctx->ptc_runner) ctx->ptc_runner = ptc_start(ctx->cwd, cb, cb_ctx);
+    if (!ctx->ptc_runner) {
+        ctx->ptc_runner = ptc_start(ctx->cwd, cb, cb_ctx);
+        if (ctx->ptc_runner) { ((PtcRunner *)ctx->ptc_runner)->sandbox = ctx->sandbox; ((PtcRunner *)ctx->ptc_runner)->allow_net = eff_net; }
+    }
     if (!ctx->ptc_runner) { buf_puts(out, "python3 unavailable for run_code"); return -1; }
     int rc = ptc_run_ex(ctx->ptc_runner, code, timeout_ms, 0, ctx->cancel_flag, out);
     if (((PtcRunner *)ctx->ptc_runner)->state_lost) { ctx->ptc_state_lost = true; ((PtcRunner *)ctx->ptc_runner)->state_lost = false; }
@@ -302,29 +307,27 @@ int ptc_run_for_ctx(ToolContext *ctx, const char *code, int timeout_ms, ptc_tool
 int tools_run_code(ToolContext *ctx, const Json *args, Buf *out) {
     const char *code = json_str(args, "code", NULL);
     if (!code || !code[0]) { buf_puts(out, "run_code requires code"); return -1; }
+    if (tools_check_deny(ctx, "run_code", code, out) != 0) return -1;
+    bool del = guard_code_has_delete(code), spn = guard_code_has_spawn(code), net = guard_code_has_net(code), nb = net && !ctx->allow_net;
+    if (nb && ctx->sandbox == SANDBOX_READ_ONLY) { buf_puts(out, "strict sandbox blocks network code"); return -1; }
+    if (tools_authorize(ctx, "run_code", code, "run_code", del ? "deletes files" : spn ? "spawns processes" : net ? "uses network" : "python",
+                        nb, false, del || spn || nb, del || nb, out, NULL) != 0) return -1;
     return ptc_run_for_ctx(ctx, code, clamp_ptc_timeout(json_i64(args, "timeout_ms", PTC_DEF_TIMEOUT_MS)), ptc_builtin_dispatch, ctx, out);
 }
 
 static int run_git(const char *cwd, char *const argv[], Buf *out) {
-    int pfd[2];
-    if (pipe(pfd) != 0) return -1;
+    int pfd[2]; if (pipe(pfd) != 0) return -1;
+    (void)fcntl(pfd[0], F_SETFD, FD_CLOEXEC); (void)fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
     pid_t pid = fork();
     if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
     if (pid == 0) {
-        dup2(pfd[1], STDOUT_FILENO); dup2(pfd[1], STDERR_FILENO);
-        close(pfd[0]); close(pfd[1]);
+        dup2(pfd[1], STDOUT_FILENO); dup2(pfd[1], STDERR_FILENO); close(pfd[0]); close(pfd[1]);
         if (cwd && cwd[0] && chdir(cwd) != 0) _exit(127);
-        execvp("git", argv);
-        _exit(127);
+        execvp("git", argv); _exit(127);
     }
-    close(pfd[1]);
-    buf_clear(out);
-    char tmp[1024];
-    ssize_t nr;
+    close(pfd[1]); buf_clear(out); char tmp[1024]; ssize_t nr;
     while ((nr = read(pfd[0], tmp, sizeof(tmp))) > 0) buf_push(out, tmp, (size_t)nr);
-    close(pfd[0]);
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    close(pfd[0]); int st = 0; while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
@@ -454,7 +457,7 @@ int worktree_cli(int argc, char **argv) {
         long max_age = 168;
         bool dry = false, force = false;
         for (int i = 1; i < argc; i++) {
-            if (!strcmp(argv[i], "--max-age") && i + 1 < argc) max_age = strtol(argv[++i], NULL, 10);
+            if (!strcmp(argv[i], "--max-age") && i + 1 < argc) { max_age = strtol(argv[++i], NULL, 10); if (max_age < 0) max_age = 0; else if (max_age > 876000) max_age = 876000; }
             else if (!strcmp(argv[i], "--dry-run")) dry = true;
             else if (!strcmp(argv[i], "-f") || !strcmp(argv[i], "--force")) force = true;
         }

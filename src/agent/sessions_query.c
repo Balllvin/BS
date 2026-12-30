@@ -156,6 +156,7 @@ int session_list(const char *filter_cwd, bool all_projects, size_t limit, Sessio
     for (int pass = 0; pass < 2; pass++) {
         CandHeap heap = {0};
         if (limit > 0 && pass == 0) {
+            if (limit > (SIZE_MAX - 16) / 2) { arena_free(&ta); return -1; }
             heap.bounded = true; heap.cap = limit * 2 + 16;
             if (!(heap.items = calloc(heap.cap, sizeof(*heap.items)))) { arena_free(&ta); return -1; }
         }
@@ -443,7 +444,7 @@ int session_search_messages(const char *cwd, const char *active_session_file, co
     Buf matches; buf_init(&matches);
     MsgSearchCtx sc = { .q = q, .qlen = qlen, .role = er, .limit = lim, .around_index = around_index, .matches_buf = &matches };
     pick_prefilter(q, qlen, &sc.pre_q, &sc.pre_qlen);
-    if (around_index >= 0) { sc.min_idx = (uint64_t)around_index > context ? (size_t)((uint64_t)around_index - context) : 0; sc.max_idx = (size_t)((uint64_t)around_index + context); }
+    if (around_index >= 0) { uint64_t ai = (uint64_t)around_index; sc.min_idx = ai > context ? (size_t)(ai - context) : 0; sc.max_idx = (context > SIZE_MAX - ai) ? SIZE_MAX : (size_t)(ai + context); }
     buf_init(&sc.last_line); buf_init(&sc.txt); buf_init(&sc.think); arena_init(&sc.a, 4096);
     if (!strcmp(es, "current") || !strcmp(es, "all")) {
         sc.sid = active_session_id; sc.title = ""; sc.scope_lbl = "current";

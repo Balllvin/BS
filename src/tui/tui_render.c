@@ -63,7 +63,7 @@ int tui_fmt_spec_stats(uint64_t acc, uint64_t prop, char *buf, size_t cap) { if 
 static void render_status_bar(TuiState *t, Buf *b) {
     AgentSession *s = t->s; const char *mode = mode_id_name(s->tctx.mode);
     char target[260], badge[32], via[80] = "", mpill[32], ub[24], cb[24];
-    tui_format_model_label(&s->cfg, s->provider, s->model, s->variant, target, sizeof(target));
+    tui_format_model_label(&s->cfg, s->provider, s->effective_model[0] ? s->effective_model : s->model, s->variant, target, sizeof(target));
     if (t->cols < 56) snprintf(badge, sizeof(badge), " %s ", BS_NAME);
     else snprintf(badge, sizeof(badge), " %s v%s ", BS_NAME, BS_VERSION);
     if (s->transport[0] && strcmp(s->transport, "direct") != 0) snprintf(via, sizeof(via), " [%s]", s->transport);
@@ -92,13 +92,13 @@ static void render_status_bar(TuiState *t, Buf *b) {
     const char *dpill = t->cols < 64 ? " SESS " : " SESSIONS ";
     int fixed_rw = (int)strlen(mpill) + 1 + (int)strlen(dpill), mstart = 0, met_w = 0, mw[7];
     for (size_t i = 0; i < nm; i++) { mw[i] = (int)strlen(mg[i].lbl) + (int)strlen(mg[i].val); met_w += mw[i] + (i ? 3 : 0); }
-    int min_left = (int)strlen(badge) + 12;
+    const char *hn = s->harness_badge[0] ? s->harness_badge : (s->harness[0] ? s->harness : "native"); int hpad = (int)tui_utf8_cols(hn, strlen(hn)) + 3, min_left = (int)strlen(badge) + hpad + 12;
     while ((size_t)mstart < nm && met_w + (met_w ? 1 : 0) + fixed_rw + min_left > t->cols) { met_w -= mw[mstart] + ((size_t)mstart + 1 < nm ? 3 : 0); mstart++; }
     if ((size_t)mstart >= nm) met_w = 0;
-    int rw = (met_w ? met_w + 1 : 0) + fixed_rw, used = 0, max_tw = t->cols - rw - (int)strlen(badge) - (int)strlen(via) - 2;
+    int rw = (met_w ? met_w + 1 : 0) + fixed_rw, used = 0, max_tw = t->cols - rw - (int)strlen(badge) - hpad - (int)strlen(via) - 2;
 
     tui_b_mv(b, 1, 1); tui_b_fg(b, C_BG); tui_b_bg(b, C_GREEN); buf_puts(b, "\x1b[1m"); tui_b_clip(b, badge, t->cols - used, &used);
-    tui_b_rst(b); tui_b_bg(b, C_BG_MAIN); if (used < t->cols) { buf_push_c(b, ' '); used++; }
+    tui_b_rst(b); tui_b_bg(b, C_BG_MAIN); if (used < t->cols) { buf_push_c(b, ' '); used++; } if (tui_render_harness_pill(t, b, &used, t->cols - rw - 2) > 0 && used < t->cols) { buf_push_c(b, ' '); used++; }
     if (max_tw >= 4 && used < t->cols) {
         int ms = used + 1; tui_b_fg(b, C_TEAL); buf_puts(b, "\x1b[1m"); tui_b_clip(b, target, max_tw, &used);
         tui_b_rst(b); tui_b_bg(b, C_BG_MAIN); t->bar_model_x0 = ms; t->bar_model_x1 = used;
@@ -142,9 +142,9 @@ static void render_welcome(TuiState *t, Buf *b, int y0, int y1) {
         tui_b_line(b, y + pad_y + i, x + 3, i < 3 ? C_TEAL : C_BLUE1, false, lg[i], bw - 6);
     if (bw >= 54) {
         int ix = x + (t->ascii_only ? 19 : 23), mw = x + bw - 2 - ix;
-        char mlbl[260], l1[544];
-        tui_format_model_label(&t->s->cfg, t->s->provider, t->s->model, t->s->variant, mlbl, sizeof(mlbl));
-        snprintf(l1, sizeof(l1), "%s \xc2\xb7 %.*s", mlbl, 240, t->cwd_disp);
+        char mlbl[260], l1[620];
+        tui_format_model_label(&t->s->cfg, t->s->provider, t->s->effective_model[0] ? t->s->effective_model : t->s->model, t->s->variant, mlbl, sizeof(mlbl));
+        snprintf(l1, sizeof(l1), "%s \xc2\xb7 harness %s \xc2\xb7 %.*s", mlbl, t->s->harness[0] ? t->s->harness : "native", 220, t->cwd_disp);
         static const struct { const char *lbl, *key; } sc[4] = {{"New session","ctrl+n"},{"Resume session","ctrl+r"},{"Changelog","/changelog"},{"Quit","ctrl+q"}};
         if (pad_y < bh - 1) {
             int wu = 0; tui_b_mv(b, y + pad_y, ix); tui_b_fg(b, C_FG); buf_puts(b, "\x1b[1m"); tui_b_clip(b, BS_NAME, mw, &wu);
@@ -190,8 +190,8 @@ static void render_list_row(Buf *b, int ry, int x, int iw, int lw, bool act, con
     tui_b_mv(b, ry, x + 2);
     if (act) tui_b_bg(b, C_BG_HL); else if (bg_norm >= 0) tui_b_bg(b, bg_norm);
     tui_b_fg(b, act ? C_TEAL : C_FG);
-    char lpad[128]; snprintf(lpad, sizeof(lpad), "%-*s", lw, left ? left : "");
-    int u = 0; tui_b_clip(b, act ? "\xe2\x9d\xaf " : "  ", iw, &u); tui_b_clip(b, lpad, iw - u, &u);
+    int u = 0, lu = 0, lmax = lw < iw - 2 ? lw : (iw > 2 ? iw - 2 : 0);
+    tui_b_clip(b, act ? "\xe2\x9d\xaf " : "  ", iw, &u); tui_b_clip(b, left ? left : "", lmax, &lu); u += lu; if (lu < lmax) { tui_b_spaces(b, lmax - lu); u += lmax - lu; }
     if (right && right[0] && iw - u > 2) {
         if (act) { tui_b_rst(b); tui_b_bg(b, C_BG_HL); } else if (bg_norm >= 0) { tui_b_rst(b); tui_b_bg(b, bg_norm); }
         tui_b_fg(b, act ? C_FG : C_COMMENT); buf_push_c(b, ' '); u++; tui_b_clip(b, right, iw - u, &u);
@@ -419,7 +419,8 @@ void tui_render_ui(TuiState *t) {
     rem -= queue_h;
     int drop_h = (t->modal.type == MODAL_NONE && t->n_drop > 0 && rem >= 3) ? ((t->n_drop > 8 ? 8 : (int)t->n_drop) + 2) : 0;
     if (drop_h > rem) drop_h = rem >= 3 ? rem : 0;
-    int footer_y = t->rows, prompt_y = footer_y - prompt_h, attach_y = prompt_y - attach_h, queue_y = attach_y - queue_h, drop_y = queue_y - drop_h, body_y0 = 2, body_y1 = drop_y - 1;
+    rem -= drop_h; int drawer_h = tui_reasoning_drawer_height(t, rem); rem -= drawer_h;
+    int footer_y = t->rows, prompt_y = footer_y - prompt_h, attach_y = prompt_y - attach_h, queue_y = attach_y - queue_h, drop_y = queue_y - drop_h, drawer_y = drop_y - drawer_h, body_y0 = 2, body_y1 = drawer_y - 1;
 
     if (body_y1 >= body_y0) {
         t->chat_y0 = body_y0; t->chat_y1 = body_y1;
@@ -450,8 +451,7 @@ void tui_render_ui(TuiState *t) {
         }
     } else body_y1 = body_y0;
 
-    if (drop_h > 0) render_dropdown(t, b, drop_y, drop_h);
-    if (queue_h > 0) render_queue_bar(t, b, queue_y, nshow, extra_q);
+    if (drop_h > 0) { render_dropdown(t, b, drop_y, drop_h); } if (drawer_h > 0) { tui_render_reasoning_drawer(t, b, drawer_y, drawer_h); } if (queue_h > 0) { render_queue_bar(t, b, queue_y, nshow, extra_q); }
     if (attach_h > 0) {
         size_t ni = 0, np = 0; char noun[64], abuf[80]; tui_count_attach_kinds(t->pending_imgs, t->n_pending_imgs, &ni, &np); tui_format_attach_noun(ni, np, false, noun, sizeof(noun));
         snprintf(abuf, sizeof(abuf), "%s%s attached", t->n_pending_imgs == 1 ? "1 " : "", noun);
@@ -475,6 +475,7 @@ void tui_render_ui(TuiState *t) {
         if (nsub > 0) snprintf(subs, sizeof(subs), " \xc2\xb7 %zu sub", nsub);
         if (t->editing_queue_idx >= 0) snprintf(ed, sizeof(ed), " \xc2\xb7 edit #%lld", (long long)(t->editing_queue_idx + 1));
         snprintf(ptitle, sizeof(ptitle), " %s %s%s%s%s%s ", TUI_SPIN[t->tick % 10], db, tps, bgs, subs, ed); ptfg = C_MAGENTA;
+        tui_append_reasoning_status(t, ptitle, sizeof(ptitle));
     } else if (t->editing_queue_idx >= 0) snprintf(ptitle, sizeof(ptitle), " editing queued #%lld ", (long long)(t->editing_queue_idx + 1));
     else if (nsub > 0) { snprintf(ptitle, sizeof(ptitle), " %s %zu sub running ", TUI_SPIN[t->tick % 10], nsub); ptfg = C_TEAL; }
     tui_draw_box_titled(b, 1, prompt_y, t->cols, prompt_h, p_act ? C_PB_ACT : C_PBORDER, -1, ptitle[0] ? ptitle : NULL, ptfg);
@@ -483,8 +484,7 @@ void tui_render_ui(TuiState *t) {
     if (t->prompt_scroll > max_ps) t->prompt_scroll = max_ps;
     if (pl.crow < t->prompt_scroll) t->prompt_scroll = pl.crow;
     if (pl.crow >= t->prompt_scroll + (size_t)vis_p) t->prompt_scroll = pl.crow - (size_t)vis_p + 1;
-    size_t skip = t->prompt_scroll, slo = 0, shi = 0;
-    bool has_psel = tui_psel_bounds(t, &slo, &shi);
+    size_t skip = t->prompt_scroll, slo = 0, shi = 0; bool has_psel = tui_psel_bounds(t, &slo, &shi);
     for (int i = 0; i < vis_p && skip + (size_t)i < pl.n_rows; i++)
         render_prompt_row(b, prompt_y + 1 + i, pin, &pl.rows[skip + (size_t)i], p_act, p_foc, skip + (size_t)i, slo, shi, has_psel);
     if (p_foc && pl.crow >= skip && pl.crow < skip + (size_t)vis_p && 5 + pl.ccol < t->cols - 1) {

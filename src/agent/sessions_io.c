@@ -34,8 +34,9 @@ static int lock_session_dir(const char *dir) {
     (void)chmod(dir, 0700);
     char lp[PATH_MAX + 32];
     int wn = snprintf(lp, sizeof(lp), "%s/session.lock", dir);
-    int fd = (wn > 0 && (size_t)wn < sizeof(lp)) ? open(lp, O_CREAT | O_RDWR, 0600) : -1;
+    int fd = (wn > 0 && (size_t)wn < sizeof(lp)) ? open(lp, O_CREAT | O_RDWR | O_CLOEXEC, 0600) : -1;
     if (fd < 0) return -1;
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
     while (flock(fd, LOCK_EX) != 0) { if (errno != EINTR) { close(fd); return -1; } }
     return fd;
 }
@@ -342,43 +343,48 @@ int session_reanchor_cwd(const char *session_file, const char *new_cwd, Buf *out
     int rc = session_read_header(session_file, &a, &hdr);
     if (rc == 0 && strcmp(json_str(hdr, "type", ""), "session") != 0) rc = -1;
 
-    Buf new_line, rewritten; buf_init(&new_line); buf_init(&rewritten);
+    Buf new_line, rewritten, os, op, np, ns, target;
+    buf_init(&new_line); buf_init(&rewritten); buf_init(&os); buf_init(&op); buf_init(&np); buf_init(&ns); buf_init(&target);
     char ncwd[PATH_MAX]; ncwd[0] = '\0';
+    bool moved = false;
     if (rc == 0) {
         bs_sess_norm_path(new_cwd, ncwd, sizeof(ncwd));
         json_obj_set(&a, hdr, "cwd", json_new_str(&a, ncwd)); json_write(&new_line, hdr);
-        rc = zstd_rewrite_frame0(session_file, new_line.data, new_line.len, &rewritten);
-    }
-    if (rc == 0 && (rc = write_atomic(session_file, rewritten.data, rewritten.len, 0600)) == 0) {
-        if (has_mtime) (void)set_file_mtime_ms(session_file, orig_mtime);
-        char idx[PATH_MAX + 8];
-        if (snprintf(idx, sizeof(idx), "%s.idx", session_file) < (int)sizeof(idx)) (void)unlink(idx);
-        if (out_bytes) { buf_clear(out_bytes); buf_push(out_bytes, rewritten.data, rewritten.len); }
-    }
-    buf_free(&new_line); buf_free(&rewritten); arena_free(&a);
-    if (rc == 0 && !out_bytes) {
-        const char *fslash = strrchr(session_file, '/');
-        if (fslash && fslash > session_file) {
-            const char *id_slash = fslash - 1;
-            while (id_slash > session_file && *id_slash != '/') id_slash--;
-            const char *proj_slash = (*id_slash == '/' && id_slash > session_file) ? id_slash - 1 : NULL;
-            while (proj_slash && proj_slash > session_file && *proj_slash != '/') proj_slash--;
-            if (proj_slash && *proj_slash == '/') {
-                size_t rlen = (size_t)(proj_slash - session_file), oplen = (size_t)(id_slash - (proj_slash + 1)), ilen = (size_t)(fslash - (id_slash + 1));
-                char new_proj[260]; session_project_key(ncwd, new_proj, sizeof(new_proj));
-                if (oplen > 0 && ilen > 0 && (strlen(new_proj) != oplen || memcmp(proj_slash + 1, new_proj, oplen) != 0)) {
-                    Buf os, op, np, ns; buf_init(&os); buf_init(&op); buf_init(&np); buf_init(&ns);
-                    buf_push(&os, session_file, (size_t)(fslash - session_file)); buf_push(&op, session_file, (size_t)(id_slash - session_file));
-                    buf_printf(&np, rlen > 0 ? "%.*s/%s" : "/%s", rlen > 0 ? (int)rlen : 0, rlen > 0 ? session_file : new_proj, new_proj);
-                    if (rlen == 0) { buf_clear(&np); buf_printf(&np, "/%s", new_proj); }
-                    buf_printf(&ns, "%s/%.*s", np.data, (int)ilen, id_slash + 1);
-                    if (ensure_dir_p(np.data, 0700) == 0) { (void)chmod(np.data, 0700); if (rename(os.data, ns.data) == 0) (void)rmdir(op.data); else rc = -1; }
-                    else rc = -1;
-                    buf_free(&os); buf_free(&op); buf_free(&np); buf_free(&ns);
+        buf_puts(&target, session_file);
+        if (!out_bytes) {
+            const char *fslash = strrchr(session_file, '/');
+            if (fslash && fslash > session_file) {
+                const char *id_slash = fslash - 1;
+                while (id_slash > session_file && *id_slash != '/') id_slash--;
+                const char *proj_slash = (*id_slash == '/' && id_slash > session_file) ? id_slash - 1 : NULL;
+                while (proj_slash && proj_slash > session_file && *proj_slash != '/') proj_slash--;
+                if (proj_slash && *proj_slash == '/') {
+                    size_t rlen = (size_t)(proj_slash - session_file), oplen = (size_t)(id_slash - (proj_slash + 1)), ilen = (size_t)(fslash - (id_slash + 1));
+                    char new_proj[260]; session_project_key(ncwd, new_proj, sizeof(new_proj));
+                    if (oplen > 0 && ilen > 0 && (strlen(new_proj) != oplen || memcmp(proj_slash + 1, new_proj, oplen) != 0)) {
+                        buf_push(&os, session_file, (size_t)(fslash - session_file)); buf_push(&op, session_file, (size_t)(id_slash - session_file));
+                        if (rlen > 0) buf_printf(&np, "%.*s/%s", (int)rlen, session_file, new_proj); else buf_printf(&np, "/%s", new_proj);
+                        buf_printf(&ns, "%s/%.*s", np.data, (int)ilen, id_slash + 1);
+                        if (ensure_dir_p(np.data, 0700) == 0 && (chmod(np.data, 0700), rename(os.data, ns.data) == 0)) {
+                            moved = true; buf_clear(&target); buf_printf(&target, "%s/%s", ns.data, fslash + 1);
+                        } else rc = -1;
+                    }
                 }
             }
         }
     }
+    if (rc == 0) {
+        rc = zstd_rewrite_frame0(target.data, new_line.data, new_line.len, &rewritten);
+        if (rc == 0) rc = write_atomic(target.data, rewritten.data, rewritten.len, 0600);
+        if (rc == 0) {
+            if (has_mtime) (void)set_file_mtime_ms(target.data, orig_mtime);
+            char idx[PATH_MAX + 8];
+            if (snprintf(idx, sizeof(idx), "%s.idx", target.data) < (int)sizeof(idx)) (void)unlink(idx);
+            if (out_bytes) { buf_clear(out_bytes); buf_push(out_bytes, rewritten.data, rewritten.len); }
+            if (moved) (void)rmdir(op.data);
+        } else if (moved) { (void)rename(ns.data, os.data); }
+    }
+    buf_free(&new_line); buf_free(&rewritten); buf_free(&os); buf_free(&op); buf_free(&np); buf_free(&ns); buf_free(&target); arena_free(&a);
     unlock_session_dir(lfd); return rc;
 }
 

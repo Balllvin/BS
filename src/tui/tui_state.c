@@ -29,7 +29,7 @@ const char *const TUI_SPIN[10] = {
 
 const TuiCmdDef TUI_COMMANDS[] = {
     {"/help","commands & keys",false},{"/changelog","version changelog",false},{"/plan","plan mode; /plan <task>",false},{"/ask","ask mode (y/a/n)",false},{"/auto","toggle auto mode",false},{"/dont-ask","decline approvals",false},
-    {"/always-approve","toggle always-approve",false},{"/model","choose model (--session)",true},{"/provider","switch provider",true},{"/mode","pick/set mode",true},{"/effort","reasoning effort (--session)",true},{"/variant","nitro|floor|exacto|off",true},
+    {"/always-approve","toggle always-approve",false},{"/model","choose model (--session)",true},{"/provider","switch provider",true},{"/harness","switch or pin harness",true},{"/lora","per-harness LoRA adapter",true},{"/reasoning","where reasoning shows up",true},{"/mode","pick/set mode",true},{"/effort","reasoning effort (--session)",true},{"/variant","nitro|floor|exacto|off",true},
     {"/fallback","fallback models",true},{"/subagents","subagent model",true},{"/subagent-view","open subagent viewer",false},{"/subagent-effort","subagent effort",true},{"/max-agents","max agents: <n>|total <n>|off",true},{"/max-total-agents","global bscode agent limit",true},{"/remote","execution host",true},{"/resume","resume session",false},{"/new","new session",false},
     {"/compact","summarize context",false},{"/context","context & sandbox",false},{"/copy","copy answer: [N] [file]",false},{"/export","export markdown",false},{"/history","prompt history",false},{"/recap","session recap",false},
     {"/rename","rename session",false},{"/delete","delete session",false},{"/session-info","session details",false},{"/usage","token usage",false},{"/view-plan","show plan",false},{"/settings","view settings",false},
@@ -442,7 +442,7 @@ static void handle_picker_key(TuiState *t, const KeyEv *k) {
         tui_modal_clear(m);
         if (!is_cmd && !tui_park_and_new_session(t, NULL)) { if (filt != sfilt) free(filt); return; }
         tui_submit_prompt(t);
-    } else if (k->code == K_ENTER && (nf > 0 || (m->searchable && m->act == ACT_MODEL && m->input.len > 0))) {
+    } else if (k->code == K_ENTER && (nf > 0 || (m->searchable && (m->act == ACT_MODEL || m->act == ACT_LORA) && m->input.len > 0))) {
         char *val = (nf > 0) ? bs_strdup(m->items[filt[m->pick_idx]].value) : bs_strdup(m->input.data);
         char act_arg[160]; snprintf(act_arg, sizeof(act_arg), "%s", m->act_arg);
         ModalAct act = m->act; tui_modal_clear(m);
