@@ -17,7 +17,7 @@ const repoIdx = args.indexOf('--repo');
 let repo = 'Balllvin/BS';
 if (repoIdx !== -1) {
   const rv = args[repoIdx + 1];
-  if (!rv || rv.startsWith('-')) { console.error('release.mjs: --repo requires owner/name'); process.exit(2); }
+  if (!rv || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(rv) || rv.startsWith('-')) { console.error('release.mjs: --repo requires owner/name'); process.exit(2); }
   repo = rv;
 }
 
@@ -36,15 +36,16 @@ const os = process.platform === 'darwin' ? 'darwin' : 'linux';
 const arch = process.arch === 'arm64' ? 'arm64' : 'x86_64';
 const platform = `${os}-${arch}`;
 const archive = `bscode-${v}-${platform}.tar.gz`;
+const buildRepo = `UPDATE_REPO=${repo}`;
 
 execFileSync('make', ['clean'], { cwd: root, stdio: 'inherit' });
 if (!skipChecks) {
   execFileSync('make', ['check-structure'], { cwd: root, stdio: 'inherit' });
-  execFileSync('make', [], { cwd: root, stdio: 'inherit' });
-  execFileSync('make', ['test'], { cwd: root, stdio: 'inherit' });
+  execFileSync('make', [buildRepo], { cwd: root, stdio: 'inherit' });
+  execFileSync('make', ['test', buildRepo], { cwd: root, stdio: 'inherit' });
   execFileSync('make', ['brand-check'], { cwd: root, stdio: 'inherit' });
 } else {
-  execFileSync('make', [], { cwd: root, stdio: 'inherit' });
+  execFileSync('make', [buildRepo], { cwd: root, stdio: 'inherit' });
 }
 const bin = join(root, 'build', 'bscode');
 if (!existsSync(bin)) throw new Error(`missing binary ${bin}`);
@@ -60,7 +61,35 @@ const archivePath = join(out, archive);
 const tarArgs = [...(os === 'darwin' ? ['--no-xattrs', '--no-mac-metadata'] : []), '-czf', archivePath, '-C', stage, '.'];
 execFileSync('tar', tarArgs, { env: { ...process.env, COPYFILE_DISABLE: '1' } });
 rmSync(stage, { recursive: true, force: true });
-copyFileSync(join(root, 'install.sh'), join(out, 'install.sh'));
+const installer = readFileSync(join(root, 'install.sh'), 'utf8');
+const publicDefault = 'REPO="${BSCODE_REPO:-Balllvin/BS}"';
+if (!installer.includes(publicDefault)) throw new Error('installer repository default not found');
+writeFileSync(join(out, 'install.sh'), installer.replace(publicDefault, `REPO="\${BSCODE_REPO:-${repo}}"`), { mode: 0o755 });
+
+// Gate every archive (including --skip-checks) on the actual packaged updater.
+// A local release fixture makes the check independent of credentials/network.
+const audit = join(out, 'audit');
+mkdirSync(audit);
+try {
+  execFileSync('tar', ['-xzf', archivePath, '-C', audit]);
+  const home = join(audit, 'home');
+  mkdirSync(home);
+  writeFileSync(join(audit, 'releases.json'), JSON.stringify([{ tag_name: tag, assets: [] }]));
+  const env = { HOME: home, BS_HOME: join(home, '.bs'), PATH: process.env.PATH ?? '', BSCODE_ASSETS: audit, BSCODE_NO_UPDATE_CHECK: '1' };
+  const check = (expected, extra = {}) => {
+    const result = JSON.parse(execFileSync(join(audit, 'bscode'), ['update', '--check', '--json'], {
+      cwd: audit, env: { ...env, ...extra }, encoding: 'utf8', timeout: 15000,
+    }));
+    if (result.current_version !== v || result.repo !== expected || result.latest_version !== v || result.error) {
+      throw new Error(`updater channel check failed: expected ${expected} at ${v}, got ${JSON.stringify(result)}`);
+    }
+  };
+  check(repo);
+  check('example/override', { BSCODE_UPDATE_REPO: 'example/override' });
+  console.log(`Packaged updater channel verified: ${repo} (runtime override verified)`);
+} finally {
+  rmSync(audit, { recursive: true, force: true });
+}
 
 const sum = (f) => createHash('sha256').update(readFileSync(join(out, f))).digest('hex');
 const sums = [archive, 'install.sh'].map((f) => `${sum(f)}  ${f}`).join('\n') + '\n';

@@ -193,6 +193,12 @@ bscode update --check      # check for newer releases without installing
 bscode update --verify     # audit every installed file against the release manifest
 ```
 
+Public builds default to `Balllvin/BS`. `BSCODE_UPDATE_REPO` overrides the
+repository at runtime. Release packaging (`node scripts/release.mjs --repo
+owner/name`) sets the binary and bundled installer to the chosen repository.
+The already-shipped v3.0.1 public build can use `BSCODE_UPDATE_REPO=Balllvin/BS`
+for its next update once the corrected release is available.
+
 ### Clean reinstall
 
 If an installation is damaged or fails verification, run `install.sh` cleanly

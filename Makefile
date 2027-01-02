@@ -1,6 +1,7 @@
 CC ?= cc
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
+UPDATE_REPO ?= Balllvin/BS
 
 SRCS := $(sort $(wildcard src/core/*.c src/net/*.c src/agent/*.c src/tools/*.c src/tui/*.c src/cli/*.c))
 OBJS := $(SRCS:src/%.c=build/%.o)
@@ -20,19 +21,25 @@ else
   POST_LINK   := true
 endif
 
-CFLAGS_BASE := -std=c11 -Wall -Wextra -Wshadow -Wno-unused-parameter -Isrc -Isrc/tools -Isrc/tui
+CFLAGS_BASE := -DBS_UPDATE_REPO='"$(UPDATE_REPO)"' -std=c11 -Wall -Wextra -Wshadow -Wno-unused-parameter -Isrc -Isrc/tools -Isrc/tui
 CFLAGS_REL  := $(CFLAGS_BASE) -O3 $(LTO_FLAG) -ffunction-sections -fdata-sections -fomit-frame-pointer
 CFLAGS_DBG  := $(CFLAGS_BASE) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
 TEST_LIBS   := $(LTO_FLAG) -lm $(if $(filter Linux,$(UNAME_S)),-ldl -lpthread,-lpthread)
 
-.PHONY: all clean test asan check-structure bench brand-check
+.PHONY: all clean test asan check-structure bench brand-check FORCE
 
 all: build/bscode
 
 build:
 	mkdir -p build build/core build/net build/agent build/tools build/tui build/cli
 
-build/%.o: src/%.c $(HEADERS) | build
+FORCE:
+
+build/update-repo: FORCE | build
+	@printf '%s\n' '$(UPDATE_REPO)' > $@.tmp
+	@if cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@; fi
+
+build/%.o: src/%.c $(HEADERS) build/update-repo Makefile | build
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS_REL) -c $< -o $@
 

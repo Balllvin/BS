@@ -1,5 +1,9 @@
 # Changelog
 
+## v3.0.2
+
+- Fix public updater repository defaults; release packaging selects the same repository for the binary and installer and verifies the packaged update channel before publishing. Private releases retain an explicit repository override.
+
 ## v3.0.1
 
 Mouse highlighting and remote clipboard copy fixes:
